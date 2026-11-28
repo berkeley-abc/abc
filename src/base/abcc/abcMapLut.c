@@ -5533,8 +5533,11 @@ int Abc_CommandAbc9LutAbsorb( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             nLutSize = atoi(argv[globalUtilOptind]);
             globalUtilOptind++;
-            if ( nLutSize < 2 )
-                goto usage;
+            if ( nLutSize < 2 || nLutSize > IF_MAX_LUTSIZE )
+            {
+                Abc_Print( -1, "The LUT size (%d) should be between 2 and %d.\n", nLutSize, IF_MAX_LUTSIZE );
+                return 1;
+            }
             // if the LUT size is specified, disable the library
             pLutLib = NULL;
             break;
@@ -5599,15 +5602,15 @@ int Abc_CommandAbc9LutAbsorb( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: &lutabsorb [-KMR num] [-vh]\n" );
+    Abc_Print( -2, "usage: &lutabsorb [-KMR <num>] [-vh]\n" );
     Abc_Print( -2, "\t           absorbs multi-fanout LUTs of the mapped AIG into all their fanout LUTs when every result fits in K inputs\n" );
-    Abc_Print( -2, "\t-K num : the max LUT size after absorption [default = %d]\n", nLutSize );
-    Abc_Print( -2, "\t         giving -K disables the LUT library, which otherwise bounds the LUT size\n" );
-    Abc_Print( -2, "\t-M num : the max fanout count of a candidate LUT [default = %d]\n", nFanoutMax );
-    Abc_Print( -2, "\t-R num : the number of passes [default = %d]\n", nRounds );
-    Abc_Print( -2, "\t-v     : toggles printing verbose information [default = %s]\n", fVerbose? "yes": "no" );
-    Abc_Print( -2, "\t-h     : print the command usage\n" );
-    Abc_Print( -2, "\t\n" );
+    Abc_Print( -2, "\t-K <num> : the max LUT size after absorption (2 <= num <= %d) [default = %d]\n", IF_MAX_LUTSIZE, nLutSize );
+    Abc_Print( -2, "\t           giving -K disables the LUT library, which otherwise bounds the LUT size\n" );
+    Abc_Print( -2, "\t-M <num> : the max fanout count of a candidate LUT [default = %d]\n", nFanoutMax );
+    Abc_Print( -2, "\t-R <num> : the number of passes [default = %d]\n", nRounds );
+    Abc_Print( -2, "\t-v       : toggle printing verbose information [default = %s]\n", fVerbose? "yes": "no" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
+    Abc_Print( -2, "\t           \n" );
     Abc_Print( -2, "\t           This command was contributed by Longfei Fan.\n" );
     return 1;
 }
