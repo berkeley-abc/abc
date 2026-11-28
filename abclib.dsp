@@ -8822,6 +8822,18 @@ SOURCE=.\src\proof\acec\acecCover.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\proof\acec\acecMulCut.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\proof\acec\acecMulMatch.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\proof\acec\acecMulWeight.cpp
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\proof\acec\acecFadds.c
 # End Source File
 # Begin Source File
