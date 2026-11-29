@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "gia.h"
 #include "misc/tim/tim.h"
 #include "misc/util/utilTruth.h"
@@ -1225,7 +1226,7 @@ void Gia_ManLutSatTimed( Gia_Man_t * pGia, int LutSize, int nNumber, int nImprov
     Gia_ManComputeOneWinStart( pGia, nNumber, fReverse );
     Gia_ManForEachLut2( pGia, iLut )
     {
-        if ( Deadline && Abc_ClockHr() >= Deadline ) break;
+        if ( Deadline && Util_StopAt(Deadline) ) break;
         if ( Sbl_ManTestSat( p, iLut ) != 2 )
             continue;
         if ( ++nImproveCount == nImproves )

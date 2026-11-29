@@ -28,6 +28,7 @@
 
 #include "rrr2Parameter.h"
 #include "rrr2Utils.h"
+#include "misc/util/utilSignal.h"
 
 ABC_NAMESPACE_CXX_HEADER_START
 
@@ -421,6 +422,7 @@ namespace rrr2 {
 
   template <typename Ntk, typename Ana>
   inline bool Optimizer<Ntk, Ana>::Timeout() {
+    if(Util_StopRequested()) return true;
     if(nTimeout) {
       time_point current = GetCurrentTime();
       if(Duration(start, current) >= double(nTimeout)) {
@@ -928,6 +930,7 @@ namespace rrr2 {
     });
     T it = begin;
     for(; it != end; it++) {
+      if(Util_StopRequested()) { it = end; break; }
       if(!pNtk->IsInt(*it) && !pNtk->IsPi(*it)) {
         continue;
       }

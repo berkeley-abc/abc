@@ -49,6 +49,7 @@ enum
 };
 typedef struct Gie_Obj_t_ Gie_Obj_t;
 typedef struct Gie_Man_t_ Gie_Man_t;
+typedef int (*Gie_CheckFunc_t)( void * pData, const Gie_Man_t * p, int Root, int Lit, const int * pLeaves, int nLeaves );
 struct Gie_Obj_t_
 {
     int Fan[2];
@@ -91,6 +92,7 @@ extern Vec_Int_t * Gie_BoxCiLevels( Gia_Man_t * pGia );
 extern void Gie_ManStart( Gie_Man_t * p, Gia_Man_t * pGia, int fKeepLevel, int HashMode, Vec_Int_t * vCiLevels );
 extern void Gie_ManStop( Gie_Man_t * p );
 extern Gia_Man_t * Gie_ManExport( Gie_Man_t * p, Gia_Man_t * pOld );
+extern Gia_Man_t * Gia_ManDc3CheckTimed( Gia_Man_t * pGia, int fKeepLevel, Gie_CheckFunc_t pCheck, void * pData, abctime Deadline );
 extern void Gie_ManDupMetadata( Gia_Man_t * pNew, Gia_Man_t * pOld );
 extern unsigned * Gie_Neighborhoods( Gie_Man_t * p, int nObjs, int Rounds );
 

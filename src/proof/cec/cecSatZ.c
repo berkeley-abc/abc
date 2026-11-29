@@ -20,6 +20,7 @@
 
 #include "aig/gia/gia.h"
 #include "misc/util/utilTruth.h"
+#include "misc/util/utilSignal.h"
 #include "cec.h"
 #include "base/abc/abc.h"
 #include <limits.h>
@@ -2382,7 +2383,7 @@ static int CecZ_ManPerformSweeping( Gia_Man_t * p, Cec_ParFra_t * pPars, Gia_Man
     // perform simulation
     for ( i = 0; i < pPars->nRounds; i++ )
     {
-        if ( Deadline && Abc_ClockHr() >= Deadline ) goto finalize;
+        if ( Deadline && Util_StopAt(Deadline) ) goto finalize;
         CecZ_ManSimulateCis( p, pMan );
         CecZ_ManSimulate( p, pMan );
         if ( pPars->fCheckMiter && !CecZ_ManSimulateCos(p) ) // cex detected
@@ -2440,7 +2441,7 @@ static int CecZ_ManPerformSweeping( Gia_Man_t * p, Cec_ParFra_t * pPars, Gia_Man
     for ( Pos = 0; Pos < Count; Pos++ )
     {
         int id_obj, id_repr;
-        if ( Deadline && (Pos & 31) == 0 && Abc_ClockHr() >= Deadline ) goto finalize;
+        if ( Deadline && (Pos & 31) == 0 && Util_StopAt(Deadline) ) goto finalize;
         i = pMan->fSparse ? Vec_IntEntry(pMan->vSimAnds, Pos) : Pos;
         pObj = Gia_ManObj(p, i);
         if ( !Gia_ObjIsAnd(pObj) ) continue;
@@ -2560,11 +2561,13 @@ finalize:
   SeeAlso     []
 
 ***********************************************************************/
-Gia_Man_t * CecZ_ManSimulateTest( Gia_Man_t * p, Cec_ParFra_t * pPars, int nEffort )
+Gia_Man_t * CecZ_ManSimulateTestTimed( Gia_Man_t * p, Cec_ParFra_t * pPars, int nEffort, abctime Deadline )
 {
     Gia_Man_t * pNew = NULL;
     int i, Id;
     int nWords = p->vSimsPi && p->nSimWords > 0 ? p->nSimWords : pPars->nWords;
+    if ( Deadline && Util_StopAt(Deadline) )
+        return NULL;
     if ( pPars->fUseCones || pPars->fDualOut || pPars->fRunCSat || pPars->fRewriting )
     {
         Abc_Print( -1, "&fraig -z does not support -k, -d, -c, or -r.\n" );
@@ -2593,9 +2596,15 @@ Gia_Man_t * CecZ_ManSimulateTest( Gia_Man_t * p, Cec_ParFra_t * pPars, int nEffo
         Abc_Print( -1, "&fraig -z: the supplied simulation vector has the wrong size.\n" );
         return NULL;
     }
-    CecZ_ManPerformSweeping( p, pPars, &pNew, nEffort, NULL, 0, NULL, 0 );
-
+    CecZ_ManPerformSweeping( p, pPars, &pNew, nEffort, NULL, 0, NULL, Deadline );
+    if ( Deadline && Util_StopAt(Deadline) )
+        Gia_ManStopP( &pNew );
     return pNew;
+}
+
+Gia_Man_t * CecZ_ManSimulateTest( Gia_Man_t * p, Cec_ParFra_t * pPars, int nEffort )
+{
+    return CecZ_ManSimulateTestTimed( p, pPars, nEffort, 0 );
 }
 
 /**Function*************************************************************

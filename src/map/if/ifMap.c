@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "if.h"
 #include "misc/extra/extra.h"
 
@@ -712,7 +713,7 @@ int If_ManPerformMappingRoundTimed( If_Man_t * p, int nCutsUsed, int Mode, int f
         Tim_ManIncrementTravId( p->pManTim );
         If_ManForEachObj( p, pObj, i )
         {
-            if ( Deadline && !(i & 31) && Abc_ClockHr() >= Deadline ) return 0;
+            if ( Deadline && !(i & 31) && Util_StopAt(Deadline) ) return 0;
             if ( If_ObjIsAnd(pObj) )
             {
                 If_ObjPerformMappingAnd( p, pObj, Mode, fPreprocess, fFirst );
@@ -745,7 +746,7 @@ int If_ManPerformMappingRoundTimed( If_Man_t * p, int nCutsUsed, int Mode, int f
         pProgress = Extra_ProgressBarStart( stdout, If_ManObjNum(p) );
         If_ManForEachNode( p, pObj, i )
         {
-            if ( Deadline && !(i & 31) && Abc_ClockHr() >= Deadline )
+            if ( Deadline && !(i & 31) && Util_StopAt(Deadline) )
             { Extra_ProgressBarStop( pProgress ); return 0; }
             Extra_ProgressBarUpdate( pProgress, i, pLabel );
             If_ObjPerformMappingAnd( p, pObj, Mode, fPreprocess, fFirst );

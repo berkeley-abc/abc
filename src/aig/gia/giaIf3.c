@@ -21,6 +21,7 @@
 #include "gia.h"
 #include "bool/kit/kit.h"
 #include "misc/tim/tim.h"
+#include "misc/util/utilSignal.h"
 #include "misc/util/utilTruth.h"
 #include "map/if/acd/ac_wrapper.h"
 #include <limits.h>
@@ -54,6 +55,8 @@ struct If3_Man_t_
     Gia_Man_t *     pGia;
     If3_Par_t *     pPars;
     Tim_Man_t *     pTim;
+    abctime         Deadline;
+    int             fStopped;
     If3_Cut_t *     pCuts;
     If3_Cut_t *     pBest;
     unsigned char * pCounts;
@@ -95,6 +98,13 @@ struct If3_Man_t_
     double          nTrials;
     double          nRefVisits;
 };
+
+/* Remember a cancellation even when the installed stop hook is transient. */
+static inline int If3_Stopped( If3_Man_t * p )
+{
+    if ( p->Deadline && Util_StopAt(p->Deadline) ) p->fStopped = 1;
+    return p->fStopped;
+}
 
 extern int Kit_GraphToGia( Gia_Man_t * pMan, Kit_Graph_t * pGraph, Vec_Int_t * vLeaves, int fHash );
 
@@ -1521,6 +1531,7 @@ static void If3_ManGroup( If3_Man_t * p )
     if ( p->fTruth || p->pTim || Gia_ManBufNum(p->pGia) || p->pPars->nCutsMax > 3 || p->pPars->nLutSize < 3 ) return;
     Gia_ManForEachObjReverse1(p->pGia, Obj, Root)
     {
+        if ( p->Deadline && !(Root & 63) && If3_Stopped(p) ) return;
         if ( !Gia_ObjIsAnd(Obj) || p->pSkip[Root] ) continue;
         nNodes = nLeaves = 0; nStack = Good = 1; Stack[0] = Root;
         while ( nStack )
@@ -1844,6 +1855,7 @@ static void If3_ReverseArea( If3_Man_t * p )
     float Bound, Delay;
     Gia_ManForEachAndReverse ( p->pGia, Obj, i )
     {
+        if ( p->Deadline && !(i & 63) && If3_Stopped(p) ) return;
         if ( !p->pRefs[i] ) continue;
         if ( Gia_ObjIsMuxId( p->pGia, i ) )
             If3_ObjMapMux( p, i );
@@ -1910,6 +1922,7 @@ static void If3_ManRound( If3_Man_t * p, int Mode )
     else
         Gia_ManForEachObj1 ( p->pGia, pObj, i )
         {
+            if ( p->Deadline && !(i & 63) && If3_Stopped(p) ) return;
             if ( Gia_ObjIsCi( pObj ) )
             {
                 iCi = Gia_ObjCioId( pObj );
@@ -1954,6 +1967,7 @@ static void If3_ManRound( If3_Man_t * p, int Mode )
                  Gia_ObjIsAnd( pObj ) )
                 If3_TryLevelCut( p, i );
         }
+    if ( p->fStopped ) return;
     If3_ManRequired( p );
     if ( p->pPars->fVerbose )
         Abc_Print( 1, "If3 %s %d: LUT = %d  Edge = %d  Delay = %.2f  Time = %.3f sec\n",
@@ -2015,6 +2029,7 @@ static void If3_CausalRound( If3_Man_t * p )
     p->fReuseCuts = p->pCuts != NULL;
     Gia_ManForEachAnd( p->pGia, Obj, i )
     {
+        if ( p->Deadline && !(i & 63) && If3_Stopped(p) ) goto cleanup;
         if ( p->pSkip[i] ) continue;
         assert( p->pRefs[i] == 0 );
         for ( Leaf = Heads[i]; Leaf; Leaf = Next[Leaf] )
@@ -2039,6 +2054,7 @@ static void If3_CausalRound( If3_Man_t * p )
                   p->Round, p->pPars->Area, p->pPars->Edge, p->pPars->Delay,
                   1.0 * (Abc_Clock() - clk) / CLOCKS_PER_SEC);
     p->Round++;
+cleanup:
     ABC_FREE( Heads );
     ABC_FREE( Next );
     ABC_FREE( Used );
@@ -2076,7 +2092,7 @@ static void If3_SaveCover( If3_Man_t * p, If3_Cut_t * Saved, int * pArea, float 
   SeeAlso     []
 
 ***********************************************************************/
-static void If3_ManSelectedTruth( If3_Man_t * p )
+static int If3_ManSelectedTruth( If3_Man_t * p, abctime Deadline )
 {
     static const word Vars[6] = { ABC_CONST(0xAAAAAAAAAAAAAAAA), ABC_CONST(0xCCCCCCCCCCCCCCCC),
         ABC_CONST(0xF0F0F0F0F0F0F0F0), ABC_CONST(0xFF00FF00FF00FF00),
@@ -2084,7 +2100,8 @@ static void If3_ManSelectedTruth( If3_Man_t * p )
     word * pTruth = ABC_ALLOC( word, Gia_ManObjNum(p->pGia) );
     int * pStamp = ABC_CALLOC( int, Gia_ManObjNum(p->pGia) );
     Gia_Obj_t * pObj;
-    int i, k, Id, Id0, Id1;
+    int i, k, Id, Id0, Id1, Complete = 0;
+    unsigned Visits = 0;
     pTruth[0] = 0;
     Gia_ManForEachAnd( p->pGia, pObj, i )
     {
@@ -2102,10 +2119,12 @@ static void If3_ManSelectedTruth( If3_Man_t * p )
         Vec_IntPush(p->vStack, i);
         while ( Vec_IntSize(p->vStack) )
         {
+            if ( Deadline && !(Visits++ & 255) && Util_StopAt(Deadline) ) goto cleanup;
             Id = Vec_IntEntryLast(p->vStack);
             if ( pStamp[Id] == i ) { Vec_IntPop(p->vStack); continue; }
             pObj = Gia_ManObj(p->pGia, Id);
-            assert( Gia_ObjIsAnd(pObj) );
+            // A structural cut must intercept every path from its root to a CI.
+            if ( !Gia_ObjIsAnd(pObj) ) goto cleanup;
             Id0 = Gia_ObjFaninId0(pObj, Id);
             Id1 = Gia_ObjFaninId1(pObj, Id);
             if ( pStamp[Id0] != i ) { Vec_IntPush(p->vStack, Id0); continue; }
@@ -2120,8 +2139,11 @@ static void If3_ManSelectedTruth( If3_Man_t * p )
         }
         pCut->Truth = pTruth[i];
     }
+    Complete = 1;
+cleanup:
     ABC_FREE(pTruth);
     ABC_FREE(pStamp);
+    return Complete;
 }
 
 /**Function*************************************************************
@@ -2311,6 +2333,12 @@ static Gia_Man_t * If3_ManExport( If3_Man_t * p )
     Vec_IntWriteEntry( vCopies, 0, 0 );
     Gia_ManForEachObj1( p->pGia, pObj, i )
     {
+        if ( p->Deadline && !(i & 63) && If3_Stopped(p) )
+        {
+            Gia_ManStopP( &pNew );
+            Vec_IntFree( vOffsets );
+            goto cleanup;
+        }
         if ( Gia_ObjIsCi(pObj) )
             Vec_IntWriteEntry( vCopies, i, pObj->Value = Gia_ManAppendCi(pNew) );
         else if ( Gia_ObjIsCo(pObj) )
@@ -2517,6 +2545,7 @@ static int If3_AbsorbShared( If3_Man_t * p )
     }
     Gia_ManForEachAnd(p->pGia, Obj, i)
     {
+        if ( p->Deadline && !(i & 63) && If3_Stopped(p) ) goto cleanup;
         if ( !p->pRefs[i] || p->pRefs[i] > IF3_ABSORB_FANOUTS ) continue;
         nFans = 0;
         for ( j = Starts[i]; j < Ends[i]; j++ )
@@ -2559,6 +2588,7 @@ static int If3_AbsorbShared( If3_Man_t * p )
     if ( p->pPars->fVerbose )
         Abc_Print(1, "If3 shared absorption: %d removed  LUT = %d  Delay = %.2f  Time = %.3f sec\n",
                   Count, p->pPars->Area, p->pPars->Delay, 1.0 * (Abc_Clock() - clk) / CLOCKS_PER_SEC);
+cleanup:
     ABC_FREE( Starts );
     ABC_FREE( Ends );
     ABC_FREE( Edges );
@@ -2587,6 +2617,7 @@ static void If3_InlineCover( If3_Man_t * p )
     p->Mode = 2;
     Gia_ManForEachAnd ( p->pGia, Obj, Id )
     {
+        if ( p->Deadline && !(Id & 63) && If3_Stopped(p) ) return;
         if ( !p->pRefs[Id] ) continue;
         Current = If3_ObjBest( p, Id );
         for ( Iter = 0; Iter < 4; Iter++ )
@@ -2647,6 +2678,7 @@ struct If3_PackEntry_t_
 typedef struct If3_Pack_t_ If3_Pack_t;
 struct If3_Pack_t_
 {
+    abctime Deadline;
     If3_Lut_t * Luts;
     If3_PackEntry_t * Cache;
     If3_Recipe_t * Recipes;
@@ -3605,7 +3637,7 @@ static void If3_PackApply( If3_Pack_t * p, int Root, If3_PackPlan_t * Best )
   SeeAlso     []
 
 ***********************************************************************/
-static void If3_PackCanonical( If3_Man_t * m, If3_Pack_t * p, int * Map )
+static int If3_PackCanonical( If3_Man_t * m, If3_Pack_t * p, int * Map )
 {
     If3_Lut_t * Lut;
     Gia_Obj_t * Obj;
@@ -3617,6 +3649,7 @@ static void If3_PackCanonical( If3_Man_t * m, If3_Pack_t * p, int * Map )
     for ( i = 0; i < p->nObjs; i++ ) p->Aliases[i] = Abc_Var2Lit(i, 0);
     Vec_IntForEachEntry(p->Order, Id, i)
     {
+        if ( p->Deadline && !(i & 255) && Util_StopAt(p->Deadline) ) return 0;
         Lut = p->Luts+Id;
         if ( !Lut->Refs ) continue;
         for ( j = 0; j < Lut->nFans; j++ )
@@ -3666,6 +3699,7 @@ static void If3_PackCanonical( If3_Man_t * m, If3_Pack_t * p, int * Map )
         if ( p->Luts[Id].Refs )
             for ( j = 0; j < p->Luts[Id].nFans; j++ ) p->Luts[p->Luts[Id].Fans[j]].Refs++;
     if ( m->pPars->fVerbose ) Abc_Print(1, "If3 LUT canonical merges = %d\n", Removed);
+    return 1;
 }
 
 /**Function*************************************************************
@@ -3696,6 +3730,12 @@ static Gia_Man_t * If3_PackExport( If3_Man_t * m, If3_Pack_t * p, int * Map )
         Vec_IntWriteEntry(Copies, Map[Gia_ObjId(m->pGia, Obj)], Gia_ManAppendCi(New));
     Vec_IntForEachEntry(p->Order, Id, i)
     {
+        if ( p->Deadline && !(i & 63) && Util_StopAt(p->Deadline) )
+        {
+            Vec_IntFree(Offsets);
+            Gia_ManStopP(&New);
+            goto cleanup;
+        }
         Lut = p->Luts + Id;
         if ( !Lut->Refs ) continue;
         Vec_IntClear(Fans);
@@ -3740,6 +3780,7 @@ static Gia_Man_t * If3_PackExport( If3_Man_t * m, If3_Pack_t * p, int * Map )
     m->pPars->Delay = (float)Depth;
     Gia_ManSetRegNum(New, Gia_ManRegNum(m->pGia));
     Gia_ManMappingVerify(New);
+cleanup:
     Vec_IntFree(Copies);
     Vec_IntFree(Mapping);
     Vec_IntFree(Fans);
@@ -3882,7 +3923,7 @@ static int If3_PackCareWindow( If3_Pack_t * p, int Root, int * Nodes )
   SeeAlso     []
 
 ***********************************************************************/
-static void If3_PackOdc( If3_Pack_t * p, int fVerbose )
+static int If3_PackOdc( If3_Pack_t * p, int fVerbose )
 {
     enum { IF3_ODC_ALIAS_EDGES = 256 };
     If3_Lut_t * Root, * Fan, * Lut;
@@ -3909,6 +3950,7 @@ static void If3_PackOdc( If3_Pack_t * p, int fVerbose )
     for ( Id = p->nCis+1; Id < p->nObjs; Id++ )
     {
         Root = p->Luts+Id;
+        if ( p->Deadline && Util_StopAt(p->Deadline) ) return 0;
         if ( !Root->Refs || Root->Refs > 16 || Root->nFans < 2 ) continue;
         Care = 0;
         Count = 0;
@@ -4021,6 +4063,7 @@ static void If3_PackOdc( If3_Pack_t * p, int fVerbose )
     }
     if ( fVerbose ) Abc_Print(1, "If3 local ODCs: %d changed LUTs, %d removed inputs, %d aliases, %.3f sec\n",
                                Changes, Removed, Collapsed, (double)(Abc_Clock()-Start)/CLOCKS_PER_SEC);
+    return 1;
 }
 
 
@@ -4035,11 +4078,11 @@ static void If3_PackOdc( If3_Pack_t * p, int fVerbose )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If3_Pack( If3_Man_t * m )
+static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
 {
     If3_Pack_t Man, * p = &Man;
     Gia_Obj_t * Obj;
-    Gia_Man_t * New;
+    Gia_Man_t * New = NULL;
     If3_Lut_t * Lut;
     If3_Cut_t * Cut;
     int * Map = ABC_CALLOC(int, Gia_ManObjNum(m->pGia));
@@ -4054,6 +4097,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
         return NULL;
     }
     memset(p, 0, sizeof(*p));
+    p->Deadline = Deadline;
     p->nCis = Gia_ManCiNum(m->pGia);
     p->nLuts = m->pPars->Area;
     p->nCap = (int)Capacity;
@@ -4077,6 +4121,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
     Gia_ManForEachCi(m->pGia, Obj, i) Map[Gia_ObjId(m->pGia, Obj)] = p->nObjs++;
     Gia_ManForEachAnd(m->pGia, Obj, i)
     {
+        if ( Deadline && !(i & 1023) && Util_StopAt(Deadline) ) goto cleanup;
         if ( !m->pRefs[i] ) continue;
         Id = Map[i] = p->nObjs++;
         Lut = p->Luts + Id;
@@ -4102,7 +4147,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
             if ( Lut->Fans[j] > p->nCis ) p->Luts[Lut->Fans[j]].Required = Abc_MinInt(p->Luts[Lut->Fans[j]].Required, Lut->Required-1);
     }
     for ( Id = p->nCis+1; Id < Original; Id++ ) Vec_IntPush(p->Order, Id);
-    If3_PackOdc(p, m->pPars->fVerbose);
+    if ( !If3_PackOdc(p, m->pPars->fVerbose) ) goto cleanup;
     for ( Pass = 0; Pass < 3; Pass++ )
     {
     memset(p->HashBins, 0, sizeof(int)*p->nHashBins);
@@ -4114,6 +4159,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
     Vec_IntForEachEntry(OldOrder, Id, i)
     {
         If3_PackPlan_t Best;
+        if ( Deadline && Util_StopAt(Deadline) ) { Vec_IntFree(OldOrder); goto cleanup; }
         memset(&Best, 0, sizeof(Best));
         Lut = p->Luts + Id;
         if ( !Lut->Refs ) continue;
@@ -4165,13 +4211,14 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
     }
     if ( m->pPars->fVerbose ) Abc_Print(1, "If3 LUT sharing hits = %d\n", p->Shared);
     if ( m->pPars->fVerbose ) Abc_Print(1, "If3 LUT resub hits = %d\n", p->ResubHits);
-    If3_PackCanonical(m, p, Map);
+    if ( !If3_PackCanonical(m, p, Map) ) goto cleanup;
     i = m->pPars->Area;
     New = If3_PackExport(m, p, Map);
-    assert(m->pPars->Area <= i-p->Saved);
+    assert(!New || m->pPars->Area <= i-p->Saved);
     if ( m->pPars->fVerbose )
         Abc_Print(1, "If3 LUT decomposition: %d trials, %d hits, %d replacements, %d saved, %.3f sec\n",
                   p->Trials, p->Hits, p->Changes, p->Saved, 1.0*(Abc_Clock()-clk)/CLOCKS_PER_SEC);
+cleanup:
     If3_RecipeClear(p->Recipes);
     ABC_FREE(p->Recipes);
     ABC_FREE(p->FanHeads);
@@ -4192,6 +4239,92 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
 
 /**Function*************************************************************
 
+  Synopsis    [Applies LUT sharing and decomposition to an existing mapping.]
+
+  Description [Accepts an ordinary combinational unit-delay K-LUT cover.
+  Keeps its output depth when fKeepLevel is set. Returns a newly owned
+  mapped GIA, or NULL on timeout, a malformed cut, or an empty cover.
+  Deadline uses Abc_ClockHr() units and may be zero for unlimited time.]
+
+  SideEffects [Leaves the input and its mapping intact.]
+
+***********************************************************************/
+Gia_Man_t * If3_ManPackMappingTimed( Gia_Man_t * pGia, int nLutSize, int fKeepLevel, abctime Deadline )
+{
+    If3_Man_t Man;
+    If3_Par_t Pars;
+    Gia_Man_t * pNew = NULL;
+    Gia_Obj_t * pObj;
+    int i, k, j, Id, nObjs, nEntries;
+    if ( !pGia || !pGia->vMapping || nLutSize < 2 || nLutSize > IF3_LEAF_MAX ||
+         Gia_ManRegNum(pGia) || Gia_ManConstrNum(pGia) || Gia_ManHasChoices(pGia) ||
+         pGia->pManTime || pGia->pAigExtra || pGia->vCiArrs || pGia->vCoReqs ||
+         pGia->vInArrs || pGia->vOutReqs || pGia->vPacking || pGia->vConfigs || pGia->vConfigs2 ||
+         Gia_ManXorNum(pGia) || Gia_ManMuxNum(pGia) || Gia_ManBufNum(pGia) ||
+         (Deadline && Util_StopAt(Deadline)) )
+        return NULL;
+    nObjs = Gia_ManObjNum(pGia);
+    nEntries = Vec_IntSize(pGia->vMapping);
+    if ( nEntries < nObjs || Gia_ObjIsLut(pGia, 0) ) return NULL;
+    memset(&Man, 0, sizeof(Man));
+    If3_ManSetDefaultPars(&Pars);
+    Pars.fArea = !fKeepLevel;
+    Pars.nLutSize = nLutSize;
+    Man.pGia = pGia;
+    Man.pPars = &Pars;
+    Man.pBest = ABC_CALLOC(If3_Cut_t, nObjs);
+    Man.pRefs = ABC_CALLOC(int, nObjs);
+    Man.vStack = Vec_IntAlloc(64);
+    Gia_ManForEachLut(pGia, i)
+    {
+        If3_Cut_t * pCut = If3_ObjBest(&Man, i);
+        int Offset = Vec_IntEntry(pGia->vMapping, i), nLeaves;
+        if ( Deadline && Util_StopAt(Deadline) ) goto cleanup;
+        if ( !Gia_ObjIsAnd(Gia_ManObj(pGia, i)) || Offset < nObjs || Offset > nEntries-2 ) goto cleanup;
+        nLeaves = Gia_ObjLutSize(pGia, i);
+        if ( nLeaves < 1 || nLeaves > nLutSize || nLeaves > nEntries-Offset-2 || Gia_ObjLutIsMux(pGia, i) ) goto cleanup;
+        Gia_LutForEachFanin(pGia, i, Id, k)
+        {
+            if ( !Id ) continue;
+            if ( Id < 0 || Id >= i || (!Gia_ObjIsCi(Gia_ManObj(pGia, Id)) && !Gia_ObjIsLut(pGia, Id)) ) goto cleanup;
+            for ( j = 0; j < pCut->nLeaves && pCut->Leaves[j] != Id; j++ ) {}
+            if ( j == pCut->nLeaves ) pCut->Leaves[pCut->nLeaves++] = Id;
+            pCut->Delay = Abc_MaxFloat(pCut->Delay, Man.pBest[Id].Delay);
+        }
+        pCut->Delay += 1;
+    }
+    Gia_ManForEachCo(pGia, pObj, i)
+    {
+        Id = Gia_ObjFaninId0p(pGia, pObj);
+        if ( Gia_ObjIsAnd(Gia_ManObj(pGia, Id)) && !Gia_ObjIsLut(pGia, Id) ) goto cleanup;
+        Man.pRefs[Id]++;
+        Man.Target = Abc_MaxFloat(Man.Target, Man.pBest[Id].Delay);
+    }
+    Gia_ManForEachLutReverse(pGia, i)
+        if ( Man.pRefs[i] )
+        {
+            If3_Cut_t * pCut = If3_ObjBest(&Man, i);
+            Pars.Area++;
+            for ( k = 0; k < pCut->nLeaves; k++ ) Man.pRefs[pCut->Leaves[k]]++;
+        }
+    if ( Pars.Area && If3_ManSelectedTruth(&Man, Deadline) )
+        pNew = If3_Pack(&Man, Deadline);
+    if ( pNew )
+    {
+        if ( pGia->vNamesIn ) pNew->vNamesIn = Vec_PtrDupStr(pGia->vNamesIn);
+        if ( pGia->vNamesOut ) pNew->vNamesOut = Vec_PtrDupStr(pGia->vNamesOut);
+        if ( pGia->vUserPiIds ) pNew->vUserPiIds = Vec_IntDup(pGia->vUserPiIds);
+        if ( pGia->vUserPoIds ) pNew->vUserPoIds = Vec_IntDup(pGia->vUserPoIds);
+    }
+cleanup:
+    Vec_IntFree(Man.vStack);
+    ABC_FREE(Man.pRefs);
+    ABC_FREE(Man.pBest);
+    return pNew;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Maps a topologically ordered GIA.]
 
   Description []
@@ -4201,19 +4334,21 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPars )
+static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline )
 {
     If3_Man_t Man, *p = &Man;
-    Gia_Man_t * pNew;
+    Gia_Man_t * pNew = NULL;
     Gia_Obj_t * pObj;
     int i, k, nObjs = Gia_ManObjNum( pGia );
     int SavedArea = INT_MAX;
     float SavedDelay = IF3_INFINITY;
-    If3_Cut_t * Saved;
+    If3_Cut_t * Saved = NULL;
     abctime clk = Abc_Clock(), clkExport;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     // Box ordering can create a fresh GIA without the original choice phases.
     if ( Gia_ManHasChoices( pGia ) ) Gia_ManSetPhase( pGia );
     memset( p, 0, sizeof( If3_Man_t ) );
+    p->Deadline = Deadline;
     p->pGia = pGia;
     p->pPars = pPars;
     p->fChoices = Gia_ManHasChoices( pGia );
@@ -4282,8 +4417,11 @@ static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPar
     p->pOrigRefs = ABC_ALLOC( int, nObjs );
     memcpy( p->pOrigRefs, p->pRefs, sizeof( int ) * nObjs );
     If3_ManRound( p, 0 );
+    if ( If3_Stopped(p) ) goto cleanup;
     If3_ManGroup( p );
+    if ( p->fStopped ) goto cleanup;
     If3_ManRound( p, 3 );
+    if ( If3_Stopped(p) ) goto cleanup;
     ABC_FREE( p->pChoiceRefs );
     // Box timing retains the original traversal; exploration currently uses
     // only the fixed, explicit arrival and required-time model.
@@ -4292,18 +4430,22 @@ static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPar
     for ( i = 0; i < pPars->nFlowIters; i++ )
     {
         If3_ManRound(p, 1);
+        if ( If3_Stopped(p) ) goto cleanup;
         If3_SaveCover(p, Saved, &SavedArea, &SavedDelay);
     }
     for ( i = 0; i < pPars->nAreaIters; i++ )
     {
         If3_ManRound(p, 2);
+        if ( If3_Stopped(p) ) goto cleanup;
         If3_SaveCover(p, Saved, &SavedArea, &SavedDelay);
     }
     for ( i = 0; i < pPars->nExploreIters; i++ )
     {
         If3_CausalRound(p);
+        if ( If3_Stopped(p) ) goto cleanup;
         If3_SaveCover(p, Saved, &SavedArea, &SavedDelay);
         If3_ManRound(p, 2);
+        if ( If3_Stopped(p) ) goto cleanup;
         If3_SaveCover(p, Saved, &SavedArea, &SavedDelay);
     }
     if ( Saved )
@@ -4314,22 +4456,21 @@ static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPar
     }
     p->fCachedArea = 0;
     if ( pPars->nAreaIters > 0 ) If3_InlineCover( p );
+    if ( If3_Stopped(p) ) goto cleanup;
     if ( pPars->nAreaIters > 0 )
         for ( i = 0; i < 2; i++ )
             if ( !If3_AbsorbShared(p) ) break;
+    if ( If3_Stopped(p) ) goto cleanup;
     clkExport = Abc_Clock();
-    pNew = NULL;
     if ( pPars->fPack && !p->pTim && !Gia_ManBufNum(pGia) && !pGia->vCiArrs && !pGia->vInArrs &&
          !pGia->vCoReqs && !pGia->vOutReqs && pPars->nAreaIters > 0 )
     {
-        if ( !p->fTruth ) If3_ManSelectedTruth(p);
-        pNew = If3_Pack(p);
+        if ( p->fTruth || If3_ManSelectedTruth(p, Deadline) ) pNew = If3_Pack(p, Deadline);
     }
     else pNew = p->fTruth ? NULL : If3_ManExportStructural(p);
-    if ( pNew == NULL )
+    if ( pNew == NULL && !If3_Stopped(p) )
     {
-        if ( !p->fTruth ) If3_ManSelectedTruth( p );
-        pNew = If3_ManExport( p );
+        if ( p->fTruth || If3_ManSelectedTruth(p, Deadline) ) pNew = If3_ManExport(p);
     }
     if ( pPars->fVerbose )
         Abc_Print( 1,
@@ -4343,6 +4484,8 @@ static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPar
                        ( 1 << 20 ),
                    1.0 * ( clkExport - clk ) / CLOCKS_PER_SEC, 1.0 * ( Abc_Clock() - clkExport ) / CLOCKS_PER_SEC,
                    1.0 * ( Abc_Clock() - clk ) / CLOCKS_PER_SEC );
+cleanup:
+    ABC_FREE( Saved );
     if ( p->pTim ) Tim_ManStop( p->pTim );
     ABC_FREE( p->pCuts );
     ABC_FREE( p->pBest );
@@ -4501,13 +4644,13 @@ static Gia_Man_t * If3_ManCoarsen( Gia_Man_t * p, int fMux )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If3_ManPerformMappingInt( Gia_Man_t * pGia, If3_Par_t * pPars )
+static Gia_Man_t * If3_ManPerformMappingInt( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline )
 {
     Gia_Man_t * pCls, * pNew;
     if ( pGia->fGiaSimple || pGia->pManTime || pGia->vCiArrs || pGia->vInArrs || pGia->vCoReqs || pGia->vOutReqs || Gia_ManBufNum(pGia) )
-        return If3_ManPerformMappingCore(pGia, pPars);
+        return If3_ManPerformMappingCore(pGia, pPars, Deadline);
     pCls = If3_ManCoarsen(pGia, Gia_ManHasChoices(pGia) && pPars->nLutSize >= 3);
-    pNew = If3_ManPerformMappingCore(pCls, pPars);
+    pNew = If3_ManPerformMappingCore(pCls, pPars, Deadline);
     Gia_ManStop(pCls);
     return pNew;
 }
@@ -4612,11 +4755,12 @@ static void If3_ManTransferMetadata( Gia_Man_t * pNew, Gia_Man_t * pOld )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If3_ManPerformMappingBase( Gia_Man_t * pGia, If3_Par_t * pPars )
+static Gia_Man_t * If3_ManPerformMappingBase( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline )
 {
     Gia_Man_t * pNew, * pTemp, * pOrder;
     Gia_Obj_t * pObj;
     int i;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     if ( pGia == NULL || pPars == NULL || pPars->nLutSize < 2 || pPars->nLutSize > IF3_LEAF_MAX || pPars->nCutsMax < 1 || pPars->nCutsMax > IF3_CUT_MAX || pPars->nFlowIters < 0 || pPars->nAreaIters < 0 || pPars->nExploreIters < 0 ) return NULL;
     if ( (size_t)Gia_ManObjNum(pGia) > ((size_t)-1) / sizeof(If3_Cut_t) / pPars->nCutsMax ) return NULL;
     if ( Gia_ManMuxNum(pGia) )
@@ -4631,11 +4775,11 @@ static Gia_Man_t * If3_ManPerformMappingBase( Gia_Man_t * pGia, If3_Par_t * pPar
          !pGia->vCiArrs && !pGia->vInArrs && !pGia->vCoReqs && !pGia->vOutReqs )
     {
         If3_Par_t Params = *pPars;
-        pTemp = Gia_ManDch2Construct(pGia, !pPars->fArea, pPars->fVerbose);
+        pTemp = Gia_ManDch2ConstructTimed(pGia, !pPars->fArea, pPars->fVerbose, Deadline);
         if ( pTemp )
         {
             Params.fSynthesis = 0;
-            pNew = If3_ManPerformMappingBase(pTemp, &Params);
+            pNew = If3_ManPerformMappingBase(pTemp, &Params, Deadline);
             pPars->Area = Params.Area;
             pPars->Edge = Params.Edge;
             pPars->Delay = Params.Delay;
@@ -4652,7 +4796,7 @@ static Gia_Man_t * If3_ManPerformMappingBase( Gia_Man_t * pGia, If3_Par_t * pPar
         }
         pTemp = If3_ManFoldBuffers(pGia);
         If3_ManTransferMetadata(pTemp, pGia);
-        pNew = If3_ManPerformMappingBase(pTemp, pPars);
+        pNew = If3_ManPerformMappingBase(pTemp, pPars, Deadline);
         if ( pNew == NULL ) If3_ManTransferMetadata(pGia, pTemp);
         Gia_ManStop(pTemp);
         return pNew;
@@ -4673,7 +4817,7 @@ static Gia_Man_t * If3_ManPerformMappingBase( Gia_Man_t * pGia, If3_Par_t * pPar
         }
         If3_ManTransferMetadata(pTemp, pOrder);
         if ( pOrder != pGia ) Gia_ManStop(pOrder);
-        pNew = If3_ManPerformMappingInt( pTemp, pPars );
+        pNew = If3_ManPerformMappingInt( pTemp, pPars, Deadline );
         if ( pNew == NULL )
         {
             If3_ManTransferMetadata(pGia, pTemp);
@@ -4690,7 +4834,7 @@ static Gia_Man_t * If3_ManPerformMappingBase( Gia_Man_t * pGia, If3_Par_t * pPar
     }
     else
     {
-        pNew = If3_ManPerformMappingInt( pGia, pPars );
+        pNew = If3_ManPerformMappingInt( pGia, pPars, Deadline );
         if ( pNew == NULL ) return NULL;
         If3_ManTransferMetadata( pNew, pGia );
     }
@@ -4957,9 +5101,9 @@ static int If3_ReexprEquivFind( Vec_Int_t * v, int Lit )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose )
+static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose, abctime Deadline )
 {
-    Gia_Man_t * q = Gia_ManStart(Gia_ManObjNum(p)), * Result;
+    Gia_Man_t * q = Gia_ManStart(Gia_ManObjNum(p)), * Result = NULL;
     Vec_Int_t * Copies = Vec_IntStartFull(Gia_ManObjNum(p));
     Vec_Int_t * Equivs = Vec_IntAlloc(Gia_ManObjNum(p));
     Vec_Int_t * Leaves = Vec_IntAlloc(6), * Fans = Vec_IntAlloc(6), * Cover = Vec_IntAlloc(128);
@@ -4975,6 +5119,12 @@ static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose )
     Gia_ObjComputeTruthTableStart(p, 6);
     Gia_ManForEachLut(p, i)
     {
+        if ( Deadline && Util_StopAt(Deadline) )
+        {
+            Gia_ObjComputeTruthTableStop(p);
+            Gia_ManStop(q);
+            goto cleanup;
+        }
         Vec_IntClear(Leaves);
         Vec_IntClear(Fans);
         Gia_LutForEachFanin(p, i, Leaf, j)
@@ -5034,6 +5184,7 @@ static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose )
         Gia_ManStop(Result);
         Result = NULL;
     }
+cleanup:
     If3_ReexprClear(Cache);
     ABC_FREE(Cache);
     Vec_IntFree(Copies);
@@ -5056,7 +5207,7 @@ static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose )
   SeeAlso     []
 
 ***********************************************************************/
-Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
+Gia_Man_t * If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline )
 {
     If3_Par_t Params;
     Gia_Man_t * Best, * Choice, * New;
@@ -5068,7 +5219,7 @@ Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
     {
         Params = *pPars;
         Params.fSynthesis = 0;
-        Best = If3_ManPerformMappingBase(pGia, &Params);
+        Best = If3_ManPerformMappingBase(pGia, &Params, Deadline);
         if ( Best )
         {
             pPars->Area = Params.Area;
@@ -5077,7 +5228,7 @@ Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
         }
         return Best;
     }
-    Best = If3_ManPerformMappingBase(pGia, pPars);
+    Best = If3_ManPerformMappingBase(pGia, pPars, Deadline);
     if ( !Best || pGia->pManTime || pGia->vCiArrs || pGia->vInArrs || pGia->vCoReqs || pGia->vOutReqs ||
          Gia_ManBufNum(pGia) || !pPars->fPack || !pPars->fSynthesis || pPars->nAreaIters < 1 ) return Best;
     // Re-expression targets covers dense in input ANDs per mapped LUT.
@@ -5090,9 +5241,10 @@ Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
     Params.nAreaIters = 1;
     Params.nExploreIters = 0;
     Params.DelayTarget = pPars->Delay;
-    Choice = If3_Reexpress(Best, pPars->fVerbose);
+    if ( Deadline && Util_StopAt(Deadline) ) return Best;
+    Choice = If3_Reexpress(Best, pPars->fVerbose, Deadline);
     if ( !Choice ) return Best;
-    New = If3_ManPerformMappingBase(Choice, &Params);
+    New = If3_ManPerformMappingBase(Choice, &Params, Deadline);
     Gia_ManStop(Choice);
     if ( New && (pPars->fArea || Params.Delay <= pPars->Delay+IF3_EPSILON) && Params.Area < pPars->Area )
     {
@@ -5104,6 +5256,11 @@ Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
     }
     else if ( New ) Gia_ManStop(New);
     return Best;
+}
+
+Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
+{
+    return If3_ManPerformMappingTimed(pGia, pPars, 0);
 }
 
 

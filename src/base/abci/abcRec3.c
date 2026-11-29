@@ -1387,11 +1387,11 @@ int Abc_RecToGia3( Gia_Man_t * pMan, If_Man_t * pIfMan, If_Cut_t * pCut, Vec_Int
     // compute support
     uSupport = Abc_TtSupport( If_CutTruthW(pIfMan, pCut), nLeaves );
     if ( uSupport == 0 )
-        return Abc_LitNotCond( 0, If_CutTruthIsCompl(pCut) );
+        return Abc_LitNotCond( 0, If_CutTruthIsCompl(pCut) ^ pCut->fCompl );
     if ( !Abc_TtSuppIsMinBase(uSupport) || uSupport == 1 )
     {
         assert( Abc_TtSuppOnlyOne(uSupport) );
-        return Abc_LitNotCond( Vec_IntEntry(vLeaves, Abc_TtSuppFindFirst(uSupport)), If_CutTruthIsCompl(pCut) );
+        return Abc_LitNotCond( Vec_IntEntry(vLeaves, Abc_TtSuppFindFirst(uSupport)), If_CutTruthIsCompl(pCut) ^ pCut->fCompl );
     }
     assert( Gia_WordCountOnes(uSupport) == nLeaves );
 

@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "giaEdit.h"
 #include "misc/util/utilTruth.h"
 #include "opt/drw/drwInt.h"
@@ -1285,7 +1286,7 @@ static void Dc3_LabelReplace( Vec_Int_t * v, int nObjs, int Id, int Lit )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_Man_t ** ppSnapshot, Vec_Ptr_t * vLabels, int fMore, abctime Deadline )
+static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_Man_t ** ppSnapshot, Vec_Ptr_t * vLabels, int fMore, abctime Deadline, Gie_CheckFunc_t pCheck, void * pData )
 {
     Dc3_Man_t * p;
     Gia_Man_t * pNew = NULL;
@@ -1295,6 +1296,8 @@ static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_
     Dc3_Neighbor_t * Neighbor;
     Dcr_Cut_t Cut4;
     int Id, Lit, NewStart, OldAnds, Done;
+    const int * pLeaves;
+    int nLeaves;
     abctime Start = Abc_Clock(), Setup, Export, Clock;
     if ( pGia == NULL || Gia_ManHasChoices( pGia ) || Gia_ManMuxNum( pGia ) || Gia_ManXorNum( pGia ) || Gia_ManBufNum( pGia ) )
         return NULL;
@@ -1372,7 +1375,7 @@ static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_
         // their topological visit order; each is considered at most once.
         Vec_IntForEachEntry ( vVisit, Id, Pos )
         {
-            if ( Deadline && !(Pos & 63) && Abc_ClockHr() >= Deadline ) goto cleanup;
+            if ( Deadline && !(Pos & 63) && Util_StopAt(Deadline) ) goto cleanup;
             if ( p->F.M.pObjs[Id].Type != GIE_AND || p->F.M.pObjs[Id].Handled ) continue;
             assert( !p->F.M.pObjs[Id].Handled && p->F.M.pObjs[Id].Type == GIE_AND );
             assert( p->F.M.pObjs[p->F.M.pObjs[Id].Fan[0] >> 1].Handled );
@@ -1385,6 +1388,11 @@ static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_
                 Lit = Gie_Lookup( &p->F.M, p->F.M.pObjs[Id].Fan[0], p->F.M.pObjs[Id].Fan[1], Id );
             if ( Lit >= 0 )
             {
+                if ( pCheck && !pCheck( pData, &p->F.M, Id, Lit, NULL, 0 ) ) {
+                    // A trivial node can no longer be exported as an AND.
+                    if ( Gie_Simplify(p->F.M.pObjs[Id].Fan[0],p->F.M.pObjs[Id].Fan[1]) >= 0 ) goto cleanup;
+                    goto finish;
+                }
                 Gie_Finish( &p->F.M, Lit >> 1 );
                 Dc3_LabelReplace( vParents, p->F.M.nObjs, Id, Lit );
                 Gie_Replace( &p->F.M, Id, Lit );
@@ -1392,6 +1400,8 @@ static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_
                 continue;
             }
             if ( !p->F.M.pObjs[Id].Hashed ) Gie_HashInsert( &p->F.M, Id );
+            pLeaves = NULL;
+            nLeaves = 0;
             NewStart = p->F.M.nObjs;
             OldAnds = p->F.M.nAnds;
             Neighbor = NULL;
@@ -1439,11 +1449,17 @@ static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_
             }
             Neighbor->Failed = 0;
             if ( GainF > GainW || ( GainF == GainW && p->F.FactorLevel <= p->PlanLevel ) )
+            {
                 Lit = Drf_BuildFactor( &p->F, &Cut );
+                pLeaves = Cut.Leaves;
+                nLeaves = Cut.nLeaves;
+            }
             else
             {
                 Dcr_RecipeSave( p, Id, Neighbor, &Cut4, GainW );
             build_w:
+                pLeaves = Cut4.Leaves;
+                nLeaves = Cut4.nLeaves;
                 if ( p->PlanLit >= 0 )
                     Lit = p->PlanLit;
                 else
@@ -1453,6 +1469,8 @@ static Gia_Man_t * Dc3_Run( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, Gia_
                 }
             }
         dc3_apply:
+            if ( Lit >= 0 && pCheck && !pCheck( pData, &p->F.M, Id, Lit, pLeaves, nLeaves ) )
+                Lit = -1;
             if ( Lit < 0 && NewStart == p->F.M.nObjs ) goto finish;
             if ( Lit >= 0 ) assert( !p->F.M.fKeepLevel || p->F.M.pObjs[Lit >> 1].Level <= p->F.M.pFans[Id].Required );
             if ( Lit >= 0 )
@@ -1511,6 +1529,22 @@ cleanup:
     Drf_ManRelease( &p->F );
     ABC_FREE( p );
     return pNew;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs mutable rewriting with a check before each substitution.]
+
+  Description [The callback receives the old node ID, the proposed literal,
+  and any cut leaves used to select it. A veto keeps the old node, or
+  returns NULL if its fanins already force structural simplification.
+  All substitutions start on the provided graph, including structural merges.]
+
+***********************************************************************/
+Gia_Man_t * Gia_ManDc3CheckTimed( Gia_Man_t * pGia, int fKeepLevel, Gie_CheckFunc_t pCheck, void * pData, abctime Deadline )
+{
+    if ( !pCheck || (Deadline && Util_StopAt(Deadline)) ) return NULL;
+    return Dc3_Run( pGia, fKeepLevel, 0, NULL, NULL, 0, Deadline, pCheck, pData );
 }
 
 /**Function*************************************************************
@@ -1645,7 +1679,7 @@ static Gia_Man_t * Dcb_Balance( Gia_Man_t * pOld, abctime Deadline )
     Gia_ManHashStart( pNew );
     Gia_ManForEachAnd ( pOld, o, Root )
     {
-        if ( Deadline && !(Root & 255) && Abc_ClockHr() >= Deadline )
+        if ( Deadline && !(Root & 255) && Util_StopAt(Deadline) )
             goto timeout;
         if ( Absorb[Root] ) continue;
         Vec_IntClear( vTodo );
@@ -1653,7 +1687,7 @@ static Gia_Man_t * Dcb_Balance( Gia_Man_t * pOld, abctime Deadline )
         Vec_IntPush( vTodo, 2 * Root );
         while ( Vec_IntSize( vTodo ) )
         {
-            if ( Deadline && !(++Work & 1023) && Abc_ClockHr() >= Deadline ) goto timeout;
+            if ( Deadline && !(++Work & 1023) && Util_StopAt(Deadline) ) goto timeout;
             Lit = Vec_IntPop( vTodo );
             Var = Lit >> 1;
             f = Gia_ManObj( pOld, Var );
@@ -1670,7 +1704,7 @@ static Gia_Man_t * Dcb_Balance( Gia_Man_t * pOld, abctime Deadline )
         }
         while ( Vec_IntSize( vHeap ) > 1 )
         {
-            if ( Deadline && !(++Work & 1023) && Abc_ClockHr() >= Deadline ) goto timeout;
+            if ( Deadline && !(++Work & 1023) && Util_StopAt(Deadline) ) goto timeout;
             a = Dcb_HeapRemove( pNew, vHeap, 0 );
             Pos = 0;
             b = Vec_IntEntry( vHeap, 0 );
@@ -1711,6 +1745,23 @@ cleanup:
 
 /**Function*************************************************************
 
+  Synopsis    [Balances associative ANDs and returns their source correspondences.]
+
+  SideEffects [Stores image literals in the source nodes' Value fields.
+  Absorbed nodes have no image. The caller owns the returned graph.]
+
+***********************************************************************/
+Gia_Man_t * Gia_ManAssocBalanceTimed( Gia_Man_t * p, abctime Deadline )
+{
+    if ( !p || Gia_ManHasChoices( p ) || Gia_ManMuxNum( p ) || Gia_ManXorNum( p ) || Gia_ManBufNum( p ) )
+        return NULL;
+    if ( Gia_ManIsSeqWithBoxes( p ) && !Gia_ManIsNormalized( p ) ) return NULL;
+    if ( Deadline && Util_StopAt( Deadline ) ) return NULL;
+    return Dcb_Balance( p, Deadline );
+}
+
+/**Function*************************************************************
+
   Synopsis    [Orchestrates balancing, rewriting, refactoring, and resubstitution.]
 
   Description [Returns a new GIA; ownership of the input stays with the caller. The
@@ -1728,14 +1779,14 @@ Gia_Man_t * Gia_ManDc3Timed( Gia_Man_t * p, int fKeep, int fVerbose, abctime Dea
     Gia_Man_t *q, *r;
     if ( !p || Gia_ManHasChoices( p ) || Gia_ManMuxNum( p ) || Gia_ManXorNum( p ) || Gia_ManBufNum( p ) ) return NULL;
     if ( Gia_ManIsSeqWithBoxes( p ) && !Gia_ManIsNormalized( p ) ) return NULL;
-    if ( Deadline && Abc_ClockHr() >= Deadline ) return NULL;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     q = Dcb_Balance( p, Deadline );
     if ( !q ) return NULL;
-    r = Dc3_Run( q, fKeep, fVerbose, NULL, NULL, 0, Deadline );
+    r = Dc3_Run( q, fKeep, fVerbose, NULL, NULL, 0, Deadline, NULL, NULL );
     Gia_ManStop( q );
     if ( !r ) return NULL;
     q = Rsub_ManPerformTimed( r, 10, 1, 1, fKeep, 0, fVerbose, Deadline );
-    if ( !q && Deadline && Abc_ClockHr() >= Deadline ) return r;
+    if ( !q && Deadline && Util_StopAt(Deadline) ) return r;
     Gia_ManStop( r );
     return q;
 }
@@ -1781,7 +1832,7 @@ Gia_Man_t * Gia_ManDc3SnapshotsTimed( Gia_Man_t * p, int fKeep, int fVerbose, Gi
     Gia_ManForEachObj( p, pObj, i )
         if ( !Gia_ObjIsCo(pObj) ) Vec_IntWriteEntry( v, i, (int)pObj->Value );
     Vec_PtrPush( vLabels, v );
-    r = Dc3_Run( q, fKeep, fVerbose, ppSnapshot, vLabels, fMore, Deadline );
+    r = Dc3_Run( q, fKeep, fVerbose, ppSnapshot, vLabels, fMore, Deadline, NULL, NULL );
     Gia_ManStop( q );
     return r;
 }

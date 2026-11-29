@@ -26,6 +26,7 @@
 #include <limits>
 
 #include "sat/cadical/cadical.hpp"
+#include "misc/util/utilSignal.h"
 
 ABC_NAMESPACE_CXX_HEADER_START
 namespace eSLIM2 {
@@ -91,7 +92,7 @@ namespace eSLIM2 {
   inline bool CadicalSolver::TimeoutTerminator::terminate() {
     auto current_time = std::chrono::steady_clock::now();
     std::chrono::duration<double> elapsed_seconds = current_time - start;
-    return elapsed_seconds.count() > max_runtime;
+    return elapsed_seconds.count() > max_runtime || Util_StopRequested();
   }
 
 

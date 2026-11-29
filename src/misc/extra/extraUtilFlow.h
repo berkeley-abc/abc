@@ -18,6 +18,7 @@
 #define ABC__misc__extra__extraUtilFlow_h
 
 #include "misc/util/abc_global.h"
+#include "misc/util/utilSignal.h"
 #include <limits.h>
 
 ABC_NAMESPACE_HEADER_START
@@ -110,7 +111,7 @@ static inline word Extra_FlowSolveTimed( Extra_Flow_t * p, int Source, int Sink,
     assert( Source >= 0 && Source < p->nVertices && Sink >= 0 && Sink < p->nVertices && Source != Sink );
     for ( ;; )
     {
-        if ( Deadline && Abc_ClockHr() >= Deadline ) return Limit;
+        if ( Deadline && Util_StopAt(Deadline) ) return Limit;
         memset( p->pParents, 0xFF, (size_t)p->nVertices * sizeof(int) );
         Head = 0;
         Tail = 1;
@@ -118,7 +119,7 @@ static inline word Extra_FlowSolveTimed( Extra_Flow_t * p, int Source, int Sink,
         p->pParents[Source] = -2;
         while ( Head < Tail && p->pParents[Sink] == -1 )
         {
-            if ( Deadline && !(Head & 1023) && Abc_ClockHr() >= Deadline ) return Limit;
+            if ( Deadline && !(Head & 1023) && Util_StopAt(Deadline) ) return Limit;
             From = p->pQueue[Head++];
             for ( e = p->pHeads[From]; e >= 0; e = p->pEdges[e].Next )
             {

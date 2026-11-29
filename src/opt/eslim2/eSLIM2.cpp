@@ -44,12 +44,18 @@ ABC_NAMESPACE_HEADER_END
 
 ABC_NAMESPACE_IMPL_START
 
+// Carry the optional serial AIG level bound through the search without
+// changing the public parameter structure used by existing library callers.
+struct Es2_RunParams : eSLIM2_ParamStruct {
+  int max_aig_level;
+};
+
 /**Function*************************************************************
 
   Synopsis    [Translates public options into an independently owned search configuration.]
 
 ***********************************************************************/
-static eSLIM2::eSLIM2Config eSLIM2_GetCfg(const eSLIM2_ParamStruct* params) {
+static eSLIM2::eSLIM2Config eSLIM2_GetCfg(const Es2_RunParams* params) {
   eSLIM2::eSLIM2Config config;
   config.apply_strash = params->apply_strash;
   config.mux_consensus = params->mux_consensus != 0;
@@ -79,7 +85,9 @@ static eSLIM2::eSLIM2Config eSLIM2_GetCfg(const eSLIM2_ParamStruct* params) {
     config.initial_depth_bound = params->initial_depth_bound != 0;
     config.protect_neutral_depth = params->protect_neutral_depth != 0;
     config.refine_depth = params->refine_depth != 0;
-    config.depth_target_percent = params->depth_target_percent;
+    config.depth_target_percent = params->max_aig_level >= 0 ? 0 : params->depth_target_percent;
+    if (params->max_aig_level >= 0)
+      config.area_depth_bound = params->max_aig_level + 1; // Internal timing includes the CO.
     config.permute_cache = params->permute_cache != 0;
     config.rewrite_mode = params->apply_inprocessing ? params->rewrite_mode : 0;
   }
@@ -243,8 +251,8 @@ namespace eSLIM2 {
   class eSLIM2Run {
 
     public:
-      static Gia_Man_t* runeSLIM2(Gia_Man_t* cir, const eSLIM2_ParamStruct* params);
-      static Abc_Ntk_t * runeSLIM2(Abc_Ntk_t * cir, const eSLIM2_ParamStruct* params);
+      static Gia_Man_t* runeSLIM2(Gia_Man_t* cir, const Es2_RunParams* params);
+      static Abc_Ntk_t * runeSLIM2(Abc_Ntk_t * cir, const Es2_RunParams* params);
 
     private:
       eSLIM2CirMan es_man;
@@ -263,8 +271,8 @@ namespace eSLIM2 {
 
       int nruns = 0;
 
-      eSLIM2Run(Gia_Man_t* cir, const eSLIM2_ParamStruct* params);
-      eSLIM2Run(Abc_Ntk_t* cir, const eSLIM2_ParamStruct* params, bool simplify);
+      eSLIM2Run(Gia_Man_t* cir, const Es2_RunParams* params);
+      eSLIM2Run(Abc_Ntk_t* cir, const Es2_RunParams* params, bool simplify);
 
       void setUpInprocessor();
       void runInprocessing();
@@ -282,7 +290,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Approach, typename Inprocessor>
-  eSLIM2Run<Approach, Inprocessor>::eSLIM2Run(Abc_Ntk_t* cir, const eSLIM2_ParamStruct* params, bool simplify_circuit)
+  eSLIM2Run<Approach, Inprocessor>::eSLIM2Run(Abc_Ntk_t* cir, const Es2_RunParams* params, bool simplify_circuit)
                             : es_man(cir, simplify_circuit), config(eSLIM2_GetCfg(params)), log(params->subcircuit_max_size), inprocessor(config)  {
     nruns = params->nruns;
     config.aig = false;
@@ -301,7 +309,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Approach, typename Inprocessor>
-  eSLIM2Run<Approach, Inprocessor>::eSLIM2Run(Gia_Man_t* cir, const eSLIM2_ParamStruct* params)
+  eSLIM2Run<Approach, Inprocessor>::eSLIM2Run(Gia_Man_t* cir, const Es2_RunParams* params)
                             : es_man(cir), config(eSLIM2_GetCfg(params)), log(params->subcircuit_max_size), inprocessor(config)  {
     nruns = params->nruns;
     if (!params->fix_seed) {
@@ -318,7 +326,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Approach, typename Inprocessor>
-  Gia_Man_t* eSLIM2Run<Approach, Inprocessor>::runeSLIM2(Gia_Man_t* cir, const eSLIM2_ParamStruct* params) {
+  Gia_Man_t* eSLIM2Run<Approach, Inprocessor>::runeSLIM2(Gia_Man_t* cir, const Es2_RunParams* params) {
     const auto started = std::chrono::steady_clock::now();
     eSLIM2Run<Approach, Inprocessor> eslim2_run(cir, params);
     // Conversion and the final checkpoint scale with graph size, not with
@@ -354,7 +362,7 @@ namespace eSLIM2 {
     gia_res->pName = name;
     gia_res->pSpec = spec;
     const bool retained = params->synthesis_approach == 1 &&
-        (Gia_ManAndNum(gia_res) > Gia_ManAndNum(cir) || Gia_ManLevelNum(gia_res) > Gia_ManLevelNum(cir));
+        (Gia_ManAndNum(gia_res) > Gia_ManAndNum(cir) || Gia_ManLevelNum(gia_res) > (params->max_aig_level >= 0 ? params->max_aig_level : Gia_ManLevelNum(cir)));
     if (retained) { Gia_ManStop(gia_res); gia_res = Gia_ManDup(cir); }
     eslim2_run.initial_area = Gia_ManAndNum(cir);
     eslim2_run.initial_delay = Gia_ManLevelNum(cir);
@@ -369,7 +377,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Approach, typename Inprocessor>
-  Abc_Ntk_t* eSLIM2Run<Approach, Inprocessor>::runeSLIM2(Abc_Ntk_t* cir, const eSLIM2_ParamStruct* params) {
+  Abc_Ntk_t* eSLIM2Run<Approach, Inprocessor>::runeSLIM2(Abc_Ntk_t* cir, const Es2_RunParams* params) {
     const auto started = std::chrono::steady_clock::now();
     bool simplify_circuit = true;
     eSLIM2Run<Approach, Inprocessor> eslim2_run(cir, params, simplify_circuit);
@@ -458,7 +466,7 @@ namespace eSLIM2 {
         area.depth_target_percent = 0;
         area.depth_floor = -1;
         area.initial_depth_bound = true;
-        area.area_depth_bound = initial_delay;
+        area.area_depth_bound = config.area_depth_bound >= 0 ? config.area_depth_bound : initial_delay;
         area.refine_depth = false;
         if (area.rewrite_mode) area.rewrite_mode = area.rewrite_mode >= 5 ? 6 : 4;
         Approach::applyeSLIM2(es_man, area, log);
@@ -843,7 +851,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Circuitrepresentation, typename Inprocessor, typename Minimizer, typename Approach>
-  Circuitrepresentation* runeSLIM2(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+  Circuitrepresentation* runeSLIM2(Circuitrepresentation * cir, const Es2_RunParams* params) {
     return eSLIM2Run<Approach, Inprocessor>::runeSLIM2(cir, params);
   }
 
@@ -853,7 +861,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Circuitrepresentation, typename Inprocessor, typename Minimizer, typename Validator, typename SearchDirection, typename BiasSelector, typename RootSelector>
-  Circuitrepresentation* toggleWindowing(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+  Circuitrepresentation* toggleWindowing(Circuitrepresentation * cir, const Es2_RunParams* params) {
     if (params->nWindows > 0 || params->ncores > 1) {
       return runeSLIM2<Circuitrepresentation, Inprocessor, Minimizer, WindowMan<Minimizer, RandomizedBFSSelection<Validator, RootSelector, SearchDirection, BiasSelector>>>(cir, params);
     } else {
@@ -868,7 +876,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Circuitrepresentation, typename Inprocessor, typename Minimizer, typename Validator, typename SearchDirection, typename BiasSelector>
-  Circuitrepresentation* setTabooApproach(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+  Circuitrepresentation* setTabooApproach(Circuitrepresentation * cir, const Es2_RunParams* params) {
     if (params->use_taboo_list) {
       return toggleWindowing<Circuitrepresentation, Inprocessor, Minimizer, Validator, SearchDirection, BiasSelector, TabooRootSelector>(cir, params);
     } else {
@@ -882,7 +890,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Circuitrepresentation, typename Inprocessor, typename Minimizer, typename Validator, typename SearchDirection>
-  Circuitrepresentation* setBiasApproach(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+  Circuitrepresentation* setBiasApproach(Circuitrepresentation * cir, const Es2_RunParams* params) {
     if (params->critical_path_selection_bias) {
       return toggleWindowing<Circuitrepresentation, Inprocessor, Minimizer, Validator, SearchDirection, CriticalPathBiasSelector, CriticalPathSelector>(cir, params);
     } else {
@@ -898,7 +906,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Circuitrepresentation, typename Inprocessor, typename Minimizer, typename Validator>
-  Circuitrepresentation* setSearchDirection(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+  Circuitrepresentation* setSearchDirection(Circuitrepresentation * cir, const Es2_RunParams* params) {
     if (params->forward_search) {
       return setBiasApproach<Circuitrepresentation, Inprocessor, Minimizer, Validator, ForwardSearch>(cir, params);
     } else {
@@ -912,7 +920,7 @@ namespace eSLIM2 {
 
 ***********************************************************************/
   template <typename Circuitrepresentation>
-  Circuitrepresentation* setMinimizer(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+  Circuitrepresentation* setMinimizer(Circuitrepresentation * cir, const Es2_RunParams* params) {
     switch (params->synthesis_approach) {
       case 0:
         if (params->apply_inprocessing) {
@@ -959,7 +967,7 @@ namespace eSLIM2 {
 template <typename Circuitrepresentation,
           typename std::enable_if_t<std::is_same_v<Circuitrepresentation, Gia_Man_t> ||
                                     std::is_same_v<Circuitrepresentation, Abc_Ntk_t>, int> = 0>
-Circuitrepresentation* runeSLIM2(Circuitrepresentation * cir, const eSLIM2_ParamStruct* params) {
+Circuitrepresentation* runeSLIM2(Circuitrepresentation * cir, const Es2_RunParams* params) {
   if (params->synthesis_approach < 0 || params->synthesis_approach > 3 ||
       params->verbosity_level < 0 || params->verbosity_level > 3) {
     Abc_Print(-1, "eSLIM2: mode and verbosity must be between 0 and 3.\n");
@@ -1059,7 +1067,13 @@ Circuitrepresentation* runeSLIM2(Circuitrepresentation * cir, const eSLIM2_Param
   Synopsis    [Optimizes the supplied circuit with the configured eSLIM2 search.]
 
 ***********************************************************************/
-Gia_Man_t* applyeSLIM2(Gia_Man_t * pGia, const eSLIM2_ParamStruct* params) {
+Gia_Man_t* applyeSLIM2WithLevelLimit(Gia_Man_t * pGia, const eSLIM2_ParamStruct* params, int maxLevel) {
+  if (maxLevel < -1 || maxLevel == INT_MAX ||
+      (maxLevel >= 0 && (params->synthesis_approach != 1 || params->ncores != 1 ||
+                         params->nWindows))) {
+    Abc_Print(-1, "eSLIM2: the absolute depth bound requires serial mode 1 and must allow the input depth.\n");
+    return NULL;
+  }
   if (params->synthesis_approach == 1 && !params->aig) {
     Abc_Print(-1, "Mode 1 requires AND gates; XOR node counts do not reflect the exported AIG cost.\n");
     return NULL;
@@ -1079,7 +1093,19 @@ Gia_Man_t* applyeSLIM2(Gia_Man_t * pGia, const eSLIM2_ParamStruct* params) {
 
   std::unique_ptr<Gia_Man_t, decltype(&Gia_ManStop)> cleaned(nullptr, &Gia_ManStop);
   if (Gia_ManHasDangling(pGia)) { cleaned.reset(Gia_ManCleanup(pGia)); pGia = cleaned.get(); }
-  return runeSLIM2(pGia, params);
+  if (maxLevel >= 0 && maxLevel < Gia_ManLevelNum(pGia)) {
+    Abc_Print(-1, "eSLIM2: the absolute depth bound must allow the input depth.\n");
+    return NULL;
+  }
+  Es2_RunParams run{*params, maxLevel};
+  return runeSLIM2(pGia, &run);
+}
+
+/**Function*************************************************************
+  Synopsis    [Runs AIG optimization with the standard relative timing policy.]
+***********************************************************************/
+Gia_Man_t* applyeSLIM2(Gia_Man_t * pGia, const eSLIM2_ParamStruct* params) {
+  return applyeSLIM2WithLevelLimit(pGia, params, -1);
 }
 
 /**Function*************************************************************
@@ -1102,7 +1128,8 @@ Abc_Ntk_t* applyelSLIM2(Abc_Ntk_t * ntk, const eSLIM2_ParamStruct* params) {
     std::cout << "eSLIM2: only combinational circuits are supported; use combinational preprocessing first.\n";
     return NULL;
   }
-  return runeSLIM2(ntk, params);
+  Es2_RunParams run{*params, -1};
+  return runeSLIM2(ntk, &run);
 }
 
 

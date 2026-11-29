@@ -257,6 +257,7 @@ struct Gia_Man_t_
     Vec_Int_t *    vMFFCsInfo;    // MFFC information
     Vec_Int_t *    vMFFCsLuts;        // MFFCs for each lut
     Vec_Ptr_t *    vLutsRankings;     // LUTs rankings of inputs
+    double         dSavedArea;        // measured solution area at MappedDelay, or -1 if unavailable
 };
 
 
@@ -1575,14 +1576,19 @@ extern Gia_Man_t *         If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par
 extern Gia_Man_t *         If2_ManPerformMapping( Gia_Man_t * pGia, If2_Par_t * pPars );
 //=== giaIf3.c ============================================================
 extern void                If3_ManSetDefaultPars( If3_Par_t * pPars );
+extern Gia_Man_t *         If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline );
 extern Gia_Man_t *         If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars );
+extern Gia_Man_t *         If3_ManPackMappingTimed( Gia_Man_t * pGia, int nLutSize, int fKeepLevel, abctime Deadline );
 //=== giaDc3.c ============================================================
 extern Gia_Man_t *         Gia_ManDc3( Gia_Man_t * pGia, int fKeepLevel, int fVerbose );
+extern Gia_Man_t *         Gia_ManAssocBalanceTimed( Gia_Man_t * pGia, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDc3Timed( Gia_Man_t * p, int fKeepLevel, int fVerbose, abctime Deadline );
 //=== giaDch2.c ===========================================================
+extern Gia_Man_t *         Gia_ManDch2SnapshotsTimed( Gia_Man_t * pGia, int nSnapshots, int fKeepLevel, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDch2Timed( Gia_Man_t * p, int fKeepLevel, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDch2( Gia_Man_t * p, int nSnapshots, int nConfs, int nConfsChoice, int fKeepLevel, int fVerbose );
 extern Gia_Man_t *         Gia_ManDch2Construct( Gia_Man_t * pGia, int fKeepLevel, int fVerbose );
+extern Gia_Man_t *         Gia_ManDch2ConstructTimed( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDch2ConstructWith( Gia_Man_t * pGia, Gia_Man_t * pExtra, int fKeepLevel, int fVerbose );
 extern Gia_Man_t *         Gia_ManDch2DeriveChoices( Gia_Man_t * pGia );
 //=== giaNf.c ============================================================

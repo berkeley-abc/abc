@@ -977,7 +977,7 @@ void Cec_ManSimCreateInfo( Cec_ManSim_t * p, Vec_Ptr_t * vInfoCis, Vec_Ptr_t * v
 
 /**Function*************************************************************
 
-  Synopsis    [Returns 1 if the bug is found.]
+  Synopsis    [Returns 1 for a counterexample and -1 for an interrupted bounded sweep.]
 
   Description []
                
@@ -1018,6 +1018,8 @@ int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
     // perform simulation
     if ( p->pAig->nSimWords )
     {
+        if ( Cec_ManIsStopped(p->pLimits) )
+            return -1;
         p->nWords = 2*p->pAig->nSimWords;
         assert( Vec_WrdSize(p->pAig->vSimsPi) == Gia_ManCiNum(p->pAig) * p->pAig->nSimWords ); 
         //Cec_ManSimCreateInfo( p, p->vCiSimInfo, p->vCoSimInfo );
@@ -1036,6 +1038,8 @@ int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
                 Gia_ManEquivPrintClasses( p->pAig, 0, Cec_MemUsage(p) );
             for ( i = 0; i < 4; i++ )
             {
+                if ( Cec_ManIsStopped(p->pLimits) )
+                    return -1;
                 Cec_ManSimCreateInfo( p, p->vCiSimInfo, p->vCoSimInfo );
                 if ( Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo ) )
                     return 1;
@@ -1049,7 +1053,7 @@ int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
 
 /**Function*************************************************************
 
-  Synopsis    [Returns 1 if the bug is found.]
+  Synopsis    [Returns 1 for a counterexample and -1 for an interrupted bounded sweep.]
 
   Description []
                
@@ -1065,6 +1069,8 @@ int Cec_ManSimClassesRefine( Cec_ManSim_t * p )
     p->nWords = p->pPars->nWords;
     for ( i = 0; i < p->pPars->nRounds; i++ )
     {
+        if ( Cec_ManIsStopped(p->pLimits) )
+            return -1;
         if ( (i % (p->pPars->nRounds / 5)) == 0 && p->pPars->fVerbose )
             Gia_ManEquivPrintClasses( p->pAig, 0, Cec_MemUsage(p) );
         Cec_ManSimCreateInfo( p, p->vCiSimInfo, p->vCoSimInfo );

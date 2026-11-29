@@ -28,6 +28,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include <float.h>
 #include <limits.h>
 #include "gia.h"
@@ -125,6 +126,7 @@ typedef struct Nf2_Man_t_ Nf2_Man_t;
 struct Nf2_Man_t_
 {
     abctime         Deadline;       // Wall-clock cutoff for a speculative mapping pass.
+    int             fStopped;       // A partially computed round cannot resume.
     // user data
     Gia_Man_t *     pGia;           // derived manager
     Tim_Man_t *     pManTim;        // timing manager
@@ -1720,7 +1722,7 @@ static void Nf2_ManComputeCuts( Nf2_Man_t * p )
     Gia_Obj_t * pObj; int i,Arrival;
     if ( p->pManTim ) Tim_ManIncrementTravId(p->pManTim);
     Gia_ManForEachObjWithBoxes(p->pGia,pObj,i)
-        if ( p->Deadline && !(i & 31) && Abc_ClockHr() >= p->Deadline ) return;
+        if ( p->Deadline && !(i & 31) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         else if ( Gia_ObjIsBuf(pObj) ) Nf2_ObjPrepareBuf(p,pObj);
         else if ( Gia_ObjIsAnd(pObj) ) Nf2_ObjMergeOrder(p,i);
         else if ( Gia_ObjIsCi(pObj) )
@@ -2385,7 +2387,7 @@ static void Nf2_ManComputeMapping( Nf2_Man_t * p )
     if ( p->pManTim )
         Tim_ManIncrementTravId( p->pManTim );
     Gia_ManForEachObjWithBoxes( p->pGia, pObj, i )
-        if ( p->Deadline && !(i & 31) && Abc_ClockHr() >= p->Deadline ) return;
+        if ( p->Deadline && !(i & 31) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         else if ( Gia_ObjIsBuf(pObj) )
             Nf2_ObjPrepareBuf( p, pObj );
         else if ( Gia_ObjIsAnd(pObj) )
@@ -3131,7 +3133,7 @@ static void Nf2_ManComputeMappingEla( Nf2_Man_t * p )
     Nf2_ManSetOutputRequireds( p, 1 );
     Gia_ManForEachObjReverseWithBoxes( p->pGia, pObj, i )
     {
-        if ( p->Deadline && !(i & 31) && Abc_ClockHr() >= p->Deadline ) return;
+        if ( p->Deadline && !(i & 31) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         if ( Gia_ObjIsBuf(pObj) )
         {
             int reqTime, iObj;
@@ -3509,7 +3511,7 @@ static void Nf2_ManSweepCovers( Nf2_Man_t * p, Nf2_Sweep_t * sweep, abctime cost
         p->pPars->MapDelayTarget = target;
         --left; ++p->Iter;
         Nf2_ManComputeMappingEla(p);
-        if ( p->Deadline && Abc_ClockHr() >= p->Deadline ) break;
+        if ( p->Deadline && (p->fStopped || Util_StopAt(p->Deadline)) ) break;
         Nf2_ManUpdateStats(p);
         Nf2_ManFinalTiming(p);
         if ( p->Deadline ) cost = Abc_ClockHr()-now;
@@ -3556,7 +3558,7 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
     }
     if ( Gia_ManHasChoices(pGia) ) Gia_ManSetPhase(pGia);
     Nf2_ManComputeCuts( p );
-    if ( Deadline && Abc_ClockHr() >= Deadline ) goto cleanup;
+    if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto cleanup;
     // Child binding programs are needed only while importing the choices.
     ABC_FREE( p->pChoiceOffsets );
     ABC_FREE( p->vChoiceValues.pArray );
@@ -3564,7 +3566,7 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
     for ( p->Iter = 0; p->Iter < p->pPars->nRounds; p->Iter++ )
     {
         if ( p->Iter ) Nf2_ManComputeMapping( p );
-        if ( Deadline && Abc_ClockHr() >= Deadline ) goto cleanup;
+        if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto cleanup;
         Nf2_ManSetMapRefs( p );
         Nf2_ManPrintStats( p, p->Iter || pPars->fAreaOnly ? "Area " : "Delay" );
         // An interrupted flow or first exact-area pass has incomplete node
@@ -3594,7 +3596,7 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
         StartEla = Deadline ? Abc_ClockHr() : 0;
         if ( Deadline && LastEla && Deadline-StartEla <= LastEla + LastEla/4 ) break;
         Nf2_ManComputeMappingEla( p );
-        if ( Deadline && Abc_ClockHr() >= Deadline ) goto cleanup;
+        if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto cleanup;
         Nf2_ManUpdateStats( p );
         Nf2_ManPrintStats( p, "Ela  " );
         if ( Deadline ) LastEla = Abc_ClockHr()-StartEla;
@@ -3839,7 +3841,7 @@ int Nf2_ManSweepDelay( Gia_Man_t * p, int MaxDelay, int nSteps, abctime Deadline
     Nf2_Sweep_t sweep = {MaxDelay, nSteps, 0, pVisit, pData};
     if ( !p || !pVisit || !pMio || !pAmap || p->vCellMapping || p->pManTime || Gia_ManHasChoices(p) ||
          Gia_ManRegNum(p) || Gia_ManMuxNum(p) || Gia_ManBufNum(p) || Gia_ManObjNum(p) > INT_MAX/20 ||
-         nSteps < 1 || MaxDelay <= 0 || MaxDelay >= SCL_INFINITY || (Deadline && Abc_ClockHr() >= Deadline) ) return 0;
+         nSteps < 1 || MaxDelay <= 0 || MaxDelay >= SCL_INFINITY || (Deadline && Util_StopAt(Deadline)) ) return 0;
     Amap_LibReadPatterns(pAmap, &patterns);
     if ( patterns.nNodes >= 2048 ) return 0;
     Nf2_ManSetDefaultPars(&pars);

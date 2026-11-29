@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "lms.h"
 #include "aig/gia/gia.h"
 #include "misc/util/utilTruth.h"
@@ -383,7 +384,7 @@ static int Lmc_Collect( Gia_Man_t * pGia, int nCutsMax, const int * pLimits,
     Gia_ManForEachAnd(pGia, pObj, Id)
     {
         Lmc_Cut_t * pFans[2];
-        if ( Deadline && !(Id & 31) && Abc_ClockHr() >= Deadline )
+        if ( Deadline && !(Id & 31) && Util_StopAt(Deadline) )
         { fStopped = 1; goto cleanup; }
         i0 = Gia_ObjFaninId0p(pGia, pObj);
         i1 = Gia_ObjFaninId1p(pGia, pObj);
