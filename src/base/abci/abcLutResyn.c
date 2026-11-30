@@ -28,8 +28,6 @@ ABC_NAMESPACE_IMPL_START
 #define LUTRESYN_LEAF_MAX   11
 #define LUTRESYN_WORD_MAX   ( 1 << ( LUTRESYN_LEAF_MAX - 6 ) )
 #define LUTRESYN_SLICE_MAX  ( 1 << 5 )
-#define LUTRESYN_KIND_MAX   ( 1 << 6 )
-#define LUTRESYN_M3_TRY_MAX 20000
 #define LUTRESYN_CUT_EXPAND_MAX 16
 #define LUTRESYN_CUT_TRY_MAX    2
 #define LUTRESYN_CUT_CAND_MAX   16
@@ -46,14 +44,11 @@ typedef struct Abc_LutResynSol_t_
     int              nLeaves;                      // one-LUT solution
     int              pLeaves[LUTRESYN_LEAF_MAX];   // one-LUT solution: indices into vLeaves
     word             Truth1[LUTRESYN_WORD_MAX];    // one-LUT solution: truth over pLeaves
-    int              nG;                           // two/three-LUT solution: first prefix g1
-    int              pGLeaves[LUTRESYN_LEAF_MAX];  // two/three-LUT solution: indices into vLeaves
-    word             TruthG;                       // two/three-LUT solution: truth over pGLeaves
-    int              nG2;                          // three-LUT solution: second prefix g2
-    int              pG2Leaves[LUTRESYN_LEAF_MAX]; // three-LUT solution: indices into vLeaves
-    word             TruthG2;                      // three-LUT solution: truth over pG2Leaves
-    int              nH;                           // two/three-LUT solution: suffix h
-    int              pHLeaves[LUTRESYN_LEAF_MAX];  // suffix h: -1 marks g1, -2 marks g2
+    int              nG;                           // two-LUT solution: first prefix g
+    int              pGLeaves[LUTRESYN_LEAF_MAX];  // two-LUT solution: indices into vLeaves
+    word             TruthG;                       // two-LUT solution: truth over pGLeaves
+    int              nH;                           // two-LUT solution: suffix h
+    int              pHLeaves[LUTRESYN_LEAF_MAX];  // suffix h: -1 marks g
     word             TruthH;                       // suffix h: truth over pHLeaves
 } Abc_LutResynSol_t;
 
@@ -110,13 +105,12 @@ static unsigned Abc_LutResynCacheHash( word * pTruth, int n, unsigned MaskCrit )
   Synopsis    [Looks up the decomposition of a truth table.]
 
   Description [The key is the cone truth table, the number of leaves, and
-  the level-class mask: two bits per essential leaf encode whether its
-  level is <= ReqLevel-3, == ReqLevel-2, or == ReqLevel-1. Every timing
-  check of the search compares a leaf level against ReqLevel-1, ReqLevel-2,
-  or ReqLevel-3 (the latter is the prefix check of the chain decomposition),
-  so the outcome of the whole search is fully determined by this key.
-  Both successful and failed searches are cached; failed entries are stored
-  with Mode=0.]
+  the level-class mask: one bit per essential leaf records whether its level
+  is ReqLevel-1 (a leaf that the two-LUT split cannot push through a prefix),
+  and a second bit records ReqLevel-2. Every timing check of the search
+  compares a leaf level against ReqLevel-1 or ReqLevel-2, so the outcome of
+  the whole search is fully determined by this key. Both successful and
+  failed searches are cached; failed entries are stored with Mode=0.]
 
 ***********************************************************************/
 static Abc_LutResynSol_t * Abc_LutResynCacheLookup( Abc_LutResynCacheMgr_t * pCache, word * pTruth, int n, unsigned MaskCrit )
@@ -253,17 +247,25 @@ static void Abc_LutResynToKit( word * pTruth, int nVars, unsigned * pKit )
 
 /**Function*************************************************************
 
-  Synopsis    [Counts the fanouts of a node that are outside the cone.]
+  Synopsis    [Returns 1 if the node has fanouts outside the cone.]
 
-  Description [A node with outside fanouts is duplicated when absorbed.]
+  Description [A node with outside fanouts is duplicated when absorbed.
+  The callers only test for the existence of an outside fanout, so the scan
+  stops at the first one. Since the cone has no more fanouts inside it than
+  it has nodes, a fanout count above the cone size settles the answer without
+  walking the fanout list at all. Both guards matter for nodes such as clock
+  and reset nets, which can drive thousands of fanouts.]
 
 ***********************************************************************/
 static int Abc_LutResynLeafOutside( Vec_Ptr_t * vCone, Abc_Obj_t * pObj )
 {
-    int k, nOutside = 0;
+    int k;
+    if ( Abc_ObjFanoutNum(pObj) > Vec_PtrSize(vCone) )
+        return 1;
     for ( k = 0; k < Abc_ObjFanoutNum(pObj); k++ )
-        nOutside += Vec_PtrFind( vCone, Abc_ObjFanout(pObj, k) ) == -1;
-    return nOutside;
+        if ( Vec_PtrFind( vCone, Abc_ObjFanout(pObj, k) ) == -1 )
+            return 1;
+    return 0;
 }
 
 /**Function*************************************************************
@@ -281,7 +283,7 @@ static int Abc_LutResynCollectCone( Abc_Obj_t * pRoot, int nLutSize, int nMaxExt
 {
     int nLeafMax = Abc_MinInt( LUTRESYN_LEAF_MAX, 2 * nLutSize - 1 );
     Abc_Obj_t * pObj, * pFanin;
-    int i, k, Best, BestDelta, Delta, nNew, nOutside, nExt = 0, fExt, fBestExt = 0;
+    int i, k, Best, BestDelta, Delta, nNew, nExt = 0, fExt, fBestExt = 0;
     Vec_PtrClear( vCone );
     Vec_PtrClear( vLeaves );
     if ( Abc_ObjFaninNum(pRoot) > nLeafMax )
@@ -299,8 +301,7 @@ static int Abc_LutResynCollectCone( Abc_Obj_t * pRoot, int nLutSize, int nMaxExt
             pObj = (Abc_Obj_t *)Vec_PtrEntry( vLeaves, i );
             if ( !Abc_ObjIsNode(pObj) || pObj->pData == NULL || Abc_ObjFanoutNum(pObj) == 0 )
                 continue;
-            nOutside = Abc_LutResynLeafOutside( vCone, pObj );
-            fExt = nOutside > 0;
+            fExt = Abc_LutResynLeafOutside( vCone, pObj );
             if ( fExt && nExt >= nMaxExt )
                 continue;
             nNew = 0;
@@ -349,7 +350,7 @@ static void Abc_LutResynCollectCuts_rec( Vec_Ptr_t * vCone, Vec_Ptr_t * vLeaves,
 {
     Abc_Obj_t * pObj, * pFanin;
     int pOrder[LUTRESYN_LEAF_MAX], pDelta[LUTRESYN_LEAF_MAX], pExt[LUTRESYN_LEAF_MAX];
-    int nAvail = 0, i, j, k, nLeavesOld, nNew, nOutside, Delta, fExt;
+    int nAvail = 0, i, j, k, nLeavesOld, nNew, Delta, fExt;
     if ( Vec_PtrSize(vCone) >= 2 && Vec_PtrSize(vLeaves) <= nLeafMax && *pnCands < LUTRESYN_CUT_CAND_MAX )
     {
         pCands[*pnCands].vCone = Vec_PtrDup( vCone );
@@ -366,8 +367,7 @@ static void Abc_LutResynCollectCuts_rec( Vec_Ptr_t * vCone, Vec_Ptr_t * vLeaves,
         pObj = (Abc_Obj_t *)Vec_PtrEntry( vLeaves, i );
         if ( !Abc_ObjIsNode(pObj) || pObj->pData == NULL || Abc_ObjFanoutNum(pObj) == 0 )
             continue;
-        nOutside = Abc_LutResynLeafOutside( vCone, pObj );
-        fExt = nOutside > 0;
+        fExt = Abc_LutResynLeafOutside( vCone, pObj );
         if ( fExt && nExtUsed >= nMaxExt )
             continue;
         nNew = 0;
@@ -759,204 +759,6 @@ static int Abc_LutResynTryPartition( Abc_LutResynSol_t * pSol, word * pTruth, in
 
 /**Function*************************************************************
 
-  Synopsis    [Tries a three-LUT decomposition with two prefixes.]
-
-  Description [The variables are split into Free, Bound1, Bound2, and
-  Shared. The prefixes are g1(Bound1, Shared) and g2(Bound2, Shared); the
-  suffix is h(Free, Shared, g1, g2). For every assignment of Shared, the
-  slices of the function over Free, indexed by (Bound1, Bound2), must
-  depend on (Bound1, Bound2) only through a class of Bound1 (at most two)
-  and a class of Bound2 (at most two). Then g1 and g2 compute the class
-  numbers and h implements the suffix.]
-
-***********************************************************************/
-static int Abc_LutResynTryPartition3( Abc_LutResynSol_t * pSol, word * pTruth, int n, int * pPerm, int * pLev, int ReqLevel,
-                                    int * pFree, int nFree, int * pBound1, int nBound1,
-                                    int * pBound2, int nBound2, int * pShared, int nShared )
-{
-    word Buf[LUTRESYN_WORD_MAX];
-    word * pSlices;
-    word TruthG1 = 0, TruthG2 = 0, TruthH = 0;
-    int pOrder[16], pMap1[16], pMap2[16], pHMap[16];
-    int pRowKind[LUTRESYN_KIND_MAX], pColKind[LUTRESYN_KIND_MAX];
-    int nWords = Abc_TtWordNum( n );
-    int nFbits = 1 << nFree, nSbits = 1 << nShared;
-    int nB1bits = 1 << nBound1, nB2bits = 1 << nBound2;
-    int i, k, s, b1, b2, f, pos, idx, nG1, nG2, nH;
-    int MaxFree, MaxRest, fOk;
-    assert( nFree + nBound1 + nBound2 + nShared == n );
-    assert( nBound1 > 0 && nBound2 > 0 );
-    assert( nShared <= 5 && nBound1 + nShared <= 6 && nBound2 + nShared <= 6 && nFree + nShared + 2 <= 6 );
-    // timing: Free arrives by ReqLevel-1; prefix inputs by ReqLevel-2;
-    // the prefixes have level ReqLevel-1 and the suffix ReqLevel
-    MaxFree = -1;
-    for ( i = 0; i < nFree; i++ )
-        MaxFree = Abc_MaxInt( MaxFree, pLev[pFree[i]] );
-    MaxRest = -1;
-    for ( i = 0; i < nBound1; i++ )
-        MaxRest = Abc_MaxInt( MaxRest, pLev[pBound1[i]] );
-    for ( i = 0; i < nBound2; i++ )
-        MaxRest = Abc_MaxInt( MaxRest, pLev[pBound2[i]] );
-    for ( i = 0; i < nShared; i++ )
-        MaxRest = Abc_MaxInt( MaxRest, pLev[pShared[i]] );
-    if ( MaxFree + 1 > ReqLevel || MaxRest > ReqLevel - 2 )
-        return 0;
-    // reorder the truth as [Free, Bound1, Bound2, Shared]
-    pos = 0;
-    for ( i = 0; i < nFree; i++ )
-        pOrder[pos++] = pFree[i];
-    for ( i = 0; i < nBound1; i++ )
-        pOrder[pos++] = pBound1[i];
-    for ( i = 0; i < nBound2; i++ )
-        pOrder[pos++] = pBound2[i];
-    for ( i = 0; i < nShared; i++ )
-        pOrder[pos++] = pShared[i];
-    assert( pos == n );
-    Abc_TtCopy( Buf, pTruth, nWords, 0 );
-    Abc_TtPermute( Buf, pOrder, n );
-    // for every shared assignment, check the (Bound1, Bound2) matrix of slices
-    pSlices = ABC_ALLOC( word, nB1bits * nB2bits );
-    fOk = 1;
-    for ( s = 0; s < nSbits && fOk; s++ )
-    {
-        int pRowRep[2] = { -1, -1 }, pColRep[2] = { -1, -1 }, nRows = 0, nCols = 0;
-        // extract all slices
-        for ( b1 = 0; b1 < nB1bits; b1++ )
-            for ( b2 = 0; b2 < nB2bits; b2++ )
-            {
-                word Slice = 0;
-                for ( f = 0; f < nFbits; f++ )
-                {
-                    idx = f | (b1 << nFree) | (b2 << (nFree + nBound1)) | (s << (nFree + nBound1 + nBound2));
-                    if ( (Buf[idx>>6] >> (idx & 63)) & 1 )
-                        Slice |= (word)1 << f;
-                }
-                pSlices[b1 * nB2bits + b2] = Slice;
-            }
-        // classify the rows (at most two classes)
-        for ( b1 = 0; b1 < nB1bits && fOk; b1++ )
-        {
-            for ( k = 0; k < nRows; k++ )
-            {
-                int b1r = pRowRep[k], fSame = 1;
-                for ( b2 = 0; b2 < nB2bits; b2++ )
-                    if ( pSlices[b1*nB2bits + b2] != pSlices[b1r*nB2bits + b2] )
-                    {
-                        fSame = 0;
-                        break;
-                    }
-                if ( fSame )
-                    break;
-            }
-            if ( k < nRows )
-                pRowKind[b1] = k;
-            else if ( nRows < 2 )
-            {
-                pRowRep[nRows] = b1;
-                pRowKind[b1] = nRows++;
-            }
-            else
-                fOk = 0;
-        }
-        // classify the columns (at most two classes)
-        for ( b2 = 0; b2 < nB2bits && fOk; b2++ )
-        {
-            for ( k = 0; k < nCols; k++ )
-            {
-                int b2r = pColRep[k], fSame = 1;
-                for ( b1 = 0; b1 < nB1bits; b1++ )
-                    if ( pSlices[b1*nB2bits + b2] != pSlices[b1*nB2bits + b2r] )
-                    {
-                        fSame = 0;
-                        break;
-                    }
-                if ( fSame )
-                    break;
-            }
-            if ( k < nCols )
-                pColKind[b2] = k;
-            else if ( nCols < 2 )
-            {
-                pColRep[nCols] = b2;
-                pColKind[b2] = nCols++;
-            }
-            else
-                fOk = 0;
-        }
-        if ( !fOk )
-            break;
-        // the class numbers must determine the slice
-        for ( b1 = 0; b1 < nB1bits && fOk; b1++ )
-            for ( b2 = 0; b2 < nB2bits; b2++ )
-                if ( pSlices[b1*nB2bits + b2] !=
-                     pSlices[pRowRep[pRowKind[b1]]*nB2bits + pColRep[pColKind[b2]]] )
-                {
-                    fOk = 0;
-                    break;
-                }
-        if ( !fOk )
-            break;
-        // add this shared assignment to g1 and g2
-        for ( b1 = 0; b1 < nB1bits; b1++ )
-            if ( pRowKind[b1] )
-                TruthG1 |= (word)1 << (b1 | (s << nBound1));
-        for ( b2 = 0; b2 < nB2bits; b2++ )
-            if ( pColKind[b2] )
-                TruthG2 |= (word)1 << (b2 | (s << nBound2));
-        // fill the four planes of the suffix
-        for ( k = 0; k < 4; k++ )
-        {
-            int g1 = k & 1, g2 = (k >> 1) & 1;
-            int r = (g1 < nRows) ? pRowRep[g1] : pRowRep[0];
-            int c = (g2 < nCols) ? pColRep[g2] : pColRep[0];
-            word Slice = pSlices[r*nB2bits + c];
-            for ( f = 0; f < nFbits; f++ )
-                if ( (Slice >> f) & 1 )
-                    TruthH |= (word)1 << (f | (s << nFree) | (g1 << (nFree + nShared)) | (g2 << (nFree + nShared + 1)));
-        }
-    }
-    ABC_FREE( pSlices );
-    if ( !fOk )
-        return 0;
-    // minimize the pins
-    for ( i = 0; i < nBound1 + nShared; i++ )
-        pMap1[i] = i;
-    for ( i = 0; i < nBound2 + nShared; i++ )
-        pMap2[i] = i;
-    for ( i = 0; i < nFree + nShared + 2; i++ )
-        pHMap[i] = i;
-    nG1 = Abc_Tt6MinBase( &TruthG1, pMap1, nBound1 + nShared );
-    nG2 = Abc_Tt6MinBase( &TruthG2, pMap2, nBound2 + nShared );
-    nH  = Abc_Tt6MinBase( &TruthH,  pHMap, nFree + nShared + 2 );
-    if ( nG1 == 0 || nG2 == 0 || nH == 0 )
-        return 0;
-    pSol->Mode = 3;
-    pSol->nG = nG1;
-    for ( i = 0; i < nG1; i++ )
-        pSol->pGLeaves[i] = pPerm[ pMap1[i] < nBound1 ? pBound1[pMap1[i]] : pShared[pMap1[i] - nBound1] ];
-    pSol->TruthG = TruthG1;
-    pSol->nG2 = nG2;
-    for ( i = 0; i < nG2; i++ )
-        pSol->pG2Leaves[i] = pPerm[ pMap2[i] < nBound2 ? pBound2[pMap2[i]] : pShared[pMap2[i] - nBound2] ];
-    pSol->TruthG2 = TruthG2;
-    pSol->nH = nH;
-    for ( i = 0; i < nH; i++ )
-    {
-        if ( pHMap[i] < nFree )
-            pSol->pHLeaves[i] = pPerm[ pFree[pHMap[i]] ];
-        else if ( pHMap[i] < nFree + nShared )
-            pSol->pHLeaves[i] = pPerm[ pShared[pHMap[i] - nFree] ];
-        else if ( pHMap[i] == nFree + nShared )
-            pSol->pHLeaves[i] = -1;
-        else
-            pSol->pHLeaves[i] = -2;
-    }
-    pSol->TruthH = TruthH;
-    return 1;
-}
-
-/**Function*************************************************************
-
   Synopsis    [Enumerates the Free subset for a given Shared subset.]
 
 ***********************************************************************/
@@ -987,436 +789,6 @@ static int Abc_LutResynTryFree( Abc_LutResynSol_t * pSol, word * pTruth, int n, 
                                          pFree, nFree, pBound, nBound, pShared, nShared ) )
                 return 1;
             if ( nFree == 0 || !Abc_LutResynNextComb( pComb, nFree, nAvail ) )
-                break;
-        }
-    }
-    return 0;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Enumerates the Free and Bound1 subsets for the three-LUT search.]
-
-  Description [The Bound2 set is the remainder. At most LUTRESYN_M3_TRY_MAX
-  partitions are tried, so that large cones do not make the search hang.]
-
-***********************************************************************/
-static int Abc_LutResynTryFree3( Abc_LutResynSol_t * pSol, word * pTruth, int n, int * pPerm, int * pLev,
-                               int nLutSize, int ReqLevel, int * pShared, int nShared, int * pAvail, int nAvail, int * pnTries )
-{
-    int pFree[LUTRESYN_LEAF_MAX], pB1[LUTRESYN_LEAF_MAX], pB2[LUTRESYN_LEAF_MAX];
-    int pCombF[LUTRESYN_LEAF_MAX], pComb1[LUTRESYN_LEAF_MAX], pRest[LUTRESYN_LEAF_MAX];
-    int nFree, nB1, nB2, nRest, i, j, MaskF;
-    for ( nFree = 0; nFree <= nLutSize - 2 - nShared && nFree <= nAvail; nFree++ )
-    {
-        for ( nB1 = 1; nB1 <= nLutSize - nShared && nB1 <= nAvail - nFree; nB1++ )
-        {
-            nB2 = nAvail - nFree - nB1;
-            if ( nB2 < 1 || nB2 > nLutSize - nShared )
-                continue;
-            for ( i = 0; i < nFree; i++ )
-                pCombF[i] = i;
-            while ( 1 )
-            {
-                for ( MaskF = 0, i = 0; i < nFree; i++ )
-                {
-                    pFree[i] = pAvail[pCombF[i]];
-                    MaskF |= 1 << pFree[i];
-                }
-                for ( nRest = 0, i = 0; i < nAvail; i++ )
-                    if ( !((MaskF >> pAvail[i]) & 1) )
-                        pRest[nRest++] = pAvail[i];
-                assert( nRest == nB1 + nB2 );
-                for ( i = 0; i < nB1; i++ )
-                    pComb1[i] = i;
-                while ( 1 )
-                {
-                    for ( MaskF = 0, i = 0; i < nB1; i++ )
-                    {
-                        pB1[i] = pRest[pComb1[i]];
-                        MaskF |= 1 << pB1[i];
-                    }
-                    for ( j = 0, i = 0; i < nRest; i++ )
-                        if ( !((MaskF >> pRest[i]) & 1) )
-                            pB2[j++] = pRest[i];
-                    assert( j == nB2 );
-                    if ( ++(*pnTries) > LUTRESYN_M3_TRY_MAX )
-                        return 0;
-                    if ( Abc_LutResynTryPartition3( pSol, pTruth, n, pPerm, pLev, ReqLevel,
-                                                  pFree, nFree, pB1, nB1, pB2, nB2, pShared, nShared ) )
-                        return 1;
-                    if ( !Abc_LutResynNextComb( pComb1, nB1, nRest ) )
-                        break;
-                }
-                if ( nFree == 0 || !Abc_LutResynNextComb( pCombF, nFree, nAvail ) )
-                    break;
-            }
-        }
-    }
-    return 0;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Tries a chained three-LUT decomposition g -> h1 -> h2.]
-
-  Description [The variables are split into Bound, Free1, Free2, and
-  Shared. The prefix g(Bound, Shared) feeds the middle LUT h1(Free1,
-  Shared, g), which feeds the root LUT h2(Free2, Shared, h1). For every
-  Shared assignment, the cofactors over Bound take at most two values
-  (the classes of g), and within each of them the rows over Free2 take at
-  most two values (the classes of h1); a row obtained for the same h1
-  class from different g classes must be identical.]
-
-***********************************************************************/
-static int Abc_LutResynTryPartition3Chain( Abc_LutResynSol_t * pSol, word * pTruth, int n, int * pPerm, int * pLev, int ReqLevel,
-                                         int * pFree1, int nFree1, int * pFree2, int nFree2,
-                                         int * pBound, int nBound, int * pShared, int nShared )
-{
-    word Buf[LUTRESYN_WORD_MAX];
-    word * pSlices;
-    word TruthG = 0, TruthH1 = 0, TruthH2 = 0;
-    word pRows[2][2], pRowDef[2];
-    int pOrder[16], pMapG[16], pMapH1[16], pMapH2[16];
-    int pGRep[2], pRowRep[2][2], nRowCls[2], nDefined[2];
-    int nWords = Abc_TtWordNum( n );
-    int nW12 = Abc_TtWordNum( nFree1 + nFree2 );
-    int nF1bits = 1 << nFree1, nF2bits = 1 << nFree2;
-    int nBbits = 1 << nBound, nSbits = 1 << nShared;
-    int i, k, v, s, b, f1, f2, pos, idx, nG, nH1, nH2, MaxB, MaxF1, MaxF2, fOk = 1;
-    assert( nFree1 + nFree2 + nBound + nShared == n );
-    assert( nBound > 0 );
-    assert( nBound + nShared <= 6 && nFree1 + nShared + 1 <= 6 && nFree2 + nShared + 1 <= 6 );
-    // timing: h2 at ReqLevel, h1 at ReqLevel-1, g at ReqLevel-2
-    MaxB = -1;
-    for ( i = 0; i < nBound; i++ )
-        MaxB = Abc_MaxInt( MaxB, pLev[pBound[i]] );
-    for ( i = 0; i < nShared; i++ )
-        MaxB = Abc_MaxInt( MaxB, pLev[pShared[i]] );
-    MaxF1 = -1;
-    for ( i = 0; i < nFree1; i++ )
-        MaxF1 = Abc_MaxInt( MaxF1, pLev[pFree1[i]] );
-    MaxF2 = -1;
-    for ( i = 0; i < nFree2; i++ )
-        MaxF2 = Abc_MaxInt( MaxF2, pLev[pFree2[i]] );
-    if ( MaxB > ReqLevel - 3 || MaxF1 > ReqLevel - 2 || MaxF2 > ReqLevel - 1 )
-        return 0;
-    // reorder the truth as [Free1, Free2, Bound, Shared]
-    pos = 0;
-    for ( i = 0; i < nFree1; i++ )
-        pOrder[pos++] = pFree1[i];
-    for ( i = 0; i < nFree2; i++ )
-        pOrder[pos++] = pFree2[i];
-    for ( i = 0; i < nBound; i++ )
-        pOrder[pos++] = pBound[i];
-    for ( i = 0; i < nShared; i++ )
-        pOrder[pos++] = pShared[i];
-    assert( pos == n );
-    Abc_TtCopy( Buf, pTruth, nWords, 0 );
-    Abc_TtPermute( Buf, pOrder, n );
-    pSlices = ABC_ALLOC( word, nBbits * nW12 );
-    for ( s = 0; s < nSbits && fOk; s++ )
-    {
-        word * pSlice;
-        int nCls = 0;
-        // extract the slices over (Free1, Free2) for every bound assignment
-        for ( b = 0; b < nBbits; b++ )
-        {
-            pSlice = pSlices + b * nW12;
-            Abc_TtClear( pSlice, nW12 );
-            for ( f2 = 0; f2 < nF2bits; f2++ )
-                for ( f1 = 0; f1 < nF1bits; f1++ )
-                {
-                    idx = f1 | (f2 << nFree1) | (b << (nFree1 + nFree2)) | (s << (nFree1 + nFree2 + nBound));
-                    if ( (Buf[idx>>6] >> (idx & 63)) & 1 )
-                        pSlice[(f1 | (f2 << nFree1)) >> 6] |= (word)1 << ((f1 | (f2 << nFree1)) & 63);
-                }
-        }
-        // classify the bound assignments: at most two classes of g
-        for ( b = 0; b < nBbits && fOk; b++ )
-        {
-            for ( k = 0; k < nCls; k++ )
-                if ( memcmp( pSlices + b*nW12, pSlices + pGRep[k]*nW12, sizeof(word)*nW12 ) == 0 )
-                    break;
-            if ( k < nCls )
-                continue;
-            if ( nCls < 2 )
-                pGRep[nCls++] = b;
-            else
-                fOk = 0;
-        }
-        if ( !fOk )
-            break;
-        // fill the g truth for this shared assignment
-        for ( b = 0; b < nBbits; b++ )
-        {
-            for ( k = 0; k < nCls; k++ )
-                if ( memcmp( pSlices + b*nW12, pSlices + pGRep[k]*nW12, sizeof(word)*nW12 ) == 0 )
-                    break;
-            if ( k )
-                TruthG |= (word)1 << (b | (s << nBound));
-        }
-        // classify the Free1 rows over Free2 and check the consistency
-        for ( v = 0; v < 2; v++ )
-            nDefined[v] = 0;
-        for ( k = 0; k < nCls && fOk; k++ )
-        {
-            word * pT = pSlices + pGRep[k]*nW12;
-            nRowCls[k] = 0;
-            for ( f1 = 0; f1 < nF1bits && fOk; f1++ )
-            {
-                word Row = 0;
-                for ( f2 = 0; f2 < nF2bits; f2++ )
-                {
-                    int i12 = f1 | (f2 << nFree1);
-                    if ( (pT[i12>>6] >> (i12 & 63)) & 1 )
-                        Row |= (word)1 << f2;
-                }
-                for ( i = 0; i < nRowCls[k]; i++ )
-                    if ( Row == pRows[k][i] )
-                        break;
-                if ( i < nRowCls[k] )
-                    continue;
-                if ( nRowCls[k] < 2 )
-                {
-                    pRows[k][nRowCls[k]] = Row;
-                    pRowRep[k][nRowCls[k]] = f1;
-                    nRowCls[k]++;
-                }
-                else
-                    fOk = 0;
-            }
-            if ( !fOk )
-                break;
-            // the same h1 class must give the same row in both g classes
-            for ( v = 0; v < nRowCls[k]; v++ )
-            {
-                if ( !nDefined[v] )
-                {
-                    pRowDef[v] = pRows[k][v];
-                    nDefined[v] = 1;
-                }
-                else if ( pRowDef[v] != pRows[k][v] )
-                {
-                    fOk = 0;
-                    break;
-                }
-            }
-        }
-        if ( !fOk )
-            break;
-        // fill the h1 truth: the Free1 row class for every g class
-        for ( k = 0; k < nCls; k++ )
-        {
-            word * pT = pSlices + pGRep[k]*nW12;
-            for ( f1 = 0; f1 < nF1bits; f1++ )
-            {
-                word Row = 0;
-                int Class = 0;
-                for ( f2 = 0; f2 < nF2bits; f2++ )
-                {
-                    int i12 = f1 | (f2 << nFree1);
-                    if ( (pT[i12>>6] >> (i12 & 63)) & 1 )
-                        Row |= (word)1 << f2;
-                }
-                if ( nRowCls[k] == 2 && Row == pRows[k][1] )
-                    Class = 1;
-                if ( Class )
-                    TruthH1 |= (word)1 << (f1 | (s << nFree1) | (k << (nFree1 + nShared)));
-            }
-        }
-        // fill the h2 truth: the Free2 row selected by h1
-        for ( v = 0; v < 2; v++ )
-        {
-            if ( !nDefined[v] )
-                continue;
-            for ( f2 = 0; f2 < nF2bits; f2++ )
-                if ( (pRowDef[v] >> f2) & 1 )
-                    TruthH2 |= (word)1 << (f2 | (s << nFree2) | (v << (nFree2 + nShared)));
-        }
-    }
-    ABC_FREE( pSlices );
-    if ( !fOk )
-        return 0;
-    // minimize the pins
-    for ( i = 0; i < nBound + nShared; i++ )
-        pMapG[i] = i;
-    for ( i = 0; i < nFree1 + nShared + 1; i++ )
-        pMapH1[i] = i;
-    for ( i = 0; i < nFree2 + nShared + 1; i++ )
-        pMapH2[i] = i;
-    nG  = Abc_Tt6MinBase( &TruthG,  pMapG,  nBound + nShared );
-    nH1 = Abc_Tt6MinBase( &TruthH1, pMapH1, nFree1 + nShared + 1 );
-    nH2 = Abc_Tt6MinBase( &TruthH2, pMapH2, nFree2 + nShared + 1 );
-    if ( nG == 0 || nH1 == 0 || nH2 == 0 )
-        return 0;
-    pSol->Mode = 3;
-    pSol->nG = nG;
-    for ( i = 0; i < nG; i++ )
-        pSol->pGLeaves[i] = pPerm[ pMapG[i] < nBound ? pBound[pMapG[i]] : pShared[pMapG[i] - nBound] ];
-    pSol->TruthG = TruthG;
-    pSol->nG2 = nH1;
-    for ( i = 0; i < nH1; i++ )
-    {
-        if ( pMapH1[i] < nFree1 )
-            pSol->pG2Leaves[i] = pPerm[ pFree1[pMapH1[i]] ];
-        else if ( pMapH1[i] < nFree1 + nShared )
-            pSol->pG2Leaves[i] = pPerm[ pShared[pMapH1[i] - nFree1] ];
-        else
-            pSol->pG2Leaves[i] = -1;
-    }
-    pSol->TruthG2 = TruthH1;
-    pSol->nH = nH2;
-    for ( i = 0; i < nH2; i++ )
-    {
-        if ( pMapH2[i] < nFree2 )
-            pSol->pHLeaves[i] = pPerm[ pFree2[pMapH2[i]] ];
-        else if ( pMapH2[i] < nFree2 + nShared )
-            pSol->pHLeaves[i] = pPerm[ pShared[pMapH2[i] - nFree2] ];
-        else
-            pSol->pHLeaves[i] = -2;
-    }
-    pSol->TruthH = TruthH2;
-    return 1;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Enumerates the Free1 and Free2 subsets for the chained search.]
-
-***********************************************************************/
-static int Abc_LutResynTryFree3Chain( Abc_LutResynSol_t * pSol, word * pTruth, int n, int * pPerm, int * pLev,
-                                    int nLutSize, int ReqLevel, int * pShared, int nShared, int * pAvail, int nAvail, int * pnTries )
-{
-    int pFree1[LUTRESYN_LEAF_MAX], pFree2[LUTRESYN_LEAF_MAX], pBound[LUTRESYN_LEAF_MAX];
-    int pComb1[LUTRESYN_LEAF_MAX], pComb2[LUTRESYN_LEAF_MAX], pRest[LUTRESYN_LEAF_MAX];
-    int nFree1, nFree2, nBound, nRest, i, j, MaskF;
-    for ( nFree1 = 0; nFree1 <= nLutSize - 1 - nShared && nFree1 <= nAvail; nFree1++ )
-    {
-        for ( i = 0; i < nFree1; i++ )
-            pComb1[i] = i;
-        while ( 1 )
-        {
-            for ( MaskF = 0, i = 0; i < nFree1; i++ )
-            {
-                pFree1[i] = pAvail[pComb1[i]];
-                MaskF |= 1 << pFree1[i];
-            }
-            for ( nRest = 0, i = 0; i < nAvail; i++ )
-                if ( !((MaskF >> pAvail[i]) & 1) )
-                    pRest[nRest++] = pAvail[i];
-            for ( nFree2 = 0; nFree2 <= nLutSize - 1 - nShared && nFree2 < nRest; nFree2++ )
-            {
-                nBound = nRest - nFree2;
-                if ( nBound < 1 || nBound > nLutSize - nShared )
-                    continue;
-                for ( i = 0; i < nFree2; i++ )
-                    pComb2[i] = i;
-                while ( 1 )
-                {
-                    for ( MaskF = 0, i = 0; i < nFree2; i++ )
-                    {
-                        pFree2[i] = pRest[pComb2[i]];
-                        MaskF |= 1 << pFree2[i];
-                    }
-                    for ( j = 0, i = 0; i < nRest; i++ )
-                        if ( !((MaskF >> pRest[i]) & 1) )
-                            pBound[j++] = pRest[i];
-                    assert( j == nBound );
-                    if ( ++(*pnTries) > LUTRESYN_M3_TRY_MAX )
-                        return 0;
-                    if ( Abc_LutResynTryPartition3Chain( pSol, pTruth, n, pPerm, pLev, ReqLevel,
-                                                       pFree1, nFree1, pFree2, nFree2, pBound, nBound, pShared, nShared ) )
-                        return 1;
-                    if ( nFree2 == 0 || !Abc_LutResynNextComb( pComb2, nFree2, nRest ) )
-                        break;
-                }
-            }
-            if ( nFree1 == 0 || !Abc_LutResynNextComb( pComb1, nFree1, nAvail ) )
-                break;
-        }
-    }
-    return 0;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Enumerates the Shared subsets for the chained search.]
-
-***********************************************************************/
-static int Abc_LutResynComposeThreeChain( Abc_LutResynSol_t * pSol, word * pTruth, int n, int * pPerm, int * pLev, int nLutSize, int ReqLevel, int * pnTries )
-{
-    int pShared[LUTRESYN_LEAF_MAX], pAvail[LUTRESYN_LEAF_MAX], pComb[LUTRESYN_LEAF_MAX];
-    int nShared, i, m, MaskF;
-    if ( nLutSize > 6 || n < 3 )
-        return 0;
-    for ( nShared = 0; nShared <= nLutSize - 2 && nShared <= n; nShared++ )
-    {
-        if ( nShared == 0 )
-        {
-            for ( m = 0; m < n; m++ )
-                pAvail[m] = m;
-            if ( Abc_LutResynTryFree3Chain( pSol, pTruth, n, pPerm, pLev, nLutSize, ReqLevel, pShared, 0, pAvail, n, pnTries ) )
-                return 1;
-            continue;
-        }
-        for ( i = 0; i < nShared; i++ )
-            pComb[i] = i;
-        while ( 1 )
-        {
-            for ( i = 0; i < nShared; i++ )
-                pShared[i] = pComb[i];
-            for ( MaskF = 0, i = 0; i < nShared; i++ )
-                MaskF |= 1 << pShared[i];
-            for ( m = 0, i = 0; i < n; i++ )
-                if ( !((MaskF >> i) & 1) )
-                    pAvail[m++] = i;
-            if ( Abc_LutResynTryFree3Chain( pSol, pTruth, n, pPerm, pLev, nLutSize, ReqLevel, pShared, nShared, pAvail, m, pnTries ) )
-                return 1;
-            if ( !Abc_LutResynNextComb( pComb, nShared, n ) )
-                break;
-        }
-    }
-    return 0;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Enumerates all four-way partitions for the three-LUT search.]
-
-***********************************************************************/
-static int Abc_LutResynComposeThree( Abc_LutResynSol_t * pSol, word * pTruth, int n, int * pPerm, int * pLev, int nLutSize, int ReqLevel, int * pnTries )
-{
-    int pShared[LUTRESYN_LEAF_MAX], pAvail[LUTRESYN_LEAF_MAX], pComb[LUTRESYN_LEAF_MAX];
-    int nShared, i, m, MaskF;
-    if ( nLutSize > 6 || n < 3 )
-        return 0;
-    if ( Abc_LutResynComposeThreeChain( pSol, pTruth, n, pPerm, pLev, nLutSize, ReqLevel, pnTries ) )
-        return 1;
-    for ( nShared = 0; nShared <= nLutSize - 2 && nShared <= n; nShared++ )
-    {
-        if ( nShared == 0 )
-        {
-            for ( m = 0; m < n; m++ )
-                pAvail[m] = m;
-            if ( Abc_LutResynTryFree3( pSol, pTruth, n, pPerm, pLev, nLutSize, ReqLevel, pShared, 0, pAvail, n, pnTries ) )
-                return 1;
-            continue;
-        }
-        for ( i = 0; i < nShared; i++ )
-            pComb[i] = i;
-        while ( 1 )
-        {
-            for ( i = 0; i < nShared; i++ )
-                pShared[i] = pComb[i];
-            for ( MaskF = 0, i = 0; i < nShared; i++ )
-                MaskF |= 1 << pShared[i];
-            for ( m = 0, i = 0; i < n; i++ )
-                if ( !((MaskF >> i) & 1) )
-                    pAvail[m++] = i;
-            if ( Abc_LutResynTryFree3( pSol, pTruth, n, pPerm, pLev, nLutSize, ReqLevel, pShared, nShared, pAvail, m, pnTries ) )
-                return 1;
-            if ( !Abc_LutResynNextComb( pComb, nShared, n ) )
                 break;
         }
     }
@@ -1475,7 +847,7 @@ static int Abc_LutResynCompose( Abc_LutResynCacheMgr_t * pCache, Abc_LutResynSol
     int pPerm[16], pLevEss[16], pLevIn[LUTRESYN_LEAF_MAX];
     unsigned MaskCrit;
     int nWords = Abc_TtWordNum( n );
-    int nEss, i, MaxLev, Lev, nTries = 0;
+    int nEss, i, MaxLev, Lev;
     pSol->Mode = 0;
     if ( n > LUTRESYN_LEAF_MAX )
         return 0;
@@ -1489,6 +861,8 @@ static int Abc_LutResynCompose( Abc_LutResynCacheMgr_t * pCache, Abc_LutResynSol
         return 0;
     // two bits per essential leaf: 0 = level <= ReqLevel-3,
     // 1 = level == ReqLevel-2, 2 = level == ReqLevel-1
+    // (the third class no longer matters now that the chain decomposition is
+    // gone, but keeping it costs nothing and leaves the key self-contained)
     MaskCrit = 0;
     for ( i = 0; i < nEss; i++ )
     {
@@ -1533,11 +907,6 @@ static int Abc_LutResynCompose( Abc_LutResynCacheMgr_t * pCache, Abc_LutResynSol
         Abc_LutResynCacheInsert( pCache, pTruth, n, MaskCrit, pSol );
         return 1;
     }
-    if ( nMaxLuts >= 3 && Abc_LutResynComposeThree( pSol, Buf, nEss, pPerm, pLevEss, nLutSize, ReqLevel, &nTries ) )
-    {
-        Abc_LutResynCacheInsert( pCache, pTruth, n, MaskCrit, pSol );
-        return 1;
-    }
     Abc_LutResynCacheInsert( pCache, pTruth, n, MaskCrit, pSol );
     return 0;
 }
@@ -1547,12 +916,13 @@ static int Abc_LutResynCompose( Abc_LutResynCacheMgr_t * pCache, Abc_LutResynSol
   Synopsis    [Rewrites the cone to the decomposition found.]
 
 ***********************************************************************/
-static void Abc_LutResynCommit( Abc_Ntk_t * pNtk, Abc_Obj_t * pRoot, Vec_Ptr_t * vCone, Vec_Ptr_t * vLeaves, Abc_LutResynSol_t * pSol, Vec_Vec_t * vLevels )
+static void Abc_LutResynCommit( Abc_Ntk_t * pNtk, Abc_Obj_t * pRoot, Vec_Ptr_t * vCone, Vec_Ptr_t * vLeaves, Abc_LutResynSol_t * pSol, Vec_Vec_t * vLevels, Vec_Int_t * vLeafIds )
 {
     Hop_Man_t * pMan = (Hop_Man_t *)pNtk->pManFunc;
     unsigned KitTruth[2 * LUTRESYN_WORD_MAX];
-    Abc_Obj_t * pObj, * pBound = NULL, * pBound2 = NULL;
+    Abc_Obj_t * pObj, * pBound = NULL;
     int i, k;
+
     if ( pSol->Mode == 1 )
     {
         Abc_ObjRemoveFanins( pRoot );
@@ -1569,20 +939,11 @@ static void Abc_LutResynCommit( Abc_Ntk_t * pNtk, Abc_Obj_t * pRoot, Vec_Ptr_t *
         Abc_ObjSetLevel( pBound, Abc_ObjLevelNew(pBound) );
         Abc_LutResynToKit( &pSol->TruthG, pSol->nG, KitTruth );
         pBound->pData = Kit_TruthToHop( pMan, KitTruth, pSol->nG, NULL );
-        if ( pSol->Mode == 3 )
-        {
-            pBound2 = Abc_NtkCreateNode( pNtk );
-            for ( i = 0; i < pSol->nG2; i++ )
-                Abc_ObjAddFanin( pBound2, pSol->pG2Leaves[i] == -1 ? pBound : (Abc_Obj_t *)Vec_PtrEntry(vLeaves, pSol->pG2Leaves[i]) );
-            Abc_ObjSetLevel( pBound2, Abc_ObjLevelNew(pBound2) );
-            Abc_LutResynToKit( &pSol->TruthG2, pSol->nG2, KitTruth );
-            pBound2->pData = Kit_TruthToHop( pMan, KitTruth, pSol->nG2, NULL );
-        }
 
         Abc_ObjRemoveFanins( pRoot );
         for ( i = 0; i < pSol->nH; i++ )
             Abc_ObjAddFanin( pRoot, pSol->pHLeaves[i] == -1 ? pBound :
-                                   ( pSol->pHLeaves[i] == -2 ? pBound2 : (Abc_Obj_t *)Vec_PtrEntry(vLeaves, pSol->pHLeaves[i]) ) );
+                                   (Abc_Obj_t *)Vec_PtrEntry(vLeaves, pSol->pHLeaves[i]) );
         Abc_LutResynToKit( &pSol->TruthH, pSol->nH, KitTruth );
         pRoot->pData = Kit_TruthToHop( pMan, KitTruth, pSol->nH, NULL );
     }
@@ -1607,13 +968,26 @@ static void Abc_LutResynCommit( Abc_Ntk_t * pNtk, Abc_Obj_t * pRoot, Vec_Ptr_t *
     // update the reverse levels
     if ( pBound )
         Abc_NtkUpdateReverseLevel( pBound, vLevels );
-    if ( pBound2 )
-        Abc_NtkUpdateReverseLevel( pBound2, vLevels );
-    // remove the leaves that became dangling
+    // remove the leaves that became dangling.  The recursive delete can free a
+    // leaf that comes later in vLeaves, so the leaf ids are copied out first
+    // and each id is resolved through the object array, where a freed object
+    // shows up as NULL.
+    if ( vLeafIds )
+    {
+        Vec_IntClear( vLeafIds );
+        for ( i = 0; i < Vec_PtrSize(vLeaves); i++ )
+        {
+            pObj = (Abc_Obj_t *)Vec_PtrEntry( vLeaves, i );
+            Vec_IntPush( vLeafIds, Abc_ObjIsNode(pObj) ? Abc_ObjId(pObj) : -1 );
+        }
+    }
     for ( i = 0; i < Vec_PtrSize(vLeaves); i++ )
     {
-        pObj = (Abc_Obj_t *)Vec_PtrEntry( vLeaves, i );
-        if ( Abc_ObjIsNode(pObj) && Abc_ObjFanoutNum(pObj) == 0 )
+        if ( vLeafIds )
+            pObj = Vec_IntEntry(vLeafIds, i) < 0 ? NULL : Abc_NtkObj( pNtk, Vec_IntEntry(vLeafIds, i) );
+        else
+            pObj = (Abc_Obj_t *)Vec_PtrEntry( vLeaves, i );
+        if ( pObj && Abc_ObjIsNode(pObj) && Abc_ObjFanoutNum(pObj) == 0 )
             Abc_NtkDeleteObj_rec( pObj, 1 );
     }
 }
@@ -1690,6 +1064,7 @@ static int Abc_LutResynTryCone( Abc_LutResynCacheMgr_t * pCache, Abc_Ntk_t * pNt
     Abc_LutResynSol_t Sol;
     word * pStore, ConeTruth[LUTRESYN_WORD_MAX];
     int pAlive[LUTRESYN_CONE_MAX];
+    Vec_Int_t * vLeafIds;
     int n, nCone, nDead, nWords, i, fOk;
     int nNodesBefore, ReqLevel;
     float OldArea = 0.0, NewArea = 0.0;
@@ -1712,9 +1087,6 @@ static int Abc_LutResynTryCone( Abc_LutResynCacheMgr_t * pCache, Abc_Ntk_t * pNt
     nDead = 1;
     for ( i = 1; i < nCone; i++ )
         nDead += !pAlive[i];
-    // a three-LUT rewrite must save at least two LUTs to be worth the perturbation
-    if ( Sol.Mode == 3 && nDead - Sol.Mode < 2 )
-        return 0;
     // without a LUT library, the only gain is a smaller LUT count
     if ( pLutLib == NULL && nDead <= Sol.Mode )
         return 0;
@@ -1730,16 +1102,16 @@ static int Abc_LutResynTryCone( Abc_LutResynCacheMgr_t * pCache, Abc_Ntk_t * pNt
         }
         if ( Sol.Mode == 1 )
             NewArea = pLutLib->pLutAreas[Sol.nLeaves];
-        else if ( Sol.Mode == 2 )
-            NewArea = pLutLib->pLutAreas[Sol.nG] + pLutLib->pLutAreas[Sol.nH];
         else
-            NewArea = pLutLib->pLutAreas[Sol.nG] + pLutLib->pLutAreas[Sol.nG2] + pLutLib->pLutAreas[Sol.nH];
+            NewArea = pLutLib->pLutAreas[Sol.nG] + pLutLib->pLutAreas[Sol.nH];
         if ( OldArea <= NewArea + 1e-6 )
             return 0;
     }
     pModeCnt[Sol.Mode]++;
     nNodesBefore = Abc_NtkNodeNum( pNtk );
-    Abc_LutResynCommit( pNtk, pRoot, vCone, vLeaves, &Sol, vLevels );
+    vLeafIds = Vec_IntAlloc( n );
+    Abc_LutResynCommit( pNtk, pRoot, vCone, vLeaves, &Sol, vLevels, vLeafIds );
+    Vec_IntFree( vLeafIds );
     *pnSaved = nNodesBefore - Abc_NtkNodeNum( pNtk );
     *pfGain = OldArea - NewArea;
     return 1;
@@ -1854,7 +1226,7 @@ int Abc_NtkLutResyn( Abc_Ntk_t * pNtk, int nLutSize, int nRounds, int nGrowthLev
     Abc_Obj_t * pRoot;
     int i, r, nSaved, nRoundSaved, nTotal = 0;
     int nLevelMax, nCutsTried, nCutsUsed;
-    int ModeCnt[4];
+    int ModeCnt[3];
     float Gain, GainRound, GainTotal = 0.0;
 
     if ( pfAreaGain )
@@ -1877,7 +1249,7 @@ int Abc_NtkLutResyn( Abc_Ntk_t * pNtk, int nLutSize, int nRounds, int nGrowthLev
         nRoundSaved = 0;
         GainRound = 0.0;
         nCutsTried = nCutsUsed = 0;
-        ModeCnt[0] = ModeCnt[1] = ModeCnt[2] = ModeCnt[3] = 0;
+        ModeCnt[0] = ModeCnt[1] = ModeCnt[2] = 0;
         for ( i = 0; i < Vec_IntSize(vIds); i++ )
         {
             pRoot = Abc_NtkObj( pNtk, Vec_IntEntry(vIds, i) );
@@ -1896,11 +1268,11 @@ int Abc_NtkLutResyn( Abc_Ntk_t * pNtk, int nLutSize, int nRounds, int nGrowthLev
         if ( fVerbose )
         {
             if ( pLutLib )
-                Abc_Print( 1, "Round %d: removed %d nodes, area gain %.2f (cones 1:%d 2:%d 3:%d).\n",
-                    r + 1, nRoundSaved, GainRound, ModeCnt[1], ModeCnt[2], ModeCnt[3] );
+                Abc_Print( 1, "Round %d: removed %d nodes, area gain %.2f (cones 1:%d 2:%d).\n",
+                    r + 1, nRoundSaved, GainRound, ModeCnt[1], ModeCnt[2] );
             else
-                Abc_Print( 1, "Round %d: removed %d nodes (cones 1:%d 2:%d 3:%d).\n",
-                    r + 1, nRoundSaved, ModeCnt[1], ModeCnt[2], ModeCnt[3] );
+                Abc_Print( 1, "Round %d: removed %d nodes (cones 1:%d 2:%d).\n",
+                    r + 1, nRoundSaved, ModeCnt[1], ModeCnt[2] );
             if ( nCutsTried )
                 Abc_Print( 1, "    Extra cuts tried %d, accepted %d.\n", nCutsTried, nCutsUsed );
         }

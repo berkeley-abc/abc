@@ -32,8 +32,8 @@ ABC_NAMESPACE_IMPL_START
 ///                           DECLARATIONS                           ///
 ////////////////////////////////////////////////////////////////////////
 
-static int Abc_CommandLutAbsorb                ( Abc_Frame_t * pAbc, int argc, char ** argv );
-static int Abc_CommandLutResyn                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandLutAbsorb              ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandLutResyn               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutpack                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutmin                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandTrace                  ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -260,6 +260,7 @@ usage:
 int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Abc_Ntk_t * pNtk = Abc_FrameReadNtk(pAbc);
+    If_LibLut_t * pLutLib = (If_LibLut_t *)Abc_FrameReadLibLut();
     int c, nInit, nRemoved;
     int nLutSize     = 6;
     int nRounds      = 1;
@@ -267,6 +268,7 @@ int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
     int nMaxLuts     = 2;
     int nMaxExtLuts  = 0;
     int fVerbose     = 0;
+    float AreaGain   = 0.0;
 
     Extra_UtilGetoptReset();
     while ( ( c = Extra_UtilGetopt( argc, argv, "KRLMQvh" ) ) != EOF )
@@ -281,8 +283,10 @@ int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             nLutSize = atoi(argv[globalUtilOptind]);
             globalUtilOptind++;
-            if ( nLutSize < 2 )
+            if ( nLutSize < 2 || nLutSize > 6 )
                 goto usage;
+            // the library only applies at the size it was built for
+            pLutLib = NULL;
             break;
         case 'R':
             if ( globalUtilOptind >= argc )
@@ -314,7 +318,7 @@ int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             nMaxLuts = atoi(argv[globalUtilOptind]);
             globalUtilOptind++;
-            if ( nMaxLuts < 1 || nMaxLuts > 3 )
+            if ( nMaxLuts < 1 || nMaxLuts > 2 )
                 goto usage;
             break;
         case 'Q':
@@ -353,22 +357,32 @@ int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Converting node functions to AIGs has failed.\n" );
         return 1;
     }
+    // The library is used only when it covers the network.  ABC starts with a
+    // built-in 4-LUT library, and a 6-LUT network under it would reject almost
+    // every rewrite, silently turning the default run into a no-op.
+    if ( pLutLib && pLutLib->LutMax < Abc_NtkGetFaninMax(pNtk) )
+        pLutLib = NULL;
     nInit = Abc_NtkNodeNum(pNtk);
-    nRemoved = Abc_NtkLutResyn( pNtk, nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, fVerbose, NULL, NULL );
-    Abc_Print( 1, "lutresyn: K=%d R=%d L=%d M=%d Q=%d  nodes %d -> %d (-%d)\n",
+    nRemoved = Abc_NtkLutResyn( pNtk, nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, fVerbose, pLutLib, &AreaGain );
+    Abc_Print( 1, "lutresyn: K=%d R=%d L=%d M=%d Q=%d  nodes %d -> %d (-%d)",
         nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, nInit, Abc_NtkNodeNum(pNtk), nRemoved );
+    if ( pLutLib )
+        Abc_Print( 1, "  area gain %.2f", AreaGain );
+    Abc_Print( 1, "\n" );
     return 0;
 
 usage:
     Abc_Print( -2, "usage: lutresyn [-KRLMQ num] [-vh]\n" );
     Abc_Print( -2, "\t         reduces the LUT count by re-implementing fanout-free cones with up to M LUTs\n" );
-    Abc_Print( -2, "\t-K num : the max LUT size [default = %d]\n", nLutSize );
+    Abc_Print( -2, "\t-K num : the max LUT size, 2..6 [default = %d]\n", 6 );
     Abc_Print( -2, "\t-R num : the number of passes [default = %d]\n", nRounds );
     Abc_Print( -2, "\t-L num : the allowed increase of the logic level [default = %d]\n", nGrowthLevel );
-    Abc_Print( -2, "\t-M num : the max number of LUTs produced per cone, 1..3 [default = %d]\n", nMaxLuts );
+    Abc_Print( -2, "\t-M num : the max number of LUTs produced per cone, 1..2 [default = %d]\n", 2 );
     Abc_Print( -2, "\t-Q num : the max number of absorbed nodes with fanouts outside the MFFC [default = %d]\n", nMaxExtLuts );
+    Abc_Print( -2, "\t         a LUT library installed by \"read_lut\" makes the rewrites minimize LUT area\n" );
     Abc_Print( -2, "\t-v     : toggles printing verbose information [default = %s]\n", fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );
+    Abc_Print( -2, "\t\n" );
     Abc_Print( -2, "\t         This command was contributed by Longfei Fan.\n" );
     return 1;
 }
