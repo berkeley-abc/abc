@@ -21,6 +21,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "gia.h"
 #include "giaEdit.h"
 #include "base/main/main.h"
@@ -503,7 +504,7 @@ static Nf3_Cache_t * Nf3_Recipes( Nf3_Man_t * p, word Truth, int nVars )
     // inverter; direct matching requires those phases to exist already.
     for ( Mask = 1; Mask < (1 << nVars); Mask++ )
     {
-        if ( p->Deadline && Abc_ClockHr() >= p->Deadline ) break;
+        if ( p->Deadline && Util_StopAt(p->Deadline) ) break;
         nBound = nFree = 0;
         for ( k = 0; k < nVars; k++ )
             if ( (Mask >> k) & 1 ) Bound[nBound++] = k; else Free[nFree++] = k;
@@ -542,7 +543,7 @@ static Nf3_Cache_t * Nf3_Recipes( Nf3_Man_t * p, word Truth, int nVars )
                 R.Pins[0][k] = (unsigned char)(2*Bound[Perm & 15] + (Phase & 1));
             Vec_IntForEachEntryDouble(HMatches, HGate, HCfg, j)
             {
-                if ( p->Deadline && !(j & 127) && Abc_ClockHr() >= p->Deadline ) goto finish_recipes;
+                if ( p->Deadline && !(j & 127) && Util_StopAt(p->Deadline) ) goto finish_recipes;
                 CfgH = (unsigned)HCfg;
                 if ( (CfgH & 1) != (unsigned)(H & 1) || (int)p->Cells[HGate].nFanins != nFree+1 ) continue;
                 Phase = (CfgH >> 1) & 127; Perm = CfgH >> 8;
@@ -957,7 +958,7 @@ static void Nf3_Odc( Nf3_Man_t * p, abctime Deadline )
     Nf3_Required(p);
     for ( Id = 2; Id < p->nObjs; Id++ )
     {
-        if ( Deadline && !(Id & 31) && Abc_ClockHr() >= Deadline ) break;
+        if ( Deadline && !(Id & 31) && Util_StopAt(Deadline) ) break;
         Obj = p->Objs+Id;
         if ( !Obj->Refs || Obj->Gate == NF3_CI ) continue;
         Obj->Arrival = Nf3_Delay(p, Obj->Gate, Obj->Fans, Obj->nFans);
@@ -1304,7 +1305,7 @@ Vec_Ptr_t * Nf3_ManMapOutputCones( Gia_Man_t * area, Gia_Man_t * fast, int nStep
     Vec_Int_t * aOut, * bOut, * limits;
     Hsh_VecMan_t * hash;
     int i, j, step, count, limit, lo = 0, root, other, changed;
-    if ( area == fast || nSteps < 2 || Gia_ManCoNum(area) < 2 || (end && Abc_ClockHr() >= end) ) return maps;
+    if ( area == fast || nSteps < 2 || Gia_ManCoNum(area) < 2 || (end && Util_StopAt(end)) ) return maps;
     assert(Gia_ManCiNum(area) == Gia_ManCiNum(fast) && Gia_ManCoNum(area) == Gia_ManCoNum(fast));
     Nf3_ManSetDefaultPars(&pars);
     a = Nf3_Import(area, &pars, 0); b = Nf3_Import(fast, &pars, 0);
@@ -1331,7 +1332,7 @@ Vec_Ptr_t * Nf3_ManMapOutputCones( Gia_Man_t * area, Gia_Man_t * fast, int nStep
     // Only thresholds at or above the fastest attainable output delay matter.
     j = Vec_IntFind(limits, lo);
     count = Abc_MinInt(nSteps, Vec_IntSize(limits)-j);
-    for ( step = 0; step < count && (!end || Abc_ClockHr() < end); ++step )
+    for ( step = 0; step < count && (!end || !Util_StopAt(end)); ++step )
     {
         int idx = Vec_IntSize(limits)-1;
         if ( count > 1 ) idx -= (int)((abctime)step * (idx-j) / (count-1));
@@ -1342,7 +1343,7 @@ Vec_Ptr_t * Nf3_ManMapOutputCones( Gia_Man_t * area, Gia_Man_t * fast, int nStep
             Vec_IntForEachEntry(p->Outputs, root, i)
             {
                 word gain, cost;
-                if ( end && !(i & 127) && Abc_ClockHr() >= end ) goto finish;
+                if ( end && !(i & 127) && Util_StopAt(end) ) goto finish;
                 other = root == Vec_IntEntry(aOut, i) ? Vec_IntEntry(bOut, i) : Vec_IntEntry(aOut, i);
                 if ( other == root || p->Objs[other].Arrival > limit ) continue;
                 if ( (p->Objs[root].Arrival <= limit) != pass ) continue;
@@ -1398,7 +1399,7 @@ Gia_Man_t * Nf3_ManRecoverTimed( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, 
         Nf3_Required(p); Hits = p->nHits;
         for ( Id = 2; Id < p->nObjs; Id++ )
         {
-            if ( Deadline && !(Id & 15) && Abc_ClockHr() >= Deadline ) goto export_cover;
+            if ( Deadline && !(Id & 15) && Util_StopAt(Deadline) ) goto export_cover;
             Obj = p->Objs+Id;
             if ( !Obj->Refs || Obj->Gate == NF3_CI ) continue;
             Obj->Arrival = Nf3_Delay(p, Obj->Gate, Obj->Fans, Obj->nFans);

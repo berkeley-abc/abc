@@ -224,13 +224,14 @@ static Gia_Man_t * Gia_ManRrr2TracePasses(Gia_Man_t *p, int Seed, int MaxDepth, 
   std::mt19937 seeds(Seed);
   for(int pass = 0; pass < Passes; ++pass) {
     double left = Deadline ? (Deadline-Abc_ClockHr())/1e9 : Seconds;
-    if(Deadline && left <= 0) break;
+    if((Deadline && left <= 0) || Util_StopRequested()) break;
     opt.Run(pass ? static_cast<int>(seeds() & 0x7fffffff) : Seed, left, observe);
-    if(pass+1 == Passes || (Deadline && Abc_ClockHr() >= Deadline)) break;
+    if(pass+1 == Passes || (Deadline && Util_StopAt(Deadline))) break;
     auto after = topology();
     if(before == after) break;
     before.swap(after);
   }
+  if(Util_StopRequested()) { Gia_ManStopP(&witness); return NULL; }
   binary.Build(&ntk);
   Gia_Man_t *result = realize();
   int depth = binary.depth;

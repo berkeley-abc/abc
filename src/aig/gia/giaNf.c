@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include <float.h>
 #include "gia.h"
 #include "misc/st/st.h"
@@ -87,6 +88,7 @@ typedef struct Nf_Man_t_ Nf_Man_t;
 struct Nf_Man_t_
 {
     abctime         Deadline;       // Wall-clock cutoff for a speculative mapping pass.
+    int             fStopped;       // A partially computed round cannot resume.
     // user data
     Gia_Man_t *     pGia;           // derived manager
     Tim_Man_t *     pManTim;        // timing manager
@@ -971,7 +973,7 @@ void Nf_ManComputeCuts( Nf_Man_t * p )
     if ( p->pManTim )
         Tim_ManIncrementTravId( p->pManTim );    
     Gia_ManForEachObjWithBoxes( p->pGia, pObj, i )
-        if ( p->Deadline && !(i & 31) && Abc_ClockHr() >= p->Deadline ) return;
+        if ( p->Deadline && !(i & 31) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         else if ( Gia_ObjIsBuf(pObj) )
         {
             iFanin = Gia_ObjFaninId0(pObj, i);
@@ -1435,7 +1437,7 @@ void Nf_ManComputeMapping( Nf_Man_t * p )
     if ( p->pManTim )
         Tim_ManIncrementTravId( p->pManTim );    
     Gia_ManForEachObjWithBoxes( p->pGia, pObj, i )
-        if ( p->Deadline && !(i & 31) && Abc_ClockHr() >= p->Deadline ) return;
+        if ( p->Deadline && !(i & 31) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         else if ( Gia_ObjIsBuf(pObj) )
             Nf_ObjPrepareBuf( p, pObj );
         else if ( Gia_ObjIsAnd(pObj) )
@@ -2044,7 +2046,7 @@ void Nf_ManComputeMappingEla( Nf_Man_t * p )
     Nf_ManSetOutputRequireds( p, 1 );
     Gia_ManForEachObjReverseWithBoxes( p->pGia, pObj, i )
     {
-        if ( p->Deadline && !(i & 31) && Abc_ClockHr() >= p->Deadline ) return;
+        if ( p->Deadline && !(i & 31) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         if ( Gia_ObjIsBuf(pObj) )
         {
             if ( Nf_ObjMapRefNum(p, i, 1) )
@@ -2764,7 +2766,7 @@ static Gia_Man_t * Nf_ManPerformMappingIntTimed( Gia_Man_t * pGia, Jf_Par_t * pP
     }
     Nf_ManPrintInit( p );
     Nf_ManComputeCuts( p );
-    if ( Deadline && Abc_ClockHr() >= Deadline ) goto timeout;
+    if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto timeout;
     Nf_ManPrintQuit( p );
     if ( Scl_ConIsRunning() )
     {
@@ -2780,7 +2782,7 @@ static Gia_Man_t * Nf_ManPerformMappingIntTimed( Gia_Man_t * pGia, Jf_Par_t * pP
     for ( p->Iter = 0; p->Iter < p->pPars->nRounds; p->Iter++ )
     {
         Nf_ManComputeMapping( p );
-        if ( Deadline && Abc_ClockHr() >= Deadline ) goto timeout;
+        if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto timeout;
         Nf_ManSetMapRefs( p );
         Nf_ManPrintStats( p, (char *)(p->Iter ? "Area " : "Delay") );
     }
@@ -2791,7 +2793,7 @@ static Gia_Man_t * Nf_ManPerformMappingIntTimed( Gia_Man_t * pGia, Jf_Par_t * pP
         StartEla = Deadline ? Abc_ClockHr() : 0;
         if ( Deadline && LastEla && Deadline-StartEla <= LastEla + LastEla/4 ) break;
         Nf_ManComputeMappingEla( p );
-        if ( Deadline && Abc_ClockHr() >= Deadline ) goto timeout;
+        if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto timeout;
         Nf_ManUpdateStats( p );
         Nf_ManPrintStats( p, "Ela  " );
         // Timed NF2 falls back here when a library has no native patterns.
@@ -2842,13 +2844,13 @@ Gia_Man_t * Nf_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars, Mio_Lib
   SeeAlso     []
 
 ***********************************************************************/
-int Gia_ManCellMappingVerify_rec( Gia_Man_t * p, int iLit )
+static int Gia_ManCellMappingCheck_rec( Gia_Man_t * p, int iLit, unsigned * pVisited )
 {
     int iFanLit, k, Result = 1;
-    if ( Abc_LitIsCompl(iLit) && Gia_ObjIsTravIdCurrentId(p, Abc_Lit2Var(iLit)) )
+    // Both phases can feed later cells. Marking one must not unmark the other.
+    if ( Abc_InfoHasBit(pVisited, iLit) )
         return 1;
-    if ( !Abc_LitIsCompl(iLit) && Gia_ObjIsTravIdPreviousId(p, Abc_Lit2Var(iLit)) )
-        return 1;
+    Abc_InfoSetBit(pVisited, iLit);
     if ( Abc_LitIsCompl(iLit) )
         Gia_ObjSetTravIdCurrentId(p, Abc_Lit2Var(iLit));
     else
@@ -2861,19 +2863,21 @@ int Gia_ManCellMappingVerify_rec( Gia_Man_t * p, int iLit )
         return 0;
     }
     if ( Gia_ObjIsCellBuf(p, iLit) )
-        return Gia_ManCellMappingVerify_rec( p, Gia_ObjFaninLit0p(p, Gia_ManObj(p, Abc_Lit2Var(iLit))) );
+        return Gia_ManCellMappingCheck_rec( p, Gia_ObjFaninLit0p(p, Gia_ManObj(p, Abc_Lit2Var(iLit))), pVisited );
     if ( Gia_ObjIsCellInv(p, iLit) )
-        return Gia_ManCellMappingVerify_rec( p, Abc_LitNot(iLit) );
+        return Gia_ManCellMappingCheck_rec( p, Abc_LitNot(iLit), pVisited );
     Gia_CellForEachFanin( p, iLit, iFanLit, k )
         if ( Result )
-            Result &= Gia_ManCellMappingVerify_rec( p, iFanLit );
+            Result &= Gia_ManCellMappingCheck_rec( p, iFanLit, pVisited );
     return Result;
 }
 void Gia_ManCellMappingVerify( Gia_Man_t * p )
 {
     Gia_Obj_t * pObj;
+    unsigned * pVisited;
     int i, iLit, Result = 1;
     assert( Gia_ManHasCellMapping(p) );
+    pVisited = ABC_CALLOC( unsigned, Abc_BitWordNum(2 * Gia_ManObjNum(p)) );
     Gia_ManIncrementTravId( p );
     Gia_ManIncrementTravId( p );
     Gia_ManForEachBuf( p, pObj, i )
@@ -2887,7 +2891,7 @@ void Gia_ManCellMappingVerify( Gia_Man_t * p )
             Result = 0;
             continue;
         }
-        Result &= Gia_ManCellMappingVerify_rec( p, iLit );
+        Result &= Gia_ManCellMappingCheck_rec( p, iLit, pVisited );
     }
     Gia_ManForEachCo( p, pObj, i )
     {
@@ -2900,8 +2904,9 @@ void Gia_ManCellMappingVerify( Gia_Man_t * p )
             Result = 0;
             continue;
         }
-        Result &= Gia_ManCellMappingVerify_rec( p, iLit );
+        Result &= Gia_ManCellMappingCheck_rec( p, iLit, pVisited );
     }
+    ABC_FREE( pVisited );
 //    if ( Result )
 //        Abc_Print( 1, "Mapping verified correctly.\n" );
 }
@@ -3004,13 +3009,18 @@ done:
 ***********************************************************************/
 void Gia_ManPrintCellMappingStats( Gia_Man_t * g )
 {
+    Abc_Frame_t * pFrame = Abc_FrameReadGlobalFrame();
     Mio_Cell2_t * pLib;
     double Area;
     int nGates, Delay, Cells;
-    if ( !Gia_ManHasCellMapping(g) || !Abc_FrameReadGlobalFrame() || !Abc_FrameReadLibGen() ) return;
+    if ( !Gia_ManHasCellMapping(g) || !pFrame || !Abc_FrameReadLibGen() ) return;
     pLib = Mio_CollectRootsNewDefault2(6, &nGates, 0);
     if ( pLib && Gia_ManMeasureCellMapping(g, pLib, nGates, NULL, &Area, &Delay, &Cells) )
-        Abc_Print(1, "Cell mapping: cells = %d  area = %.9f  delay = %.3f\n", Cells, Area, (double)Delay/SCL_NUM);
+    {
+        int fCellSolutions = Abc_FrameReadGia(pFrame) == g && Abc_FrameReadGiasLutSize(pFrame) < 0;
+        Abc_Print(1, "Cell mapping: cells = %d  area = %.*f  delay = %.*f\n",
+                  Cells, fCellSolutions ? 2 : 9, Area, fCellSolutions ? 2 : 3, (double)Delay/SCL_NUM);
+    }
     ABC_FREE(pLib);
 }
 
@@ -3067,7 +3077,7 @@ void Gia_ManTransferCellMapping( Gia_Man_t * p, Gia_Man_t * pGia )
 Gia_Man_t * Nf_ManPerformMappingWithLibTimed( Gia_Man_t * p, Jf_Par_t * pPars, Mio_Library_t * pLib, abctime Deadline )
 {
     Gia_Man_t * pNew, * pOrig = p;
-    if ( !p || !pPars || !pLib || (Deadline && Abc_ClockHr() >= Deadline) )
+    if ( !p || !pPars || !pLib || (Deadline && Util_StopAt(Deadline)) )
         return NULL;
     if ( p->pManTime && Tim_ManBoxNum((Tim_Man_t*)p->pManTime) && Gia_ManIsNormalized(p) )
     {

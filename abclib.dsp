@@ -1082,6 +1082,10 @@ SOURCE=.\src\base\acb\acbAig.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\acb\acbEco2.cpp
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\acb\acbFunc.c
 # End Source File
 # Begin Source File
@@ -3870,6 +3874,110 @@ SOURCE=.\src\opt\rwr\rwrTemp.c
 # Begin Source File
 
 SOURCE=.\src\opt\rwr\rwrUtil.c
+# End Source File
+# End Group
+# Begin Group "pa"
+
+# PROP Default_Filter ""
+# Begin Source File
+
+SOURCE=.\src\opt\pa\pa.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paAig.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paCommands.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paDensity.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paDensity.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paEvaluate.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paInt.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paMath.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paPlace.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paRefactor.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paResub.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paRewrite.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paStrash.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\pa\paWorkspace.h
+# End Source File
+# End Group
+# Begin Group "agr"
+
+# PROP Default_Filter ""
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agr.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrBlock.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrBroad.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrCare.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrCommand.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrCompact.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrGeometryCut.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrHistory.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrInt.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\opt\agr\agrLibraryData.h
 # End Source File
 # End Group
 # Begin Group "abs2"
@@ -7014,6 +7122,10 @@ SOURCE=.\src\aig\gia\giaLf.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\aig\gia\giaLutAbsorb.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\aig\gia\giaMan.c
 # End Source File
 # Begin Source File
@@ -7067,6 +7179,30 @@ SOURCE=.\src\aig\gia\giaNewTt2.h
 # Begin Source File
 
 SOURCE=.\src\aig\gia\giaNf.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaScmap.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaScmapSeed.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaScmapRefine.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaScmapInt.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaScmapQuality.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaScmapWindow.c
 # End Source File
 # Begin Source File
 
@@ -8214,6 +8350,10 @@ SOURCE=.\src\proof\pdr\gipsat\gipDomain.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\proof\pdr\gipsat\gipJftr.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\proof\pdr\gipsat\gipMain.c
 # End Source File
 # Begin Source File
@@ -8687,6 +8827,18 @@ SOURCE=.\src\proof\acec\acecCore.c
 # Begin Source File
 
 SOURCE=.\src\proof\acec\acecCover.c
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\proof\acec\acecMulCut.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\proof\acec\acecMulMatch.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\proof\acec\acecMulWeight.cpp
 # End Source File
 # Begin Source File
 

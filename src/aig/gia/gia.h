@@ -257,6 +257,7 @@ struct Gia_Man_t_
     Vec_Int_t *    vMFFCsInfo;    // MFFC information
     Vec_Int_t *    vMFFCsLuts;        // MFFCs for each lut
     Vec_Ptr_t *    vLutsRankings;     // LUTs rankings of inputs
+    double         dSavedArea;        // measured solution area at MappedDelay, or -1 if unavailable
 };
 
 
@@ -1575,14 +1576,20 @@ extern Gia_Man_t *         If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par
 extern Gia_Man_t *         If2_ManPerformMapping( Gia_Man_t * pGia, If2_Par_t * pPars );
 //=== giaIf3.c ============================================================
 extern void                If3_ManSetDefaultPars( If3_Par_t * pPars );
+extern Gia_Man_t *         If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline );
 extern Gia_Man_t *         If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars );
+extern Gia_Man_t *         If3_ManPackMappingTimed( Gia_Man_t * pGia, int nLutSize, int fKeepLevel, abctime Deadline );
 //=== giaDc3.c ============================================================
 extern Gia_Man_t *         Gia_ManDc3( Gia_Man_t * pGia, int fKeepLevel, int fVerbose );
+extern Gia_Man_t *         Gia_ManAssocBalanceTimed( Gia_Man_t * pGia, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDc3Timed( Gia_Man_t * p, int fKeepLevel, int fVerbose, abctime Deadline );
 //=== giaDch2.c ===========================================================
+extern Gia_Man_t *         Gia_ManDch2SnapshotsTimed( Gia_Man_t * pGia, int nSnapshots, int fKeepLevel, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDch2Timed( Gia_Man_t * p, int fKeepLevel, abctime Deadline );
 extern Gia_Man_t *         Gia_ManDch2( Gia_Man_t * p, int nSnapshots, int nConfs, int nConfsChoice, int fKeepLevel, int fVerbose );
 extern Gia_Man_t *         Gia_ManDch2Construct( Gia_Man_t * pGia, int fKeepLevel, int fVerbose );
+extern Gia_Man_t *         Gia_ManDch2ConstructTimed( Gia_Man_t * pGia, int fKeepLevel, int fVerbose, abctime Deadline );
+extern Gia_Man_t *         Gia_ManDch2ConstructWith( Gia_Man_t * pGia, Gia_Man_t * pExtra, int fKeepLevel, int fVerbose );
 extern Gia_Man_t *         Gia_ManDch2DeriveChoices( Gia_Man_t * pGia );
 //=== giaNf.c ============================================================
 struct Mio_Cell2_t_;
@@ -1614,6 +1621,15 @@ extern Gia_Man_t *         Nf2_ManPerformMappingTied( Gia_Man_t * pGia, Jf_Par_t
 //=== giaNf3.c ============================================================
 extern void                Nf3_ManSetDefaultPars( Jf_Par_t * pPars );
 extern Gia_Man_t *         Nf3_ManPerformMapping( Gia_Man_t * pGia, Jf_Par_t * pPars, int fSynthesis, int nRecover );
+//=== giaScmap.c ==========================================================
+// Fast mapping with the electrical model only (the default).
+extern Gia_Man_t *         Gia_ManScmap( Gia_Man_t * pGia, int fVerbose );
+// Refined seeds and electrical windows measured after buffering (-q); fLoop adds the restructuring loop (-r).
+extern Gia_Man_t *         Gia_ManScmapQuality( Gia_Man_t * pGia, int fLoop, int fVerbose );
+// -r, then area recovery under the target max(DelayFloor, best delay + 0.01 ps); a zero floor keeps the best delay (-t).
+extern Gia_Man_t *         Gia_ManScmapTarget( Gia_Man_t * pGia, float DelayFloor, int fVerbose );
+// Construction-proved synthesis choices for an ordinary untimed AIG without choices, as in &nf3; NULL otherwise.
+extern Gia_Man_t *         Gia_ManScmapChoices( Gia_Man_t * pGia, int fVerbose );
 //=== giaRsb.c ============================================================
 // Returns NULL for unsupported inputs, including barrier buffers.
 extern Gia_Man_t *         Rsub_ManPerform( Gia_Man_t * pGia, int nCutMax, int nSteps, int nMinSaved, int fKeepLevel, int fVerbose );
@@ -1664,6 +1680,9 @@ extern Gia_Man_t *         Gia_ManSopBalanceTimed( Gia_Man_t * p, int nVars, int
 extern Gia_Man_t *         Gia_ManRecBalanceTimed( Gia_Man_t * p, int nCuts, int nRelaxRatio, Vec_Int_t * vCopies, abctime Deadline );
 extern Gia_Man_t *         Gia_ManPerformDsdBalance( Gia_Man_t * p, int nLutSize, int nCutNum, int nRelaxRatio, int fVerbose );
 extern Gia_Man_t *         Gia_ManDupHashMapping( Gia_Man_t * p );
+/*=== giaLutAbsorb.c ====================================================*/
+struct If_LibLut_t_;
+extern int                 Gia_ManLutAbsorb( Gia_Man_t * p, int nLutSize, int nFanoutMax, int nRounds, int fVerbose, struct If_LibLut_t_ * pLutLib, float * pfAreaGain );
 /*=== giaJf.c ===========================================================*/
 extern void                Jf_ManSetDefaultPars( Jf_Par_t * pPars );
 extern Gia_Man_t *         Jf_ManPerformMapping( Gia_Man_t * pGia, Jf_Par_t * pPars );

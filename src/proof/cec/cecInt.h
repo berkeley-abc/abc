@@ -116,6 +116,7 @@ struct Cec_ManSim_t_
     // parameters
     Gia_Man_t *      pAig;           // the AIG to be used for simulation
     Cec_ParSim_t *   pPars;          // simulation parameters 
+    Cec_ParLimit_t * pLimits;        // optional limits for the initial simulation rounds
     int              nWords;         // the number of simulation words
     // recycable memory
     int *            pSimInfo;       // simulation information offsets

@@ -27,6 +27,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "lmsInt.h"
 #include "base/abc/abc.h"
 #include "aig/gia/gia.h"
@@ -126,7 +127,7 @@ typedef struct Lmo_Man_t_
 ***********************************************************************/
 static inline int Lmo_Expired( Lmo_Man_t * p )
 {
-    return p->pCache->Deadline && Abc_ClockHr() >= p->pCache->Deadline;
+    return p->pCache->Deadline && Util_StopAt(p->pCache->Deadline);
 }
 
 /**Function*************************************************************
@@ -1813,7 +1814,7 @@ static Gia_Man_t * Lmo_Refine( Lmo_Man_t * p, Gia_Man_t * pBest, int Trials )
 static Gia_Man_t * Lmo_RecoverArea( Gia_Man_t * pResult, int CutSize, int Nodes, int fXor, abctime Deadline )
 {
     Gia_Man_t * pRecovered, * pAig = NULL;
-    if ( Deadline && Abc_ClockHr() >= Deadline ) return pResult;
+    if ( Deadline && Util_StopAt(Deadline) ) return pResult;
     // Recover area outside the critical graph under the achieved depth.
     if ( fXor && (pResult->pMuxes || Gia_ManXorNum(pResult)) ) pAig = Gia_ManDupNoMuxes(pResult, 0);
     pRecovered = Rsub_ManPerformTimed(pAig ? pAig : pResult, CutSize, Abc_MinInt(Nodes, 3), 1, 1, 0, 0, Deadline);
@@ -2362,7 +2363,7 @@ Gia_Man_t * Lms_TwoPerformTraceTimed( Gia_Man_t * pGia, int StopLevel, int CutSi
     while ( c->nBins < (1<<20) && (size_t)c->nBins < (size_t)Gia_ManObjNum(pCurrent)*Cuts*8 ) c->nBins <<= 1;
     c->pBins = ABC_CALLOC(Lmo_Memo_t *, c->nBins);
     c->vPrograms = Vec_IntAlloc(1000); c->vOffsets = Vec_IntAlloc(1000);
-    while ( Depth > Abc_MaxInt(0, StopLevel) && (!nPassLimit || Passes < nPassLimit) && (!Deadline || Abc_ClockHr() < Deadline) )
+    while ( Depth > Abc_MaxInt(0, StopLevel) && (!nPassLimit || Passes < nPassLimit) && (!Deadline || !Util_StopAt(Deadline)) )
     {
         int fRecovered = 0;
         c->Pass = Passes+1;
@@ -2392,7 +2393,7 @@ Gia_Man_t * Lms_TwoPerformTraceTimed( Gia_Man_t * pGia, int StopLevel, int CutSi
     }
     // Keep an already-met -D a no-op. Otherwise recover at the attained
     // depth without restarting the ordinary level search.
-    if ( InitialDepth > Abc_MaxInt(0, StopLevel) && (!Deadline || Abc_ClockHr() < Deadline) )
+    if ( InitialDepth > Abc_MaxInt(0, StopLevel) && (!Deadline || !Util_StopAt(Deadline)) )
     {
         int OldNodes = Gia_ManAndNum(pCurrent), OldDepth = Depth;
         pCurrent = Lmo_RecoverFinal(pCurrent, CutSize, Nodes, fXor, fVerbose, "final", Deadline);

@@ -2341,7 +2341,7 @@ int If_CutDsdBalanceEval( If_Man_t * p, If_Cut_t * pCut, Vec_Int_t * vAig )
     {
         assert( Abc_Lit2Var(If_CutDsdLit(p, pCut)) == 0 );
         if ( vAig )
-            Vec_IntPush( vAig, Abc_LitIsCompl(If_CutDsdLit(p, pCut)) );
+            Vec_IntPush( vAig, Abc_LitIsCompl(If_CutDsdLit(p, pCut)) ^ pCut->fCompl );
         pCut->Cost = 0;
         return 0;
     }
@@ -2351,7 +2351,7 @@ int If_CutDsdBalanceEval( If_Man_t * p, If_Cut_t * pCut, Vec_Int_t * vAig )
         if ( vAig )
             Vec_IntPush( vAig, 0 );
         if ( vAig )
-            Vec_IntPush( vAig, Abc_LitIsCompl(If_CutDsdLit(p, pCut)) );
+            Vec_IntPush( vAig, Abc_LitIsCompl(If_CutDsdLit(p, pCut)) ^ pCut->fCompl );
         pCut->Cost = 0;
         return (int)If_ObjCutBest(If_CutLeaf(p, pCut, 0))->Delay;
     }

@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "gia.h"
 #include "aig/aig/aig.h"
 #include "map/if/if.h"
@@ -1055,7 +1056,7 @@ static Gia_Man_t * Gia_ManFromIfAigInt( If_Man_t * pIfMan, Vec_Int_t * vCopies, 
 //        pIfObj->iCopy = 0;
     If_ManForEachObj( pIfMan, pIfObj, i )
     {
-        if ( Deadline && !(i & 127) && Abc_ClockHr() >= Deadline )
+        if ( Deadline && !(i & 127) && Util_StopAt(Deadline) )
         { Gia_ManStop(pNew); Vec_IntFree(vAig); Vec_IntFree(vLeaves); return NULL; }
         if ( pIfObj->nRefs == 0 && !If_ObjIsTerm(pIfObj) )
             continue;
@@ -3133,7 +3134,7 @@ static Gia_Man_t * Gia_ManPerformMappingInt( Gia_Man_t * p, If_Par_t * pPars, ab
 Gia_Man_t * Gia_ManLutMapTimed( Gia_Man_t * p, int LutSize, int Cuts, int Target, abctime Deadline )
 {
     If_Par_t Pars;
-    if ( Deadline && Abc_ClockHr() >= Deadline ) return NULL;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     If_ManSetDefaultPars(&Pars);
     Pars.nLutSize = LutSize;
     Pars.nCutsMax = Cuts;
@@ -3218,10 +3219,10 @@ static Gia_Man_t * Gia_ManBalanceCutsInt( Gia_Man_t * p, int nVars, int nCutNum,
         pPars->nAreaIters = 1;
     }
     // perform mapping
-    if ( Deadline && Abc_ClockHr() >= Deadline ) return NULL;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     pIfMan = Gia_ManToIf( p, pPars );
     if ( !pIfMan ) return NULL;
-    if ( !If_ManPerformMappingTimed( pIfMan, Deadline ) || (Deadline && Abc_ClockHr() >= Deadline) )
+    if ( !If_ManPerformMappingTimed( pIfMan, Deadline ) || (Deadline && Util_StopAt(Deadline)) )
     { If_ManStop( pIfMan ); return NULL; }
     pNew = Gia_ManFromIfAigInt( pIfMan, vCopies, Deadline );
     If_ManStop( pIfMan );
@@ -3268,7 +3269,7 @@ Gia_Man_t * Gia_ManRecBalanceTimed( Gia_Man_t * p, int nCuts, int nRelaxRatio, V
     Abc_Frame_t * pAbc = Abc_FrameReadGlobalFrame();
     Gia_Man_t * pNew;
     int fOwnCache;
-    if ( Deadline && Abc_ClockHr() >= Deadline ) return NULL;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     if ( !Abc_NtkRecStartBuiltin3(pAbc ? Abc_FrameReadOut(pAbc) : stdout, pAbc ? Abc_FrameReadErr(pAbc) : stderr) ||
          !Abc_RecTargetReady3() ) return NULL;
     fOwnCache = Abc_RecMapCache3(1);

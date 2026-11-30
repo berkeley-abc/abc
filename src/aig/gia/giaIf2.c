@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "gia.h"
 #include "bool/kit/kit.h"
 #include "misc/tim/tim.h"
@@ -1668,7 +1669,7 @@ static void If2_ReverseArea( If2_Man_t * p )
     float Bound, Delay;
     Gia_ManForEachAndReverse ( p->pGia, Obj, i )
     {
-        if ( p->Deadline && !(i & 63) && Abc_ClockHr() >= p->Deadline ) { p->fStopped = 1; return; }
+        if ( p->Deadline && !(i & 63) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
         if ( !p->pRefs[i] ) continue;
         if ( Gia_ObjIsMuxId( p->pGia, i ) )
             If2_ObjMapMux( p, i );
@@ -1730,7 +1731,7 @@ static void If2_ManRound( If2_Man_t * p, int Mode )
     else
         Gia_ManForEachObj1 ( p->pGia, pObj, i )
         {
-            if ( p->Deadline && !(i & 63) && Abc_ClockHr() >= p->Deadline ) { p->fStopped = 1; return; }
+            if ( p->Deadline && !(i & 63) && Util_StopAt(p->Deadline) ) { p->fStopped = 1; return; }
             if ( Gia_ObjIsCi( pObj ) )
             {
                 iCi = Gia_ObjCioId( pObj );

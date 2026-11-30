@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "gia.h"
 #include "misc/util/utilTruth.h"
 #include "aig/gia/giaEdit.h"
@@ -1381,7 +1382,7 @@ Gia_Man_t * Rsub_ManPerformTimed( Gia_Man_t * pGia, int nCutMax, int nSteps, int
     unsigned nVisits = 0;
     int Id, Next, Lit, Phase, a, b, OldAnds, nStart;
     abctime Start = Abc_Clock(), Setup, Export, Clock = 0;
-    if ( Deadline && Abc_ClockHr() >= Deadline ) return NULL;
+    if ( Deadline && Util_StopAt(Deadline) ) return NULL;
     if ( pGia == NULL || Gia_ManHasChoices( pGia ) || pGia->pMuxes || Gia_ManXorNum( pGia ) || Gia_ManBufNum( pGia ) )
         return NULL;
     if ( nCutMax < 4 || nCutMax > RSUB_LEAF_MAX || nSteps < 0 || nSteps > RSUB_UNATE_MAX || nMinSaved < 1 ) return NULL;
@@ -1414,7 +1415,7 @@ Gia_Man_t * Rsub_ManPerformTimed( Gia_Man_t * pGia, int nCutMax, int nSteps, int
         Vec_IntPush( p->vTodo, Next );
         while ( Vec_IntSize( p->vTodo ) )
         {
-            if ( Deadline && !(nVisits++ & 63) && Abc_ClockHr() >= Deadline ) goto cleanup;
+            if ( Deadline && !(nVisits++ & 63) && Util_StopAt(Deadline) ) goto cleanup;
             Id = Vec_IntEntryLast( p->vTodo );
             if ( p->M.pObjs[Id].Handled ) goto finish;
             p->M.pObjs[Id].Busy = 1;

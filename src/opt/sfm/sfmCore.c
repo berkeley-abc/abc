@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 
+#include "misc/util/utilSignal.h"
 #include "sfmInt.h"
 #include "bool/kit/kit.h"
 
@@ -399,8 +400,8 @@ int Sfm_NtkPerformTimed( Sfm_Ntk_t * p, Sfm_Par_t * pPars, abctime Deadline )
             CounterLarge++;
             continue;
         }
-        if ( Deadline && Abc_ClockHr() >= Deadline ) break;
-        for ( k = 0; (!Deadline || Abc_ClockHr() < Deadline) && Sfm_NodeResub(p, i); k++ )
+        if ( Deadline && Util_StopAt(Deadline) ) break;
+        for ( k = 0; (!Deadline || !Util_StopAt(Deadline)) && Sfm_NodeResub(p, i); k++ )
         {
 //            Counter++;
 //            break;
