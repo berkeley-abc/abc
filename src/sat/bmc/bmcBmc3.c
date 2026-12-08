@@ -75,6 +75,7 @@ struct Gia_ManBmc_t_
     int               nObjNums;    // SAT objects
     int               nWordNum;    // unsigned words for ternary simulation
     int               nMemoryLimit, fMemoryLimit;
+    int               fClauseLimit; // stopped at the default solver's problem-clause page limit
     unsigned          nMemoryPolls;
     double            MemoryPeak;
     char * pSopSizes, ** pSops;    // CNF representation
@@ -170,6 +171,30 @@ static int Saig_Bmc3LimitedGlucoseStop( void * pData )
     if ( p->pPars->pFuncStop && p->pPars->pFuncStop(p->pPars->RunId) ) return 1;
     if ( p->fMemoryLimit ) return 1;
     return !(++p->nMemoryPolls & 4095) && Saig_Bmc3MemoryStop(p);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks the default solver's page limit for stored problem clauses.]
+
+  Description [Signed 32-bit clause handles use even pages for problem clauses
+  and odd pages for learned clauses. A cut adds less than one page of clauses,
+  so it can advance the problem-clause cursor at most once. Stop adding cuts
+  on the last even page to keep problem-clause handles representable.]
+
+  SideEffects [Records the stop reason for the final diagnostic.]
+
+  SeeAlso     [Saig_ManBmcCreateCnf_rec]
+
+***********************************************************************/
+static inline int Saig_Bmc3ClauseStop( Gia_ManBmc_t * p )
+{
+    if ( p->pSat && !p->fClauseLimit )
+    {
+        Sat_Mem_t * pMem = &p->pSat->Mem;
+        p->fClauseLimit = pMem->iPage[0] + 2 > Sat_MemHandPage( pMem, ABC_INT_MAX );
+    }
+    return p->fClauseLimit;
 }
 
 void Gia_ManReportProgress( FILE * pFile, int prop_no, int depth )
@@ -1221,6 +1246,8 @@ int Saig_ManBmcCreateCnf_rec( Gia_ManBmc_t * p, Aig_Obj_t * pObj, int iFrame )
         iRes = Hsh_IntManAdd( p->vHash, iEntry );
         if ( iRes == iEntry )
         {
+            if ( Saig_Bmc3ClauseStop(p) )
+                return -1;
             iLit = toLit( p->nSatVars++ );
             Saig_ManBmcAddClauses( p, Lits[4], Lits, iLit );
             assert( iEntry == Vec_IntSize(p->vId2Lit) );
@@ -2076,6 +2103,9 @@ finish:
     if ( p->fMemoryLimit && !pPars->fSilent )
         Abc_Print( 1, "BMC reached its estimated memory budget (%d MiB, observed %.1f MiB).\n",
             nMemoryLimit, p->MemoryPeak / (1 << 20) );
+    if ( p->fClauseLimit && !pPars->fSilent )
+        Abc_Print( 1, "BMC stopped in frame %d near the default SAT solver's 4 GiB limit for stored problem clauses.\n"
+                      "To explore more frames, use another solver (\"bmc3 -g\" or \"bmc3 -c\").\n", f );
     if ( pPars->fVerbose )
     {
         Abc_Print( 1, "Runtime:  " );
