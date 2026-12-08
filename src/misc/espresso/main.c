@@ -13,15 +13,22 @@
  *  Old style -do xxx, -out xxx, etc. are still supported.
  */
 
-#include <setjmp.h>
 #include "espresso.h"
+
+#if defined(__wasi__)
+#define ESPRESSO_NO_SETJMP
+#else
+#include <setjmp.h>
+#endif
 
 ABC_NAMESPACE_IMPL_START
         /* table definitions for options */
 #include "main.h"
 
 static ABC_THREAD_LOCAL FILE *last_fp;
+#ifndef ESPRESSO_NO_SETJMP
 static ABC_THREAD_LOCAL jmp_buf espresso_abort;
+#endif
 ABC_THREAD_LOCAL FILE *espresso_out, *espresso_err;
 
 /* Every block is zero-filled, including the tail added by a reallocation,
@@ -49,7 +56,13 @@ char * Espresso_Buffer(int i, size_t n)
 
 void Espresso_Fail(void)
 {
+#ifdef ESPRESSO_NO_SETJMP
+    if (espresso_out) fflush(espresso_out);
+    if (espresso_err) fflush(espresso_err);
+    exit(1);
+#else
     longjmp(espresso_abort, 1);
+#endif
 }
 
 void * Espresso_Realloc(void *ptr, size_t n, size_t size)
@@ -880,9 +893,12 @@ int Espresso_Main(int argc, char **argv, FILE *out, FILE *err)
     char **args;
     espresso_out = out;
     espresso_err = err;
+#ifndef ESPRESSO_NO_SETJMP
     if (setjmp(espresso_abort))
         status = 1;
-    else {
+    else
+#endif
+    {
         args = ALLOC(char *, argc + 1);
         memcpy(args, argv, argc * sizeof(*args));
         args[argc] = NULL;
