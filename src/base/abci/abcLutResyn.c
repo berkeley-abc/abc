@@ -1232,6 +1232,10 @@ int Abc_NtkLutResyn( Abc_Ntk_t * pNtk, int nLutSize, int nRounds, int nGrowthLev
     if ( pfAreaGain )
         *pfAreaGain = 0.0;
     assert( Abc_NtkIsLogic(pNtk) && Abc_NtkHasAig(pNtk) );
+    // a replacement LUT wider than the library has no area entry, so it
+    // would be counted as free; cap the search to the library's width
+    if ( pLutLib && nLutSize > pLutLib->LutMax )
+        nLutSize = pLutLib->LutMax;
     memset( &Cache, 0, sizeof(Cache) );
     Cache.pTable = ABC_CALLOC( Abc_LutResynCache_t, LUTRESYN_CACHE_SIZE );
     vLevels = Vec_VecAlloc( 1000 );

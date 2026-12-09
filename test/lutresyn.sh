@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regression tests for the lutresyn command: the -M bound, the node-reduction
-# rule, the -L budget, and functional equivalence.
+# rule, the -L budget, the library width bound, quiet output, and functional
+# equivalence.
 set -eu
 ABC=${ABC:-./abc}
 case "$ABC" in /*) ;; *) ABC="$PWD/$ABC" ;; esac
@@ -52,5 +53,18 @@ run "read $AIG; strash; if -K 6; lutresyn -M 2 -Q 2; ps; cec -n"
 nd=$(grep -o 'nd = *[0-9]*' "$TMP/log" | tail -1 | grep -o '[0-9]*$')
 [ -n "$plain" ] && [ -n "$nd" ] && [ "$nd" -le "$plain" ] || fail "-Q 2 ended with $nd nodes, plain run has $plain"
 grep -q 'Networks are equivalent' "$TMP/log" || fail "-Q 2 changed the function"
+
+# 6. Library mode must not create LUTs wider than the library. The built-in
+#    library has four inputs, and "if -K 4" maps the network to 4-LUTs;
+#    lutresyn used to replace them with 5- and 6-input LUTs, whose missing
+#    area entries also inflated the reported area gain.
+run "read $AIG; strash; if -K 4; lutresyn; print_fanio; cec -n"
+maxfanin=$(grep -oE 'Fanins: Max = [0-9]+' "$TMP/log" | sed -E 's/[^0-9]+//g')
+[ -n "$maxfanin" ] && [ "$maxfanin" -le 4 ] || fail "lutresyn produced a $maxfanin-input LUT under the 4-input library"
+grep -q 'Networks are equivalent' "$TMP/log" || fail "library-mode run changed the function"
+
+# 7. The command must be silent unless -v is given.
+run "read $AIG; strash; if -K 6; lutresyn"
+grep -q 'lutresyn:' "$TMP/log" && fail "lutresyn printed a summary without -v"
 
 echo 'PASS: lutresyn'

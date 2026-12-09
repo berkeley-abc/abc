@@ -368,11 +368,14 @@ int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
         pLutLib = NULL;
     nInit = Abc_NtkNodeNum(pNtk);
     nRemoved = Abc_NtkLutResyn( pNtk, nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, fVerbose, pLutLib, &AreaGain );
-    Abc_Print( 1, "lutresyn: K=%d R=%d L=%d M=%d Q=%d  nodes %d -> %d (-%d)",
-        nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, nInit, Abc_NtkNodeNum(pNtk), nRemoved );
-    if ( pLutLib )
-        Abc_Print( 1, "  area gain %.2f", AreaGain );
-    Abc_Print( 1, "\n" );
+    if ( fVerbose )
+    {
+        Abc_Print( 1, "lutresyn: K=%d R=%d L=%d M=%d Q=%d  nodes %d -> %d (-%d)",
+            nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, nInit, Abc_NtkNodeNum(pNtk), nRemoved );
+        if ( pLutLib )
+            Abc_Print( 1, "  area gain %.2f", AreaGain );
+        Abc_Print( 1, "\n" );
+    }
     return 0;
 
 usage:
