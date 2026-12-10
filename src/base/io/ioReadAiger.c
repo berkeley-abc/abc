@@ -320,6 +320,7 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
     Abc_Ntk_t * pNtkNew;
     int nTotal, nInputs, nOutputs, nLatches, nAnds;
     int nBad = 0, nConstr = 0, nJust = 0, nFair = 0;
+    int nOutputs0;
     int nFileSize = -1, iTerm, nDigits, i;
     int fBadExt = 0;
     char * pContents, * pDrivers = NULL, * pSymbols, * pCur, * pName, * pType;
@@ -362,6 +363,7 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
     nOutputs = atoi( pCur );  while ( *pCur != ' ' ) pCur++; pCur++;
     // read the number of nodes
     nAnds = atoi( pCur );     while ( *pCur != ' ' && *pCur != '\n' ) pCur++; 
+    nOutputs0 = nOutputs;
     if ( *pCur == ' ' )
     {
 //        assert( nOutputs == 0 );
@@ -722,6 +724,15 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
 
     // skipping the comments
     ABC_FREE( pContents );
+
+    // in AIGER 1.9, the outputs are not properties when the file has bad-state properties
+    if ( nBad && nOutputs0 )
+    {
+        fprintf( stdout, "Warning: The file has %d bad-state propert%s, so its %d plain output%s %s ignored.\n",
+            nBad, nBad == 1 ? "y" : "ies", nOutputs0, nOutputs0 == 1 ? "" : "s", nOutputs0 == 1 ? "is" : "are" );
+        for ( i = 0; i < nOutputs0; i++ )
+            Abc_NtkDeleteObj( Abc_NtkPo(pNtkNew, 0) );
+    }
 
     // remove the extra nodes
     if ( vChoices == NULL )
