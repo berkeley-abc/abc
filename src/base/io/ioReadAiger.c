@@ -819,6 +819,19 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
         Abc_NtkDelete( pNtkNew );
         return NULL;
     }
+    // a latch whose reset value is its own literal may start at either value: as "&r" does,
+    // replace its first-frame value by a free input (this adds one input per such latch)
+    Abc_NtkForEachLatch( pNtkNew, pObj, i )
+        if ( Abc_LatchIsInitDc( pObj ) )
+            break;
+    if ( i < Abc_NtkLatchNum( pNtkNew ) )
+    {
+        Abc_Ntk_t * pNtkLogic = Abc_NtkToLogic( pNtkNew );
+        Abc_NtkDelete( pNtkNew );
+        Abc_NtkConvertDcLatches( pNtkLogic );
+        pNtkNew = Abc_NtkStrash( pNtkLogic, 0, 1, 0 );
+        Abc_NtkDelete( pNtkLogic );
+    }
     return pNtkNew;
 fail:
     ABC_FREE( pContents );
