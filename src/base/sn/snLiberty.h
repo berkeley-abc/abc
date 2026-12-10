@@ -1574,7 +1574,7 @@ typedef struct sn_lib_t
     uint32_t capacitive_load_unit_name;
     double nom_process, nom_temperature, nom_voltage;
     uint32_t default_operating_conditions;
-    sn_lib_named_value_t* defaults; // every numeric default_* attribute
+    sn_lib_named_value_t* defaults; // Numeric defaults and timing threshold conventions.
     uint32_t defaults_count, defaults_cap;
     sn_lib_named_value_t* voltage_map;
     uint32_t voltage_map_count, voltage_map_cap;
@@ -2936,7 +2936,17 @@ static inline void sn_lib_read_library_header(sn_lib_t* model, uint32_t library)
     sn_liberty_for_each_child(syntax, library, item)
     {
         sn_liberty_kind_t kind = sn_liberty_kind(syntax, item);
-        if (kind == SN_LIBERTY_ATTRIBUTE && strncmp(syntax->text + syntax->items[item].key.begin, "default_", 8) == 0)
+        if (kind == SN_LIBERTY_ATTRIBUTE &&
+            (strncmp(syntax->text + syntax->items[item].key.begin, "default_", 8) == 0 ||
+             sn_liberty_key_is(syntax, item, "input_threshold_pct_rise") ||
+             sn_liberty_key_is(syntax, item, "input_threshold_pct_fall") ||
+             sn_liberty_key_is(syntax, item, "output_threshold_pct_rise") ||
+             sn_liberty_key_is(syntax, item, "output_threshold_pct_fall") ||
+             sn_liberty_key_is(syntax, item, "slew_lower_threshold_pct_rise") ||
+             sn_liberty_key_is(syntax, item, "slew_lower_threshold_pct_fall") ||
+             sn_liberty_key_is(syntax, item, "slew_upper_threshold_pct_rise") ||
+             sn_liberty_key_is(syntax, item, "slew_upper_threshold_pct_fall") ||
+             sn_liberty_key_is(syntax, item, "slew_derate_from_library")))
         {
             const char* text = sn_liberty_value(syntax, item);
             char* stop = NULL;
@@ -3282,7 +3292,7 @@ static inline void sn_lib_codec_bytes(sn_lib_codec_t* codec, void* bytes, size_t
 
 static inline void sn_lib_codec_u64(sn_lib_codec_t* codec, uint64_t* value)
 {
-    uint8_t bytes[8];
+    uint8_t bytes[8] = {0};
     if (codec->writing)
         for (int i = 0; i < 8; i++)
             bytes[i] = (uint8_t)(*value >> (8 * i));
@@ -3297,7 +3307,7 @@ static inline void sn_lib_codec_u64(sn_lib_codec_t* codec, uint64_t* value)
 
 static inline void sn_lib_codec_u32(sn_lib_codec_t* codec, uint32_t* value)
 {
-    uint8_t bytes[4];
+    uint8_t bytes[4] = {0};
     if (codec->writing)
         for (int i = 0; i < 4; i++)
             bytes[i] = (uint8_t)(*value >> (8 * i));

@@ -587,7 +587,7 @@ struct ModuleImporter
             "keep",          "dont_touch",     "ram_block",       "rom_block",      "ram_style",
             "rom_style",     "ramstyle",       "romstyle",        "syn_ramstyle",   "syn_romstyle",
             "blackbox",      "black_box",      "syn_black_box",   "keep_hierarchy", "flatten",
-            "use_dsp",       "multstyle",      "altera_attribute", "max_fanout"};
+            "use_dsp",       "multstyle",      "altera_attribute", "max_fanout", "side"};
         return std::find(std::begin(names), std::end(names), name) != std::end(names);
     }
 
@@ -623,10 +623,9 @@ struct ModuleImporter
 
     void add_attribute_metadata(sn_obj_id_t object, const Symbol& symbol)
     {
-        if (!preserve_metadata)
-            return;
         for (const AttributeSymbol* attribute : body->getCompilation().getAttributes(symbol))
-            if (preserve_attribute(attribute->name))
+            // Side annotations are floorplanning inputs, even without source metadata.
+            if ((preserve_metadata || attribute->name == "side") && preserve_attribute(attribute->name))
             {
                 std::string name(attribute->name);
                 std::string value = attribute_value(attribute->getValue());
@@ -6495,8 +6494,93 @@ struct ModuleImporter
         return false;
     }
 
+    bool add_sequential_targets(const std::vector<const ValueSymbol*>& targets,
+                                const std::vector<SelectedValue>& selected_targets,
+                                uint32_t flags, bool held, std::vector<sn_obj_id_t>& registers)
+    {
+        for (const ValueSymbol* target : targets)
+        {
+            if (held && (assignments.contains(target) || structured_drivers.contains(target) ||
+                         partial_value_drivers.contains(target) ||
+                         (values.contains(target) && !undriven_values.contains(target))))
+                continue;
+            if (undriven_values.erase(target))
+                values.erase(target);
+            if (sequential_registers.contains(target) || values.contains(target) || assignments.contains(target))
+            {
+                std::fprintf(stderr, "sn-slang: sequential variable '%.*s' has multiple drivers\n",
+                             int(target->name.size()), target->name.data());
+                return false;
+            }
+            uint32_t bits = width(target->getType());
+            if (!bits)
+                return false;
+            std::string name(target->name);
+            if (!register_name(*target, name))
+                return false;
+            sn_obj_pair_t pair = sn_module_add_reg_pair(module, bits, target->getType().isSigned(), name.c_str(),
+                                                        nullptr, SN_INVALID_ID);
+            add_metadata(pair.out, *target);
+            if (!add_sec_identity(pair.out, *target))
+                return false;
+            registers.push_back(pair.out);
+            sn_reg_set_flags(module, pair.out, flags & SN_REG_CLOCK_NEGEDGE);
+            if (held)
+                sn_reg_set_fanin(module, pair.out, SN_REG_DATA, pair.out);
+            sequential_registers.emplace(target, pair);
+            values.emplace(target, pair.out);
+        }
+        for (const SelectedValue& target : selected_targets)
+        {
+            SelectedValue whole{target.symbol, target.index};
+            if (undriven_values.erase(target.symbol))
+                values.erase(target.symbol);
+            if (target.bit >= 0 && undriven_selected_values.erase(whole))
+                selected_values.erase(whole);
+            if (held && (values.contains(target.symbol) || partial_selected_drivers.contains(target) ||
+                         assignments.contains(target.symbol) || selected_assignments.contains(target) ||
+                         (selected_values.contains(target) && !undriven_selected_values.contains(target)) ||
+                         (target.bit >= 0 && selected_values.contains(whole))))
+                continue;
+            if (undriven_selected_values.erase(target))
+                selected_values.erase(target);
+            if (sequential_selected_registers.contains(target) || selected_values.contains(target) ||
+                selected_assignments.contains(target))
+            {
+                std::fprintf(stderr, "sn-slang: sequential selected variable '%.*s[%lld][%lld]' has multiple "
+                                     "drivers\n",
+                             int(target.symbol->name.size()), target.symbol->name.data(),
+                             static_cast<long long>(target.index), static_cast<long long>(target.bit));
+                return false;
+            }
+            uint32_t bits = selected_width(target);
+            if (!bits)
+                return false;
+            std::string name = selected_name(target);
+            sn_obj_pair_t pair =
+                sn_module_add_reg_pair(module, bits, selected_is_signed(target), name.c_str(), nullptr, SN_INVALID_ID);
+            add_metadata(pair.out, *target.symbol);
+            registers.push_back(pair.out);
+            sn_reg_set_flags(module, pair.out, flags & SN_REG_CLOCK_NEGEDGE);
+            if (held)
+                sn_reg_set_fanin(module, pair.out, SN_REG_DATA, pair.out);
+            sequential_selected_registers.emplace(target, pair);
+            selected_values.emplace(target, pair.out);
+        }
+        return true;
+    }
+
     bool prepare_sequential_blocks()
     {
+        struct PendingState
+        {
+            const SignalEventControl* clock;
+            const SignalEventControl* reset;
+            std::vector<sn_obj_id_t> registers;
+            std::vector<const ValueSymbol*> held;
+            std::vector<SelectedValue> held_parts;
+        };
+        std::vector<PendingState> pending;
         // Allocate state outputs before lowering combinational logic so feedback
         // expressions can reference the current value. REG_IN fanins are filled
         // later, after the next-state expressions have been lowered.
@@ -6512,20 +6596,6 @@ struct ModuleImporter
             const SignalEventControl* reset_event =
                 timing.asynchronous.empty() ? nullptr : timing.asynchronous.front().event;
 
-            auto scalar_event = [&](const SignalEventControl& event, const char* kind) {
-                if (width(*event.expr.type) != 1)
-                {
-                    std::string message = std::string(kind) + " event expression must be exactly one bit";
-                    report_timing_error(event.expr.sourceRange.start(), message.c_str());
-                    return SN_INVALID_ID;
-                }
-                sn_obj_id_t value = lower_expression(event.expr);
-                return value != SN_INVALID_ID && sn_obj_width(module, value) == 1 ? value : SN_INVALID_ID;
-            };
-            sn_obj_id_t clock = scalar_event(*clock_event, "clock");
-            sn_obj_id_t reset = reset_event ? scalar_event(*reset_event, "asynchronous reset") : SN_INVALID_ID;
-            if (clock == SN_INVALID_ID || (reset_event && reset == SN_INVALID_ID))
-                return false;
             uint32_t flags = clock_event->edge == EdgeKind::NegEdge ? SN_REG_CLOCK_NEGEDGE : 0;
             if (reset_event)
             {
@@ -6538,8 +6608,8 @@ struct ModuleImporter
                                        timing.synchronous_body,
                                        timing.asynchronous.empty() ? nullptr : timing.asynchronous.front().body,
                                        std::move(timing.prologue),
-                                       clock,
-                                       reset,
+                                       SN_INVALID_ID,
+                                       SN_INVALID_ID,
                                        flags,
                                        {},
                                        {}};
@@ -6559,12 +6629,13 @@ struct ModuleImporter
             if (!collect_sequential_targets(timed->stmt, sequential.targets, sequential.selected_targets, seen,
                                             selected_seen, true))
                 return false;
+            pending.push_back({clock_event, reset_event, {}, {}, {}});
             for (const ValueSymbol* target : syntactic_targets)
-                if (!seen.contains(target) && !sequential_registers.contains(target))
-                    constant_dead_values.emplace(target);
-            for (const SelectedValue& target : syntactic_selected_targets)
-                if (!selected_seen.contains(target) && !sequential_selected_registers.contains(target))
-                    constant_dead_selected_values.emplace(target);
+                if (!seen.contains(target))
+                    pending.back().held.push_back(target);
+            for (const SelectedValue& part : syntactic_selected_targets)
+                if (!selected_seen.contains(part))
+                    pending.back().held_parts.push_back(part);
             for (const ValueSymbol* target : sequential.targets)
                 constant_dead_values.erase(target);
             for (const SelectedValue& target : sequential.selected_targets)
@@ -6579,56 +6650,120 @@ struct ModuleImporter
                               whole.bit = -1;
                               return target.bit >= 0 && selected_seen.contains(whole);
                           });
-            for (const ValueSymbol* target : sequential.targets)
-            {
+            if (!add_sequential_targets(sequential.targets, sequential.selected_targets, flags, false,
+                                        pending.back().registers))
+                return false;
+            sequential_blocks.push_back(std::move(sequential));
+        }
+        // A packed word can have independent writers for different slices. Complete
+        // its unassigned portions before binding readers or applying its initializer.
+        std::unordered_set<const ValueSymbol*> split_symbols;
+        std::unordered_set<SelectedValue, SelectedValueHash> split_elements;
+        auto mark_part = [&](const SelectedValue& part) {
+            split_symbols.insert(part.symbol);
+            if (part.bit >= 0)
+                split_elements.insert({part.symbol, part.index});
+        };
+        for (const auto& entry : selected_values)
+            mark_part(entry.first);
+        for (const auto& entry : selected_assignments)
+            mark_part(entry.first);
+        for (PendingState& state : pending)
+            std::erase_if(state.held_parts, [&](const SelectedValue& part) {
+                if (!part.symbol->getType().isIntegral())
+                {
+                    mark_part(part);
+                    return false;
+                }
+                state.held.push_back(part.symbol);
+                return true;
+            });
+        std::unordered_set<const ValueSymbol*> completed_symbols;
+        std::unordered_set<SelectedValue, SelectedValueHash> completed_elements;
+        std::vector<SelectedValue> assembled_elements;
+        for (size_t i = 0; i < pending.size(); ++i)
+        {
+            PendingState& state = pending[i];
+            for (const SelectedValue& part : sequential_blocks[i].selected_targets)
+                if (part.symbol->getType().isIntegral())
+                    state.held.push_back(part.symbol);
+            std::erase_if(state.held, [&](const ValueSymbol* target) {
                 if (undriven_values.erase(target))
                     values.erase(target);
-                if (sequential_registers.contains(target) || values.contains(target) || assignments.contains(target))
+                if (!completed_symbols.insert(target).second || values.contains(target) || assignments.contains(target))
+                    return true;
+                if (!split_symbols.contains(target) || !target->getType().hasFixedRange())
+                    return false;
+                constant_dead_values.erase(target);
+                ConstantRange range = target->getType().getFixedRange();
+                for (uint32_t n = 0; n < range.width(); ++n)
                 {
-                    std::fprintf(stderr, "sn-slang: sequential variable '%.*s' has multiple drivers\n",
-                                 int(target->name.size()), target->name.data());
-                    return false;
+                    SelectedValue part{target, int64_t(range.lower()) + n};
+                    if ((!selected_values.contains(part) || undriven_selected_values.contains(part)) &&
+                        !selected_assignments.contains(part))
+                        state.held_parts.push_back(part);
                 }
-                uint32_t bits = width(target->getType());
-                if (!bits)
+                return true;
+            });
+            std::vector<SelectedValue> bits;
+            std::erase_if(state.held_parts, [&](const SelectedValue& part) {
+                if (!split_elements.contains(part))
                     return false;
-                std::string name(target->name);
-                if (!register_name(*target, name))
+                const Type* element = part.symbol->getType().getArrayElementType();
+                if (!element || !element->hasFixedRange())
                     return false;
-                sn_obj_pair_t pair = sn_module_add_reg_pair(module, bits, target->getType().isSigned(), name.c_str(),
-                                                            nullptr, clock);
-                add_metadata(pair.out, *target);
-                if (!add_sec_identity(pair.out, *target))
-                    return false;
-                sn_reg_set_flags(module, pair.out, flags & SN_REG_CLOCK_NEGEDGE);
-                sequential_registers.emplace(target, pair);
-                values.emplace(target, pair.out);
-            }
-            for (const SelectedValue& target : sequential.selected_targets)
+                if (!completed_elements.insert(part).second || values.contains(part.symbol) ||
+                    (selected_values.contains(part) && !undriven_selected_values.contains(part)) ||
+                    selected_assignments.contains(part))
+                    return true;
+                if (undriven_selected_values.erase(part))
+                    selected_values.erase(part);
+                constant_dead_selected_values.erase(part);
+                ConstantRange range = element->getFixedRange();
+                for (uint32_t n = 0; n < range.width(); ++n)
+                {
+                    SelectedValue bit{part.symbol, part.index, int64_t(range.lower()) + n};
+                    if ((!selected_values.contains(bit) || undriven_selected_values.contains(bit)) &&
+                        !selected_assignments.contains(bit))
+                        bits.push_back(bit);
+                }
+                assembled_elements.push_back(part);
+                return true;
+            });
+            state.held_parts.insert(state.held_parts.end(), bits.begin(), bits.end());
+            if (!add_sequential_targets(state.held, state.held_parts, sequential_blocks[i].flags, true,
+                                        state.registers))
+                return false;
+        }
+        for (const SelectedValue& part : assembled_elements)
+            if (lower_selected(part) == SN_INVALID_ID)
+                return false;
+        // Clocks and resets may themselves come from a later register declaration.
+        // Resolve the event expressions only after every state output is available.
+        auto scalar_event = [&](const SignalEventControl& event, const char* kind) {
+            if (width(*event.expr.type) != 1)
             {
-                if (undriven_selected_values.erase(target))
-                    selected_values.erase(target);
-                if (sequential_selected_registers.contains(target) || selected_values.contains(target) ||
-                    selected_assignments.contains(target))
-                {
-                    std::fprintf(stderr, "sn-slang: sequential selected variable '%.*s[%lld][%lld]' has multiple "
-                                         "drivers\n",
-                                 int(target.symbol->name.size()), target.symbol->name.data(),
-                                 static_cast<long long>(target.index), static_cast<long long>(target.bit));
-                    return false;
-                }
-                uint32_t bits = selected_width(target);
-                if (!bits)
-                    return false;
-                std::string name = selected_name(target);
-                sn_obj_pair_t pair =
-                    sn_module_add_reg_pair(module, bits, selected_is_signed(target), name.c_str(), nullptr, clock);
-                add_metadata(pair.out, *target.symbol);
-                sn_reg_set_flags(module, pair.out, flags & SN_REG_CLOCK_NEGEDGE);
-                sequential_selected_registers.emplace(target, pair);
-                selected_values.emplace(target, pair.out);
+                std::string message = std::string(kind) + " event expression must be exactly one bit";
+                report_timing_error(event.expr.sourceRange.start(), message.c_str());
+                return SN_INVALID_ID;
             }
-            sequential_blocks.push_back(std::move(sequential));
+            sn_obj_id_t value = lower_expression(event.expr);
+            return value != SN_INVALID_ID && sn_obj_width(module, value) == 1 ? value : SN_INVALID_ID;
+        };
+        for (size_t i = 0; i < pending.size(); ++i)
+        {
+            SequentialBlock& block = sequential_blocks[i];
+            block.clock = scalar_event(*pending[i].clock, "clock");
+            if (block.clock == SN_INVALID_ID)
+                return false;
+            if (pending[i].reset)
+            {
+                block.reset = scalar_event(*pending[i].reset, "asynchronous reset");
+                if (block.reset == SN_INVALID_ID)
+                    return false;
+            }
+            for (sn_obj_id_t reg : pending[i].registers)
+                sn_reg_set_fanin(module, reg, SN_REG_CLOCK, block.clock);
         }
         return true;
     }
@@ -10118,7 +10253,7 @@ struct ModuleImporter
                     sn_module_add_attribute_record(module, object, "sn_sec_instance", identity.c_str());
                     restored_identity = true;
                     break;
-            }
+                }
             // A writer-generated instance name is not a source occurrence key.
             // It is usable only when the explicit annotation above restores the key.
             if (!restored_identity && !inst.name.empty())
@@ -10130,6 +10265,7 @@ struct ModuleImporter
         }
         if (cell != SN_LIB_NONE)
             for (const AttributeSymbol* attribute : body->getCompilation().getAttributes(inst))
+            {
                 if (attribute->name == "sn_state_phase")
                 {
                     const auto& value = attribute->getValue();
@@ -10148,6 +10284,7 @@ struct ModuleImporter
                         return false;
                     sn_module_add_attribute_record(module, object, "sn_state_name", logical_name.c_str());
                 }
+            }
         for (auto [expression, index] : outputs)
         {
             if (index >= child_output_count)

@@ -18,6 +18,25 @@
 
 ***********************************************************************/
 
+/**Function*************************************************************
+
+  Synopsis    [Sorts a small array prefix without a generic partition step.]
+
+***********************************************************************/
+template<typename T, size_t N>
+static void sortSmallArray(std::array<T, N> & values, int count)
+{
+    assert(count >= 0 && size_t(count) <= N);
+    for ( int i = 1; i < count; ++i )
+    {
+        T value = values[i];
+        int j = i;
+        for ( ; j > 0 && value < values[j - 1]; --j )
+            values[j] = values[j - 1];
+        values[j] = value;
+    }
+}
+
 // The boxes of a root's (up to three) distinct incident nets, without the root.
 struct TensionBoxes
 {
@@ -50,7 +69,7 @@ static double boxTension(const TensionBoxes & item)
         }
         if ( !item.count )
             continue;
-        std::sort(ends.begin(), ends.begin() + 2 * item.count);
+        sortSmallArray(ends, 2 * item.count);
         double center = ends[item.count - 1];
         for ( int k = 0; k < item.count; ++k )
             result += dist(center, axis ? item.boxes[k].y : item.boxes[k].x);
@@ -855,7 +874,7 @@ std::vector<std::vector<Abc_Obj_t *>> fourInputCuts(Abc_Obj_t * root)
     result.reserve(16);
     auto insert = [&](Frontier f)
     {
-        std::sort(f.ids.begin(), f.ids.begin() + f.size);
+        sortSmallArray(f.ids, f.size);
         f.size = int(std::unique(f.ids.begin(), f.ids.begin() + f.size) - f.ids.begin());
         if ( f.size > 4 )
             return;

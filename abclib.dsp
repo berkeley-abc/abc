@@ -1262,6 +1262,10 @@ SOURCE=.\src\base\sn\snCom.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snCom.h
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snExpr.h
 # End Source File
 # Begin Source File
@@ -1291,6 +1295,10 @@ SOURCE=.\src\base\sn\snMapAdd.h
 # Begin Source File
 
 SOURCE=.\src\base\sn\snMapCell.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\sn\snWireConst.h
 # End Source File
 # Begin Source File
 

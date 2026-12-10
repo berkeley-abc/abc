@@ -21,8 +21,8 @@
 #ifndef SN_BLAST_H
 #define SN_BLAST_H
 
-// Flat combinational SN-to-MiniAIG bit blaster.  MiniAIG is intentionally not
-// hashed or constant propagated; Mini_AigerWrite() emits the resulting AIGER.
+// Flat combinational SN-to-MiniAIG bit blaster. MiniAIG is not structurally
+// hashed; arithmetic helpers fold local constants. Mini_AigerWrite() emits AIGER.
 
 #include "sn.h"
 #include "aig/miniaig/miniaig.h"
@@ -671,179 +671,453 @@ static inline void sn_blast_columns_free(sn_blast_column_t* columns, uint32_t co
     free(columns);
 }
 
-// Reduces a partial-product matrix by always combining the three least-deep signals in each column. This is the
-// Mini_Aig counterpart of Wlc_BlastReduceMatrix(): sum and carry depths are tracked explicitly and inserted back in
-// level order, preventing carries from creating a serial diagonal chain through the matrix.
-static inline int* sn_blast_reduce_columns(Mini_Aig_t* aig, sn_blast_column_t* columns, uint32_t width, bool ripple)
+// Arrival-driven multiplier recipes ported from WLC commit 2168bb1a0959.
+// Booth recoding and folded correction follow Yeh and Jen (IEEE TC, July 2000).
+// The profile adder adapts their MLCSMA to AIG delays; it is not a cell-level transcription.
+// MiniAIG is append-only: a local topological timing array replaces WLC's hash/recursive memo.
+// Operands are zero-arrival boundaries, as in WLC. Storage/work cover this multiplier only.
+typedef struct sn_blast_mul_timing_t
 {
-    int* row0 = sn_blast_alloc_bits(width);
-    int* row1 = sn_blast_alloc_bits(width);
-    for (uint32_t i = 0; i < width; i++)
+    int base;
+    sn_vec_t levels;
+} sn_blast_mul_timing_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Returns the later of two local arrivals.]
+
+***********************************************************************/
+static inline int sn_blast_mul_max(int a, int b)
+{
+    return a > b ? a : b;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Computes local MiniAIG arrivals without recursion or scanning older logic.]
+
+***********************************************************************/
+static inline int sn_blast_mul_level(Mini_Aig_t * aig, sn_blast_mul_timing_t * timing, int literal)
+{
+    int id = literal >> 1;
+    while (timing->base + (int)timing->levels.size <= id)
     {
-        sn_blast_column_t* column = &columns[i];
-        while (column->size > 2)
-        {
-            uint32_t level0 = column->levels[--column->size];
-            int value0 = column->values[column->size];
-            uint32_t level1 = column->levels[--column->size];
-            int value1 = column->values[column->size];
-            uint32_t level2 = column->levels[--column->size];
-            int value2 = column->values[column->size];
-            uint32_t level = level0 > level1 ? level0 : level1;
-            level = level > level2 ? level : level2;
-            int carry, sum;
-            sn_blast_full_adder(aig, value0, value1, value2, &carry, &sum);
-            sn_blast_column_push(column, sum, level + 2);
-            sn_blast_column_push(&columns[i + 1], carry, level + 1);
-        }
-        row0[i] = column->size ? column->values[0] : Mini_AigLitConst0();
-        row1[i] = column->size == 2 ? column->values[1] : Mini_AigLitConst0();
+        int node = timing->base + (int)timing->levels.size;
+        int a = Mini_AigNodeFanin0(aig, node) >> 1;
+        int b = Mini_AigNodeFanin1(aig, node) >> 1;
+        int la = a < timing->base ? 0 : sn_vec_at(int, &timing->levels, a - timing->base);
+        int lb = b < timing->base ? 0 : sn_vec_at(int, &timing->levels, b - timing->base);
+        assert(Mini_AigNodeIsAnd(aig, node));
+        *sn_vec_push(int, &timing->levels) = 1 + sn_blast_mul_max(la, lb);
     }
-    sn_blast_add_inplace(aig, row0, row1, width, false, ripple);
+    return id < timing->base ? 0 : sn_vec_at(int, &timing->levels, id - timing->base);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a locally simplified multiplier OR.]
+
+***********************************************************************/
+static inline int sn_blast_mul_or(Mini_Aig_t * aig, int a, int b)
+{
+    return Mini_AigAndProp(aig, a ^ 1, b ^ 1) ^ 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a locally simplified multiplier XOR.]
+
+***********************************************************************/
+static inline int sn_blast_mul_xor(Mini_Aig_t * aig, int a, int b)
+{
+    return Mini_AigMuxProp(aig, a, b ^ 1, b);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a locally simplified multiplier mux.]
+
+***********************************************************************/
+static inline int sn_blast_mul_mux(Mini_Aig_t * aig, int c, int a, int b)
+{
+    return a == b ? a : Mini_AigMuxProp(aig, c, a, b);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Returns the arrival of a generate/propagate pair.]
+
+***********************************************************************/
+static inline int sn_blast_mul_time(Mini_Aig_t * aig, sn_blast_mul_timing_t * timing, int g, int p)
+{
+    int lg = sn_blast_mul_level(aig, timing, g);
+    int lp = sn_blast_mul_level(aig, timing, p);
+    return sn_blast_mul_max(lg, lp);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Merges adjacent generate/propagate prefixes.]
+
+***********************************************************************/
+static inline void sn_blast_mul_merge(Mini_Aig_t * aig, int gh, int ph, int gl, int pl, int * g, int * p)
+{
+    *g = sn_blast_mul_or(aig, gh, Mini_AigAndProp(aig, ph, gl));
+    *p = Mini_AigAndProp(aig, ph, pl);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds WLC's seven-node full adder with local constant propagation.]
+
+***********************************************************************/
+static inline void sn_blast_mul_full_adder(Mini_Aig_t * aig, int a, int b, int c, int * carry, int * sum)
+{
+    int complement = a == 1 || b == 1 || c == 1;
+    int ab, neither, x, cx, ncx;
+    if (complement) { a ^= 1; b ^= 1; c ^= 1; }
+    ab = Mini_AigAndProp(aig, a, b);
+    neither = Mini_AigAndProp(aig, a ^ 1, b ^ 1);
+    x = Mini_AigAndProp(aig, ab ^ 1, neither ^ 1);
+    cx = Mini_AigAndProp(aig, c, x);
+    ncx = Mini_AigAndProp(aig, c ^ 1, x ^ 1);
+    *sum = Mini_AigAndProp(aig, cx ^ 1, ncx ^ 1) ^ complement;
+    *carry = sn_blast_mul_or(aig, ab, cx) ^ complement;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Final adder driven by the arrival profile of its inputs.]
+
+  Description [Processes the bits from LSB to MSB. A stack of prefix levels
+  is maintained. Level 0 holds the real carries. When the running prefix of
+  the top level arrives later than the next input bit by more than Slack
+  levels, a new level is opened for that bit and grows on its own (serially
+  while its inputs keep up, recursively otherwise). A level is closed into
+  the level below when it has caught up with it, or when closing it cannot
+  delay anything because the level below is itself waiting for an even
+  later level. Closing merges every prefix of the level with the prefix
+  of the level below (conditional carries). When a level closes into
+  level 0 and the incoming carry is the critical signal, the sums are
+  produced by selecting between precomputed conditional sums (conditional
+  sum), which costs one mux instead of a carry merge and an XOR.
+  The result is returned in pAdd0. Levels are measured by sn_blast_mul_level.
+  This is an adaptation of the MLCSMA of Yeh and Jen to the AIG cost model,
+  not the algorithm itself. The differences are: (a) blocks are represented
+  by generate/propagate prefixes merged with the usual rules G | P & G' and
+  P & P' instead of the paper's conditional-carry cells; (b) a new level
+  starts with a single bit instead of a two-bit conditional-carry adder;
+  (c) the decisions to open and close levels use the AIG arrival times and
+  the Slack rule above instead of the paper's cell-delay rules; (d) the
+  conditional sums may be used wherever a level closes into the real
+  carries, not only in the most significant block.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static inline void sn_blast_mul_add_profile( Mini_Aig_t * pNew, sn_blast_mul_timing_t * pTim, int * pAdd0, int * pAdd1, int nBits, int Slack, int fCondSum )
+{
+    sn_vec_t * vGs = (sn_vec_t *)calloc(nBits, sizeof(sn_vec_t));
+    sn_vec_t * vPs = (sn_vec_t *)calloc(nBits, sizeof(sn_vec_t));
+    sn_vec_t Start, * vStart = &Start, * vG, * vP;
+    int * pG = sn_blast_alloc_bits(nBits);
+    int * pP = sn_blast_alloc_bits(nBits);
+    int * pC = sn_blast_alloc_bits(nBits + 1);
+    int * pS = sn_blast_alloc_bits(nBits);
+    int b, k, n, Tb, Tacc, iTop;
+    assert(vGs && vPs);
+    sn_vec_init(vStart);
+    for ( b = 0; b < nBits; b++ )
+    {
+        pG[b] = Mini_AigAndProp( pNew, pAdd0[b], pAdd1[b] );
+        pP[b] = sn_blast_mul_xor( pNew, pAdd0[b], pAdd1[b] );
+        pC[b] = pS[b] = -1;
+    }
+    pC[0] = 0; pC[nBits] = -1;
+    // level 0: the entries are the carries into bits 1, 2, ...
+    *sn_vec_push(int, vStart) = 0;
+    vG = (vGs + vStart->size - 1); vG->size = 0;
+    vP = (vPs + vStart->size - 1); vP->size = 0;
+    for ( b = 0; b < nBits; b++ )
+    {
+        iTop = (int)vStart->size - 1;
+        vG   = vGs + (iTop);
+        vP   = vPs + (iTop);
+        Tb   = sn_blast_mul_level( pNew, pTim, pP[b] );
+        Tacc = (int)vG->size ? sn_blast_mul_time( pNew, pTim, sn_vec_at(int, vG, vG->size - 1), sn_vec_at(int, vP, vP->size - 1) ) : 0;
+        if ( Tacc > Tb + Slack )
+        {
+            // the running prefix is late: open a new level starting with this bit
+            *sn_vec_push(int, vStart) = b;
+            vG = (vGs + vStart->size - 1); vG->size = 0; *sn_vec_push(int, vG) = pG[b];
+            vP = (vPs + vStart->size - 1); vP->size = 0; *sn_vec_push(int, vP) = pP[b];
+        }
+        else if ( iTop == 0 )
+        {
+            // ripple into the real carry
+            int c = (int)vG->size ? sn_vec_at(int, vG, vG->size - 1) : 0;
+            pC[b+1] = sn_blast_mul_or( pNew, pG[b], Mini_AigAndProp(pNew, pP[b], c) );
+            *sn_vec_push(int, vG) = pC[b+1];
+            *sn_vec_push(int, vP) = 0;
+        }
+        else
+        {
+            // ripple into the relative prefix of the top level
+            int G, P;
+            sn_blast_mul_merge( pNew, pG[b], pP[b], sn_vec_at(int, vG, vG->size - 1), sn_vec_at(int, vP, vP->size - 1), &G, &P );
+            *sn_vec_push(int, vG) = G;
+            *sn_vec_push(int, vP) = P;
+        }
+        // close the levels that are ready
+        while ( (n = (int)vStart->size) > 1 )
+        {
+            sn_vec_t * vGh = vGs + n-1, * vPh = vPs + n-1;
+            sn_vec_t * vGl = vGs + n-2, * vPl = vPs + n-2;
+            int Start  = sn_vec_at(int, vStart, n-1);
+            int Thi    = sn_blast_mul_time( pNew, pTim, sn_vec_at(int, vGh, vGh->size - 1), sn_vec_at(int, vPh, vPh->size - 1) );
+            int Tlo    = (int)vGl->size ? sn_blast_mul_time( pNew, pTim, sn_vec_at(int, vGl, vGl->size - 1), sn_vec_at(int, vPl, vPl->size - 1) ) : 0;
+            int fClose = (b == nBits - 1) || (Thi >= Tlo);
+            if ( !fClose && n > 2 )
+            {
+                sn_vec_t * vGll = vGs + n-3, * vPll = vPs + n-3;
+                int Tll = (int)vGll->size ? sn_blast_mul_time( pNew, pTim, sn_vec_at(int, vGll, vGll->size - 1), sn_vec_at(int, vPll, vPll->size - 1) ) : 0;
+                fClose  = sn_blast_mul_max(Thi, Tlo) + 2 <= Tll;
+            }
+            if ( !fClose )
+                break;
+            if ( n == 2 )
+            {
+                // closing into level 0: the entries become real carries
+                int c  = (int)vGl->size ? sn_vec_at(int, vGl, vGl->size - 1) : 0;
+                int Tc = sn_blast_mul_level( pNew, pTim, c );
+                for ( k = 0; k < (int)vGh->size; k++ )
+                {
+                    int Gk = sn_vec_at(int, vGh, k), Pk = sn_vec_at(int, vPh, k), j = Start + k + 1; // j is the bit receiving the carry
+                    int TG = sn_blast_mul_level( pNew, pTim, Gk ), TP = sn_blast_mul_level( pNew, pTim, Pk );
+                    int Carry = -1, fMux = 0;
+                    if ( j < nBits )
+                    {
+                        int Tp     = sn_blast_mul_level( pNew, pTim, pP[j] );
+                        int TCarry = sn_blast_mul_max( sn_blast_mul_max(TP, Tc) + 1, TG ) + 1;
+                        int TSum   = sn_blast_mul_max( TCarry, Tp ) + 2;
+                        int TSum0  = sn_blast_mul_max( Tp, TG ) + 2;
+                        int TSum1  = sn_blast_mul_max( Tp, sn_blast_mul_max(TG, TP) + 1 ) + 2;
+                        int TMux   = sn_blast_mul_max( Tc, sn_blast_mul_max(TSum0, TSum1) ) + 2;
+                        fMux = fCondSum && TMux < TSum;
+                        if ( fMux )
+                        {
+                            int Sum0 = sn_blast_mul_xor( pNew, pP[j], Gk );
+                            int Sum1 = sn_blast_mul_xor( pNew, pP[j], sn_blast_mul_or(pNew, Gk, Pk) );
+                            pS[j] = sn_blast_mul_mux( pNew, c, Sum1, Sum0 );
+                        }
+                    }
+                    if ( !fMux || k == (int)vGh->size - 1 )
+                        Carry = sn_blast_mul_or( pNew, Gk, Mini_AigAndProp(pNew, Pk, c) );
+                    pC[j] = Carry;
+                    *sn_vec_push(int, vGl) = Carry == -1 ? 0 : Carry;
+                    *sn_vec_push(int, vPl) = 0;
+                }
+            }
+            else
+            {
+                int Glo = sn_vec_at(int, vGl, vGl->size - 1), Plo = sn_vec_at(int, vPl, vPl->size - 1);
+                for ( k = 0; k < (int)vGh->size; k++ )
+                {
+                    int G, P;
+                    sn_blast_mul_merge( pNew, sn_vec_at(int, vGh, k), sn_vec_at(int, vPh, k), Glo, Plo, &G, &P );
+                    *sn_vec_push(int, vGl) = G;
+                    *sn_vec_push(int, vPl) = P;
+                }
+            }
+            vStart->size = (n-1);
+        }
+    }
+    assert( (int)vStart->size == 1 );
+    for ( b = 0; b < nBits; b++ )
+    {
+        if ( pS[b] == -1 )
+        {
+            assert( pC[b] != -1 );
+            pS[b] = sn_blast_mul_xor( pNew, pP[b], pC[b] );
+        }
+        pAdd0[b] = pS[b];
+    }
+    for ( b = 0; b < nBits; ++b )
+    {
+        sn_vec_destroy(vGs + b);
+        sn_vec_destroy(vPs + b);
+    }
+    free(vGs); free(vPs);
+    sn_vec_destroy(vStart);
+    free(pG);
+    free(pP);
+    free(pC);
+    free(pS);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Inserts a useful partial product with its actual local AIG arrival.]
+
+***********************************************************************/
+static inline void sn_blast_mul_push(Mini_Aig_t * aig, sn_blast_mul_timing_t * timing,
+                                    sn_blast_column_t * columns, uint32_t width, uint32_t col, int literal)
+{
+    if (literal && col < width)
+        sn_blast_column_push(columns + col, literal, (uint32_t)sn_blast_mul_level(aig, timing, literal));
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Compresses earliest arrivals, leaving a late third bit for the profile adder.]
+
+***********************************************************************/
+static inline int * sn_blast_reduce_columns(Mini_Aig_t * aig, sn_blast_mul_timing_t * timing,
+                                             sn_blast_column_t * columns, uint32_t width, bool ripple)
+{
+    int * row0 = sn_blast_alloc_bits(width), * row1 = sn_blast_alloc_bits(width);
+    uint32_t i;
+    for (i = 0; i < width; ++i)
+    {
+        sn_blast_column_t * column = columns + i;
+        while (column->size >= 3)
+        {
+            int a = column->values[--column->size];
+            int b = column->values[--column->size];
+            int sum, carry;
+            // Same six-level threshold as WLC: prevent a late bit from rippling diagonally.
+            if (!ripple && column->size == 1 &&
+                column->levels[0] >= (uint32_t)sn_blast_mul_level(aig, timing, b) + 6)
+            {
+                sum = sn_blast_mul_xor(aig, a, b);
+                carry = Mini_AigAndProp(aig, a, b);
+            }
+            else
+            {
+                int c = column->values[--column->size];
+                sn_blast_mul_full_adder(aig, a, b, c, &carry, &sum);
+            }
+            sn_blast_mul_push(aig, timing, columns, width, i, sum);
+            sn_blast_mul_push(aig, timing, columns, width, i + 1, carry);
+        }
+        row0[i] = column->size ? column->values[0] : 0;
+        row1[i] = column->size > 1 ? column->values[1] : 0;
+    }
+    if (ripple)
+    {
+        int carry = 0;
+        for (i = 0; i < width; ++i)
+            sn_blast_mul_full_adder(aig, row0[i], row1[i], carry, &carry, row0 + i);
+    }
+    else
+        sn_blast_mul_add_profile(aig, timing, row0, row1, (int)width, 1, 1);
     free(row1);
     return row0;
 }
 
-static inline int* sn_blast_mul_operand(const int* value, bool is_signed, uint32_t width, uint32_t work)
-{
-    int* result = sn_blast_alloc_bits(work);
-    for (uint32_t i = 0; i < work; i++)
-        result[i] = i < width ? value[i] : (is_signed ? value[width - 1] : Mini_AigLitConst0());
-    return result;
-}
+/**Function*************************************************************
 
-static inline int* sn_blast_mul_baugh_wooley(Mini_Aig_t* aig, const int* a, bool a_signed, uint32_t a_width,
-                                             const int* b, bool b_signed, uint32_t b_width, uint32_t result_width,
-                                             bool ripple)
+  Synopsis    [Builds arrival-driven unsigned or signed Baugh-Wooley partial products.]
+
+***********************************************************************/
+static inline int * sn_blast_mul_baugh_wooley(Mini_Aig_t * aig, const int * a, bool a_signed, uint32_t a_width,
+                                              const int * b, bool b_signed, uint32_t b_width, uint32_t result_width,
+                                              bool ripple)
 {
-    // Unsigned and mixed multiplication use the partial-product matrix directly. Baugh-Wooley operates on two signed
-    // operands at their original widths, without sign-extending either input.
     bool signed_matrix = a_signed && b_signed;
-    uint32_t a_work = a_width;
-    uint32_t b_work = b_width;
-    uint32_t product_width = a_work + b_work;
-    uint32_t column_count = product_width + 1;
-    uint32_t cap = (a_work < b_work ? a_work : b_work) + 8;
-    int* aa = sn_blast_mul_operand(a, a_signed, a_width, a_work);
-    int* bb = sn_blast_mul_operand(b, b_signed, b_width, b_work);
-    sn_blast_column_t* columns = sn_blast_columns_alloc(column_count, cap);
-    for (uint32_t i = 0; i < a_work; i++)
-        for (uint32_t j = 0; j < b_work; j++)
+    uint32_t product_width = a_width + b_width;
+    uint32_t width = result_width < product_width ? result_width : product_width;
+    sn_blast_mul_timing_t timing;
+    sn_blast_column_t * columns = sn_blast_columns_alloc(width, 8);
+    int * product, * result = sn_blast_alloc_bits(result_width);
+    uint32_t i, j;
+    timing.base = Mini_AigNodeNum(aig); sn_vec_init(&timing.levels);
+    for (i = 0; i < a_width && i < width; ++i)
+        for (j = 0; j < b_width && j < width - i; ++j)
         {
-            bool complement = signed_matrix && ((i + 1 == a_work) != (j + 1 == b_work));
-            int product = Mini_AigAnd(aig, aa[i], bb[j]);
-            sn_blast_column_push(&columns[i + j], complement ? Mini_AigLitNot(product) : product, 0);
+            int complement = signed_matrix && ((i + 1 == a_width) != (j + 1 == b_width));
+            int bit = Mini_AigAndProp(aig, a[i], b[j]) ^ complement;
+            sn_blast_mul_push(aig, &timing, columns, width, i + j, bit);
         }
     if (signed_matrix)
     {
-        sn_blast_column_push(&columns[a_work - 1], Mini_AigLitConst1(), 0);
-        sn_blast_column_push(&columns[b_work - 1], Mini_AigLitConst1(), 0);
-        sn_blast_column_push(&columns[product_width - 1], Mini_AigLitConst1(), 0);
+        sn_blast_mul_push(aig, &timing, columns, width, a_width - 1, 1);
+        sn_blast_mul_push(aig, &timing, columns, width, b_width - 1, 1);
+        sn_blast_mul_push(aig, &timing, columns, width, product_width - 1, 1);
     }
-    int* product = sn_blast_reduce_columns(aig, columns, product_width, ripple);
-    int* result = sn_blast_alloc_bits(result_width);
-    for (uint32_t i = 0; i < result_width; i++)
-        result[i] = i < product_width ? product[i]
-                                      : (signed_matrix ? product[product_width - 1] : Mini_AigLitConst0());
-    free(product);
-    free(aa);
-    free(bb);
-    sn_blast_columns_free(columns, column_count);
+    product = sn_blast_reduce_columns(aig, &timing, columns, width, ripple);
+    for (i = 0; i < result_width; ++i)
+        result[i] = i < width ? product[i] : (signed_matrix ? product[width - 1] : 0);
+    free(product); sn_vec_destroy(&timing.levels); sn_blast_columns_free(columns, width);
     return result;
 }
 
-static inline int* sn_blast_mul_booth(Mini_Aig_t* aig, const int* a, bool a_signed, uint32_t a_width,
-                                      const int* b, bool b_signed, uint32_t b_width, uint32_t result_width,
-                                      bool ripple)
-{
-    bool signed_multiply = a_signed && b_signed;
-    uint32_t common_width = a_width > b_width ? a_width : b_width;
-    uint32_t a_constants = 0, b_constants = 0;
-    for (uint32_t i = 0; i < common_width; i++)
-    {
-        int a_bit = i < a_width ? a[i] : (signed_multiply ? a[a_width - 1] : Mini_AigLitConst0());
-        int b_bit = i < b_width ? b[i] : (signed_multiply ? b[b_width - 1] : Mini_AigLitConst0());
-        a_constants += Mini_AigLitIsConst(a_bit);
-        b_constants += Mini_AigLitIsConst(b_bit);
-    }
-    if (a_constants < b_constants)
-    {
-        const int* temp_value = a;
-        uint32_t temp_width = a_width;
-        a = b;
-        a_width = b_width;
-        b = temp_value;
-        b_width = temp_width;
-    }
+/**Function*************************************************************
 
+  Synopsis    [Builds Yeh-Jen Booth rows with folded LSB correction and arrival-driven addition.]
+
+***********************************************************************/
+static inline int * sn_blast_mul_booth(Mini_Aig_t * aig, const int * a, bool a_signed, uint32_t a_width,
+                                       const int * b, bool b_signed, uint32_t b_width, uint32_t result_width,
+                                       bool ripple)
+{
+    bool signed_matrix = a_signed && b_signed;
     uint32_t product_width = a_width + b_width;
-    uint32_t matrix_width = product_width + 3;
-    uint32_t column_count = matrix_width + 1;
-    uint32_t cap = a_width + 8;
-    sn_blast_column_t* columns = sn_blast_columns_alloc(column_count, cap);
-    int fill_a = signed_multiply ? a[a_width - 1] : Mini_AigLitConst0();
-    int fill_b = signed_multiply ? b[b_width - 1] : Mini_AigLitConst0();
-    int* extended_b = sn_blast_alloc_bits(b_width + 4);
-    uint32_t extended_size = 0;
-    extended_b[extended_size++] = Mini_AigLitConst0();
-    for (uint32_t i = 0; i < b_width; i++)
-        extended_b[extended_size++] = b[i];
-    if (!signed_multiply)
+    uint32_t width = result_width < product_width ? result_width : product_width;
+    sn_blast_mul_timing_t timing;
+    sn_blast_column_t * columns = sn_blast_columns_alloc(width, 8);
+    int * extended = sn_blast_alloc_bits(b_width + 4), * negated = sn_blast_alloc_bits(a_width + 2);
+    int * product, * result = sn_blast_alloc_bits(result_width);
+    int fill_a = signed_matrix ? a[a_width - 1] : 0, fill_b = signed_matrix ? b[b_width - 1] : 0;
+    uint32_t size = 0, i, k;
+    timing.base = Mini_AigNodeNum(aig); sn_vec_init(&timing.levels);
+    extended[size++] = 0;
+    for (i = 0; i < b_width; ++i) extended[size++] = b[i];
+    if (!signed_matrix) { extended[size++] = fill_b; extended[size++] = fill_b; }
+    if (!(size & 1)) extended[size++] = fill_b;
+    for (k = 0; k + 2 < size && k < width; k += 2)
     {
-        extended_b[extended_size++] = fill_b;
-        extended_b[extended_size++] = fill_b;
-    }
-    if ((extended_size & 1) == 0)
-        extended_b[extended_size++] = fill_b;
-    assert(extended_size & 1);
-    for (uint32_t k = 0; k + 2 < extended_size; k += 2)
-    {
-        int q_minus = extended_b[k];
-        int q = extended_b[k + 1];
-        int q_plus = extended_b[k + 2];
-        int negative = q_plus;
-        int one = Mini_AigXor(aig, q, q_minus);
-        int two = Mini_AigMux(aig, negative,
-                              Mini_AigAnd(aig, Mini_AigLitNot(q), Mini_AigLitNot(q_minus)),
-                              Mini_AigAnd(aig, q, q_minus));
-        int partial = Mini_AigLitConst0();
-        uint32_t i;
-        for (i = 0; i <= a_width; i++)
+        int qm = extended[k], q = extended[k + 1], neg = extended[k + 2];
+        int one = sn_blast_mul_xor(aig, q, qm);
+        int two = Mini_AigAndProp(aig, sn_blast_mul_xor(aig, neg, q), one ^ 1);
+        int negc = Mini_AigAndProp(aig, neg, Mini_AigAndProp(aig, q, qm) ^ 1);
+        int lsb = Mini_AigAndProp(aig, one, a[0]);
+        int cin = sn_blast_mul_or(aig, Mini_AigAndProp(aig, neg, Mini_AigAndProp(aig, q ^ 1, qm ^ 1)),
+                                      Mini_AigAndProp(aig, one, Mini_AigAndProp(aig, neg, a[0] ^ 1)));
+        int pp = 0, sign;
+        negated[0] = neg;
+        for (i = 0; i <= a_width; ++i)
+            negated[i + 1] = sn_blast_mul_xor(aig, i == a_width ? fill_a : a[i], neg);
+        for (i = 0; i <= a_width; ++i)
         {
-            int current = i == a_width ? fill_a : a[i];
-            int previous = i ? a[i - 1] : Mini_AigLitConst0();
-            int part = Mini_AigOr(aig, Mini_AigAnd(aig, one, current), Mini_AigAnd(aig, two, previous));
-            partial = Mini_AigXor(aig, part, negative);
-            if (partial != Mini_AigLitConst0() && !(signed_multiply && i == a_width))
-                sn_blast_column_push(&columns[k + i], partial, 0);
+            pp = sn_blast_mul_or(aig, Mini_AigAndProp(aig, one, negated[i + 1]),
+                                      Mini_AigAndProp(aig, two, negated[i]));
+            if (i && !(signed_matrix && i == a_width))
+                sn_blast_mul_push(aig, &timing, columns, width, k + i, pp);
         }
-        if (signed_multiply)
-            i--;
-        int sign = signed_multiply ? partial : negative;
+        sn_blast_mul_push(aig, &timing, columns, width, k, lsb);
+        sn_blast_mul_push(aig, &timing, columns, width, k + 1, cin);
+        if (signed_matrix) --i;
+        sign = signed_matrix ? pp : negc;
         if (k == 0)
         {
-            sn_blast_column_push(&columns[k + i], sign, 0);
-            sn_blast_column_push(&columns[k + i + 1], sign, 0);
-            if (sign != Mini_AigLitConst1())
-                sn_blast_column_push(&columns[k + i + 2], Mini_AigLitNot(sign), 0);
+            sn_blast_mul_push(aig, &timing, columns, width, k + i, sign);
+            sn_blast_mul_push(aig, &timing, columns, width, k + i + 1, sign);
+            sn_blast_mul_push(aig, &timing, columns, width, k + i + 2, sign ^ 1);
         }
         else
         {
-            if (sign != Mini_AigLitConst1())
-                sn_blast_column_push(&columns[k + i], Mini_AigLitNot(sign), 0);
-            sn_blast_column_push(&columns[k + i + 1], Mini_AigLitConst1(), 0);
+            sn_blast_mul_push(aig, &timing, columns, width, k + i, sign ^ 1);
+            sn_blast_mul_push(aig, &timing, columns, width, k + i + 1, 1);
         }
-        if (negative != Mini_AigLitConst0())
-            sn_blast_column_push(&columns[k], negative, 0);
     }
-    int* product = sn_blast_reduce_columns(aig, columns, matrix_width, ripple);
-    int* result = sn_blast_alloc_bits(result_width);
-    for (uint32_t i = 0; i < result_width; i++)
-        result[i] = i < product_width ? product[i]
-                                      : (signed_multiply ? product[product_width - 1] : Mini_AigLitConst0());
-    free(extended_b);
-    free(product);
-    sn_blast_columns_free(columns, column_count);
+    product = sn_blast_reduce_columns(aig, &timing, columns, width, ripple);
+    for (i = 0; i < result_width; ++i)
+        result[i] = i < width ? product[i] : (signed_matrix ? product[width - 1] : 0);
+    free(extended); free(negated); free(product);
+    sn_vec_destroy(&timing.levels); sn_blast_columns_free(columns, width);
     return result;
 }
 

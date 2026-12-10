@@ -194,7 +194,8 @@ static inline sn_lut_stats_t sn_lut_analyze(Mini_Lut_t* lut, const sn_blast_boun
     size_t object_count = (size_t)Mini_LutNodeNum(lut);
     uint32_t* levels = (uint32_t*)calloc(object_count, sizeof(uint32_t));
     assert(levels);
-    sn_lut_stats_t stats = {0};
+    sn_lut_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
     stats.lut_size = (uint32_t)Mini_LutSize(lut);
 
     for (int object = 0; object < Mini_LutNodeNum(lut); object++)

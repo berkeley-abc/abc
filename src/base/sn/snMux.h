@@ -820,6 +820,7 @@ static inline void sn_share_replace_module(sn_design_t* design, sn_module_id_t o
     sn_name_id_t temporary_name_id = new_module->name;
     sn_name_id_t name = old_module->name;
     bool interface_locked = old_module->interface_locked;
+    sn_place_notify_remap(design, old_module, new_module, old_id);
     sn_design_invalidate_copies_to_module(design, old_id);
     sn_module_destroy(old_module);
     free(old_module);
@@ -908,7 +909,8 @@ static inline bool sn_design_share_module(sn_design_t* design, sn_module_id_t mo
 static inline sn_share_stats_t sn_design_share(sn_design_t* design, sn_share_options_t options)
 {
     assert(design && sn_design_is_topo(design));
-    sn_share_stats_t stats = {0};
+    sn_share_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
     size_t module_count = design->modules.size;
     for (sn_module_id_t module = 0; module < module_count; module++)
         sn_design_share_module(design, module, options, &stats);

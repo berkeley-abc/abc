@@ -276,11 +276,11 @@ typedef ABC_INT64_T iword;
 #define ABC_PRT(a,t)    (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec\n", 1.0*((double)(t))/((double)CLOCKS_PER_SEC)))
 #define ABC_PRTr(a,t)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec\r", 1.0*((double)(t))/((double)CLOCKS_PER_SEC)))
 #define ABC_PRTn(a,t)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec  ", 1.0*((double)(t))/((double)CLOCKS_PER_SEC)))
-#define ABC_PRTP(a,t,T) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec (%6.2f %%)\n", 1.0*((double)(t))/((double)CLOCKS_PER_SEC), ((double)(T))? 100.0*((double)(t))/((double)(T)) : 0.0))
+#define ABC_PRTP(a,t,T) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%9.2f sec (%6.2f %%)\n", 1.0*((double)(t))/((double)CLOCKS_PER_SEC), ((double)(T) != 0.0)? 100.0*((double)(t))/((double)(T)) : 0.0))
 #define ABC_PRM(a,f)    (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB\n",    1.0*((double)(f))/(1<<20)))
 #define ABC_PRMr(a,f)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB\r",    1.0*((double)(f))/(1<<20)))
 #define ABC_PRMn(a,f)   (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB  ",    1.0*((double)(f))/(1<<20)))
-#define ABC_PRMP(a,f,F) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB (%6.2f %%)\n",  (1.0*((double)(f))/(1<<20)), (((double)(F))? 100.0*((double)(f))/((double)(F)) : 0.0) ) )
+#define ABC_PRMP(a,f,F) (Abc_Print(1, "%s =", (a)), Abc_Print(1, "%10.3f MB (%6.2f %%)\n",  (1.0*((double)(f))/(1<<20)), (((double)(F) != 0.0)? 100.0*((double)(f))/((double)(F)) : 0.0) ) )
 
 #define ABC_ALLOC(type, num)     ((type *) malloc(sizeof(type) * (size_t)(num)))
 #define ABC_CALLOC(type, num)    ((type *) calloc((size_t)(num), sizeof(type)))
@@ -384,7 +384,7 @@ static inline int      Abc_Lit2Att4( int Lit )                { assert(Lit >= 0)
 
 typedef ABC_INT64_T abctime;
 // counting wall time
-static inline abctime Abc_Clock()
+static inline abctime Abc_Clock(void)
 {
 #if defined(__APPLE__) && defined(__MACH__)
   #define APPLE_MACH (__APPLE__ & __MACH__)
@@ -404,7 +404,7 @@ static inline abctime Abc_Clock()
 }
 // Returns monotonic wall-clock time in nanoseconds.  The dynamic SRM
 // heuristics use this to compare rebuild and reuse costs.
-static inline abctime Abc_ClockHr()
+static inline abctime Abc_ClockHr(void)
 {
 #if defined(CLOCK_MONOTONIC)
     struct timespec ts;
@@ -416,7 +416,7 @@ static inline abctime Abc_ClockHr()
 #endif
 }
 // counting thread time
-static inline abctime Abc_ThreadClock()
+static inline abctime Abc_ThreadClock(void)
 {
 #if defined(__APPLE__) && defined(__MACH__)
   #define APPLE_MACH (__APPLE__ & __MACH__)
@@ -469,7 +469,7 @@ extern char * nsprintf(const char* format, ...);
 
 static inline void Abc_Print( int level, const char * format, ... )
 {
-    extern ABC_DLL int Abc_FrameIsBridgeMode();
+    extern ABC_DLL int Abc_FrameIsBridgeMode(void);
     va_list args;
     extern unsigned enable_dbg_outs;  
     if ( !enable_dbg_outs )
@@ -597,13 +597,13 @@ static inline void * Abc_FileReadContents( char * pFileName, int * pnFileSize )
         return NULL;
     // get the file size, in bytes
     fseek( pFile, 0, SEEK_END );
-    nFileSize = ftell( pFile );
+    nFileSize = (int)ftell( pFile );
     if ( pnFileSize )
         *pnFileSize = nFileSize;
     rewind( pFile );
     // load the contents of the file into memory
     pBuffer = ABC_ALLOC( char, nFileSize + 32 );
-    RetValue = fread( pBuffer, 1, nFileSize, pFile );
+    RetValue = (int)fread( pBuffer, 1, (size_t)nFileSize, pFile );
     memset( pBuffer + nFileSize, 0, 32 );
     assert( RetValue == nFileSize );
     (void)RetValue;
@@ -617,7 +617,7 @@ static inline void Abc_ReverseOrder( int * pA, int nA )
         ABC_SWAP( int, pA[i], pA[nA-1-i] );
 }
 
-static inline const char * Abc_GetTmpDir()
+static inline const char * Abc_GetTmpDir(void)
 {
     const char * s;
 #if defined(_MSC_VER) || defined(__MINGW32__)

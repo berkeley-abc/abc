@@ -139,6 +139,12 @@ static inline bool sn_check_module_core(sn_check_ctx_t* ctx, const sn_module_t* 
              module->name);
     SN_CHECK(ctx, module, SN_INVALID_ID, (module->flags & ~SN_MODULE_ALL_FLAGS) == 0,
              "module flags 0x%x contain unsupported bits", module->flags);
+    SN_CHECK(ctx, module, SN_INVALID_ID,
+             !(module->flags & SN_MODULE_BLACKBOX) || !(module->flags & SN_MODULE_PRIMITIVE),
+             "a behavioral primitive cannot also be a blackbox");
+    SN_CHECK(ctx, module, SN_INVALID_ID,
+             !(module->flags & SN_MODULE_PRIMITIVE) || !module->type_objects[SN_INST].size,
+             "a behavioral primitive must be a leaf module");
     if (module->name < design->names.names.size)
     {
         const char* module_name = sn_name_get(&design->names, module->name);
