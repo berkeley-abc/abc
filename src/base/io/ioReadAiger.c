@@ -730,8 +730,8 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
     {
         fprintf( stdout, "Warning: The file has %d bad-state propert%s, so its %d plain output%s %s ignored.\n",
             nBad, nBad == 1 ? "y" : "ies", nOutputs0, nOutputs0 == 1 ? "" : "s", nOutputs0 == 1 ? "is" : "are" );
-        for ( i = 0; i < nOutputs0; i++ )
-            Abc_NtkDeleteObj( Abc_NtkPo(pNtkNew, 0) );
+        for ( i = nOutputs0 - 1; i >= 0; i-- )
+            Abc_NtkDeleteObj( Abc_NtkPo(pNtkNew, i) );
     }
 
     // remove the extra nodes
