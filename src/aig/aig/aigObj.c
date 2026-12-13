@@ -400,6 +400,9 @@ void Aig_NodeFixBufferFanins( Aig_Man_t * p, Aig_Obj_t * pObj, int fUpdateLevel 
         pFanReal0 = Aig_ObjReal_rec( Aig_ObjChild0(pObj) );
         assert( Aig_ObjPhaseReal(Aig_ObjChild0(pObj)) == Aig_ObjPhaseReal(pFanReal0) );
         Aig_ObjPatchFanin0( p, pObj, pFanReal0 );
+        // the CO's new driver may be a new node whose reverse level is unset
+        if ( fUpdateLevel && p->vLevelR && Aig_ObjIsNode(Aig_Regular(pFanReal0)) )
+            Aig_ManUpdateReverseLevel( p, Aig_Regular(pFanReal0) );
         return;
     }
     assert( Aig_ObjIsNode(pObj) );
@@ -452,6 +455,43 @@ int Aig_ManPropagateBuffers( Aig_Man_t * p, int fUpdateLevel )
 
 /**Function*************************************************************
 
+  Synopsis    [Deletes the MFFC and records the surviving fanins.]
+
+  Description [Like Aig_ObjDelete_rec, but pushes the IDs of the nodes
+  that lost a fanout and were not deleted, so their reverse levels can be
+  updated.]
+
+***********************************************************************/
+static void Aig_ObjDeleteCollect_rec( Aig_Man_t * p, Aig_Obj_t * pObj, int fFreeTop, Vec_Int_t * vBound )
+{
+    Aig_Obj_t * pFanin0, * pFanin1;
+    assert( !Aig_IsComplement(pObj) );
+    if ( Aig_ObjIsConst1(pObj) || Aig_ObjIsCi(pObj) )
+        return;
+    assert( !Aig_ObjIsCo(pObj) );
+    pFanin0 = Aig_ObjFanin0(pObj);
+    pFanin1 = Aig_ObjFanin1(pObj);
+    Aig_ObjDisconnect( p, pObj );
+    if ( fFreeTop )
+        Aig_ObjDelete( p, pObj );
+    if ( pFanin0 && !Aig_ObjIsNone(pFanin0) )
+    {
+        if ( Aig_ObjRefs(pFanin0) == 0 )
+            Aig_ObjDeleteCollect_rec( p, pFanin0, 1, vBound );
+        else if ( Aig_ObjIsNode(pFanin0) )
+            Vec_IntPush( vBound, pFanin0->Id );
+    }
+    if ( pFanin1 && !Aig_ObjIsNone(pFanin1) )
+    {
+        if ( Aig_ObjRefs(pFanin1) == 0 )
+            Aig_ObjDeleteCollect_rec( p, pFanin1, 1, vBound );
+        else if ( Aig_ObjIsNode(pFanin1) )
+            Vec_IntPush( vBound, pFanin1->Id );
+    }
+}
+
+/**Function*************************************************************
+
   Synopsis    [Replaces one object by another.]
 
   Description [The new object (pObjNew) should be used instead of the old 
@@ -467,6 +507,7 @@ int Aig_ManPropagateBuffers( Aig_Man_t * p, int fUpdateLevel )
 void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, int fUpdateLevel )
 {
     Aig_Obj_t * pObjNewR = Aig_Regular(pObjNew);
+    Vec_Int_t * vBound = NULL;
     // the object to be replaced cannot be complemented
     assert( !Aig_IsComplement(pObjOld) );
     // the object to be replaced cannot be a terminal
@@ -485,7 +526,13 @@ void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, in
     }
     // recursively delete the old node - but leave the object there
     pObjNewR->nRefs++;
-    Aig_ObjDelete_rec( p, pObjOld, 0 );
+    if ( fUpdateLevel && p->vLevelR )
+    {
+        vBound = Vec_IntAlloc( 16 );
+        Aig_ObjDeleteCollect_rec( p, pObjOld, 0, vBound );
+    }
+    else
+        Aig_ObjDelete_rec( p, pObjOld, 0 );
     pObjNewR->nRefs--;
     // if the new object is complemented or already used, create a buffer
     p->nObjs[pObjOld->Type]--;
@@ -515,6 +562,14 @@ void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, in
         {
             Aig_ObjClearReverseLevel( p, pObjOld );
             Aig_ManUpdateReverseLevel( p, pObjOld );
+            // the fanins moved from the deleted pObjNew to pObjOld
+            if ( vBound )
+            {
+                if ( Aig_ObjIsNode(Aig_Regular(pFanin0)) )
+                    Vec_IntPush( vBound, Aig_Regular(pFanin0)->Id );
+                if ( Aig_ObjIsNode(Aig_Regular(pFanin1)) )
+                    Vec_IntPush( vBound, Aig_Regular(pFanin1)->Id );
+            }
         }
     }
     p->nObjs[pObjOld->Type]++;
@@ -524,6 +579,20 @@ void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, in
         Vec_PtrPush( p->vBufs, pObjOld );
         p->nBufMax = Abc_MaxInt( p->nBufMax, Vec_PtrSize(p->vBufs) );
         Aig_ManPropagateBuffers( p, fUpdateLevel );
+    }
+    // the surviving fanins of the deleted MFFC lost fanouts, so their
+    // reverse levels may have decreased
+    if ( vBound )
+    {
+        Aig_Obj_t * pObj;
+        int i, Id;
+        Vec_IntForEachEntry( vBound, Id, i )
+        {
+            pObj = Aig_ManObj( p, Id );
+            if ( pObj && Aig_ObjIsNode(pObj) )
+                Aig_ManUpdateReverseLevel( p, pObj );
+        }
+        Vec_IntFree( vBound );
     }
 }
 

@@ -332,20 +332,21 @@ void Aig_ManVerifyLevel( Aig_Man_t * p )
 
   Synopsis    [Verifies reverse level of the nodes.]
 
-  Description []
+  Description [Returns the number of nodes whose stored reverse level
+  differs from the one recomputed from their fanouts.]
                
   SideEffects []
 
   SeeAlso     []
 
 ***********************************************************************/
-void Aig_ManVerifyReverseLevel( Aig_Man_t * p )
+int Aig_ManVerifyReverseLevel( Aig_Man_t * p )
 {
     Aig_Obj_t * pObj;
     int i, Counter = 0;
     assert( p->vLevelR );
     Aig_ManForEachNode( p, pObj, i )
-        if ( Aig_ObjLevel(pObj) != Aig_ObjLevelNew(pObj) )
+        if ( Aig_ObjReverseLevel(p, pObj) != Aig_ObjReverseLevelNew(p, pObj) )
         {
             printf( "Reverse level of node %6d should be %4d instead of %4d.\n", 
                 pObj->Id, Aig_ObjReverseLevelNew(p, pObj), Aig_ObjReverseLevel(p, pObj) );
@@ -353,6 +354,7 @@ void Aig_ManVerifyReverseLevel( Aig_Man_t * p )
         }
     if ( Counter )
     printf( "Reverse levels of %d nodes are incorrect.\n", Counter );
+    return Counter;
 }
 
 ////////////////////////////////////////////////////////////////////////
