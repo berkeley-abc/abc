@@ -627,7 +627,7 @@ static int Abc_LutResynTryPartition( Abc_LutResynSol_t * pSol, word * pTruth, in
                                    int * pFree, int nFree, int * pBound, int nBound, int * pShared, int nShared )
 {
     word Buf[LUTRESYN_WORD_MAX];
-    word Slice0[LUTRESYN_SLICE_MAX], Slice1[LUTRESYN_SLICE_MAX];
+    word Slice0[LUTRESYN_SLICE_MAX] = { 0 }, Slice1[LUTRESYN_SLICE_MAX];
     int nKinds[LUTRESYN_SLICE_MAX];
     word TruthG = 0, TruthH = 0, MaskF;
     int pOrder[16], pGMap[16], pHMap[16];

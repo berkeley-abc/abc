@@ -133,7 +133,7 @@ static word Imc_SimInputCached( int iPi, int iFrame, int iWord, word * pSeed, wo
   SeeAlso     []
 
 ***********************************************************************/
-int Imc_ManSimulate( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget )
+int Imc_ManSimulateFrames( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget, int nShallow )
 {
     const int nWords = 6;
     int nFrames;
@@ -144,15 +144,18 @@ int Imc_ManSimulate( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abc
     word * pSim, * pHistory, * pOut, * pIn0, * pIn1, * pCache;
     char * pReady;
     Gia_Obj_t * pObj;
-    if ( Gia_ManObjNum(pGia) > 2000000 || nPis > 100000 || (Imc_ManCheckStop(TimeStop)) )
+    if ( (!nShallow && (Gia_ManObjNum(pGia) > 2000000 || nPis > 100000)) ||
+         Gia_ManObjNum(pGia) > 32000000 || Imc_ManCheckStop(TimeStop) )
         return 0;
     // Small circuits can explore deeper traces within the same work and
     // time budget. Seed history uses only one word per frame.
     // Keep enough depth for short software loops even on a wide transition.
     // The separate first pass still applies its explicit 15-frame limit.
-    nFrames = Abc_MaxInt( 64, Abc_MinInt(4096, (1 << 24) / (nWords * Gia_ManObjNum(pGia))) );
+    nFrames = nShallow ? nShallow : Abc_MaxInt( 64, Abc_MinInt(4096, (1 << 24) / (nWords * Gia_ManObjNum(pGia))) );
     if ( pPars->nFrameMax )
         nFrames = Abc_MinInt( nFrames - 1, pPars->nFrameMax ) + 1;
+    if ( nShallow && nPis > (ABC_INT_MAX - Gia_ManRegNum(pGia) - 32) / nFrames )
+        return 0;
     pSim = ABC_CALLOC( word, (size_t)Gia_ManObjNum(pGia) * nWords );
     pHistory = ABC_ALLOC( word, nFrames );
     pCache = ABC_CALLOC( word, 32 * 64 * 7 );
@@ -231,6 +234,22 @@ finish:
     ABC_FREE( pSim );
     ABC_FREE( pHistory );
     return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simulates the standard portfolio's work-limited prefix.]
+
+  Description []
+
+  SideEffects [Stores a verified counterexample on success.]
+
+  SeeAlso     [Imc_ManSimulateFrames]
+
+***********************************************************************/
+int Imc_ManSimulate( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget )
+{
+    return Imc_ManSimulateFrames( pGia, pPars, TimeStart, Budget, 0 );
 }
 
 ////////////////////////////////////////////////////////////////////////

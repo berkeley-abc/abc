@@ -21,6 +21,7 @@
 #include "aig/gia/giaAig.h"
 #include "opt/dar/dar.h"
 #include "opt/drw/drw.h"
+#include "proof/imc/imc.h"
 #include "bool/kit/kit.h"
 #include "opt/cut/cut.h"
 #include "opt/rar/rewire2Rar.h"
@@ -68,6 +69,7 @@ static int Abc_CommandAbc9Syn3               ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Syn4               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Drw                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Drwsat             ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9ItpSimp            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Drf                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9LNetOpt            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Ttopt              ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -133,6 +135,7 @@ void Abc_InitRewrite( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&syn4",         Abc_CommandAbc9Syn4,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&drw",          Abc_CommandAbc9Drw,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&drwsat",       Abc_CommandAbc9Drwsat,       0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&itpsimp",      Abc_CommandAbc9ItpSimp,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&drf",          Abc_CommandAbc9Drf,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&lnetopt",      Abc_CommandAbc9LNetOpt,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&ttopt",        Abc_CommandAbc9Ttopt,        0 );
@@ -2994,6 +2997,61 @@ usage:
     Abc_Print( -2, "usage: &drwsat [-bvh]\n" );
     Abc_Print( -2, "\t         performs fast rewrite/refactor/rewrite for verification\n" );
     Abc_Print( -2, "\t-b     : toggle internal balancing [default = %s]\n", fBalance ? "yes" : "no" );
+    Abc_Print( -2, "\t-v     : toggle verbose printout [default = %s]\n", fVerbose ? "yes" : "no" );
+    Abc_Print( -2, "\t-h     : print the command usage\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simplifies an interpolant or a plain AIG by direct ODC implications.]
+
+  Description []
+
+  SideEffects [Replaces the current GIA on success.]
+
+  SeeAlso     [Imc_ManRewriteOdc]
+
+***********************************************************************/
+int Abc_CommandAbc9ItpSimp( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * p = pAbc->pGia, * pNew;
+    int c, fVerbose = 0;
+    abctime clk = Abc_Clock();
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "vh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if ( globalUtilOptind != argc ) goto usage;
+    if ( !p )
+    {
+        Abc_Print( -1, "&itpsimp: There is no AIG.\n" );
+        return 1;
+    }
+    if ( Gia_ManHasChoices(p) || Gia_ManBoxNum(p) || p->pMuxes ||
+         Gia_ManXorNum(p) || Gia_ManBufNum(p) )
+    {
+        Abc_Print( -1, "&itpsimp: Requires a plain AIG without choices, boxes, XOR/MUX nodes, or buffers.\n" );
+        return 1;
+    }
+    pNew = Imc_ManRewriteOdc( p, 0 );
+    if ( !pNew )
+        return 1;
+    if ( fVerbose )
+    {
+        Abc_Print( 1, "&itpsimp: ANDs = %d -> %d.  ", Gia_ManAndNum(p), Gia_ManAndNum(pNew) );
+        Abc_PrintTime( 1, "Time", Abc_Clock() - clk );
+    }
+    Abc_FrameUpdateGia( pAbc, pNew );
+    return 0;
+usage:
+    Abc_Print( -2, "usage: &itpsimp [-vh]\n" );
+    Abc_Print( -2, "\t         simplifies AIGs using direct observability don't-cares in fanout-free cones\n" );
     Abc_Print( -2, "\t-v     : toggle verbose printout [default = %s]\n", fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );
     return 1;

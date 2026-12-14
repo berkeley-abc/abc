@@ -79,6 +79,7 @@ struct Imc_Prf_t_
     int fMinimized;
     int fRead;              // nonincremental reader has been used
     int fFailed;            // incomplete incremental stream cannot be resumed
+    int iConcluded;         // refutation ID from the in-memory tracer
     ABC_INT64_T ProofOffset;
     int * pValues;
     int * pReasons;
@@ -308,6 +309,47 @@ static Imc_Cls_t * Imc_PrfClause( Imc_Prf_t * p, int * pLits, int nLits, int iIn
     if ( nHints )
         memcpy( pCls->pLits + nLits, pHints, sizeof(int) * nHints );
     return pCls;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks a mapped root and computes its label in one pass.]
+
+  Description [The caller has normalized all literals. Shared literals
+  contribute to the label, local literals must belong to the side
+  declaring the root. Keep the independent event check on insertion.]
+
+  SideEffects [Queues one root for the proof callback.]
+
+  SeeAlso     [Imc_PrfAddRoot]
+
+***********************************************************************/
+void Imc_PrfAddMapped( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
+{
+    int i, Var, Global, Lit, Label = 0;
+    if ( !p->fIncremental || p->fDual || p->fPudlak )
+    {
+        Imc_PrfAddRoot( p, pLits, nLits, fPartA );
+        return;
+    }
+    if ( p->fFailed ) return;
+    for ( i = 0; i < nLits; i++ )
+    {
+        Var = Abc_Lit2Var( pLits[i] );
+        Global = Var < Vec_IntSize(p->vGlobal) ? Vec_IntEntry(p->vGlobal, Var) : -1;
+        if ( Var >= Vec_IntSize(p->vPartA) || Var >= Vec_StrSize(p->vVarSet) ||
+             (Global < 0 && Vec_IntEntry(p->vPartA, Var) != fPartA) )
+        {
+            p->fFailed = 1;
+            return;
+        }
+        Vec_StrWriteEntry( p->vVarSet, Var, 1 );
+        if ( Global < 0 || !fPartA ) continue;
+        Lit = Gia_Obj2Lit( p->pGia, Gia_ManCi(p->pGia, Global) ) ^ Abc_LitIsCompl(pLits[i]);
+        Label = Gia_ManHashOr( p->pGia, Label, Lit );
+    }
+    Vec_PtrPush( p->vPending, Imc_PrfClause(p, pLits, nLits, Label ^ !fPartA, fPartA, NULL, 0) );
+    p->nRoots++;
 }
 
 /**Function*************************************************************
@@ -1146,6 +1188,113 @@ static int Imc_PrfValidId( Imc_Prf_t * p, int Id )
         (word)Id <= (word)Size + Abc_MaxInt( 1024, Size );
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Receives incremental resolution chains directly from CaDiCaL.]
+
+  Description [Records the same positive hints as the LIDRUP reader. Deleted
+  ancestors are retained for replay of learned clauses.]
+
+  SideEffects [An invalid event disables replay for the rest of this proof.]
+
+  SeeAlso     [Imc_PrfConnect Imc_PrfReadIncremental]
+
+***********************************************************************/
+static void Imc_PrfEvent( void * pState, int Kind, int64_t Id, size_t nLits,
+    const int * pLits, size_t nHints, const int64_t * pHints )
+{
+    Imc_Prf_t * p = (Imc_Prf_t *)pState;
+    Imc_Cls_t * pCls;
+    int i, Lit, nVars = Vec_IntSize(p->vPartA);
+    if ( p->fFailed ) return;
+    if ( Id <= 0 || Id >= INT_MAX || !Imc_PrfValidId(p, (int)Id) )
+        goto invalid;
+    if ( Kind == CCADICAL_CONCLUSION )
+    {
+        if ( p->iConcluded || !Imc_PrfLookup(p, (int)Id) ) goto invalid;
+        p->iConcluded = (int)Id;
+        return;
+    }
+    if ( Imc_PrfLookup(p, (int)Id) || nLits > INT_MAX || nHints > INT_MAX ||
+         nLits + nHints > (INT_MAX - sizeof(Imc_Cls_t)) / sizeof(int) )
+        goto invalid;
+    if ( Kind == CCADICAL_ORIGINAL )
+    {
+        // Each normalized root is registered just before ccadical_add.
+        if ( Vec_PtrSize(p->vPending) != 1 ) goto invalid;
+        pCls = (Imc_Cls_t *)Vec_PtrPop( p->vPending );
+        if ( pCls->nLits != (int)nLits ) goto invalid;
+        for ( i = 0; i < pCls->nLits; i++ )
+        {
+            Lit = pCls->pLits[i];
+            if ( pLits[i] != (Abc_Lit2Var(Lit)+1) * (Abc_LitIsCompl(Lit) ? -1 : 1) )
+                goto invalid;
+        }
+    }
+    else if ( Kind == CCADICAL_DERIVED || Kind == CCADICAL_ASSUMPTION )
+    {
+        Vec_IntClear( p->vSteps );
+        for ( i = 0; i < (int)nLits; i++ )
+        {
+            Lit = pLits[i];
+            if ( !Lit || Lit < -nVars || Lit > nVars ) goto invalid;
+            Vec_IntPush( p->vSteps, Abc_Var2Lit(Abc_AbsInt(Lit)-1, Lit < 0) );
+        }
+        for ( i = 0; i < (int)nHints; i++ )
+        {
+            if ( pHints[i] <= 0 || pHints[i] >= Id || !Imc_PrfLookup(p, (int)pHints[i]) )
+                goto invalid;
+            Vec_IntPush( p->vSteps, (int)pHints[i] );
+        }
+        pCls = Imc_PrfClause( p, Vec_IntArray(p->vSteps), (int)nLits, -1, -1,
+            Vec_IntArray(p->vSteps) + nLits, (int)nHints );
+    }
+    else
+        goto invalid;
+    Vec_PtrFillExtra( p->vClauses, (int)Id + 1, NULL );
+    Vec_PtrWriteEntry( p->vClauses, (int)Id, pCls );
+    return;
+invalid:
+    p->fFailed = 1;
+    Abc_Print( -1, "IMC: Unsupported proof event %d at clause %lld.\n", Kind, (long long)Id );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Retires a probe or spurious model without building an image.]
+
+  Description [The next assumption proof can refer to learned clauses
+  derived during this probe. Keep their antecedents and labels.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Imc_PrfEndProbe( Imc_Prf_t * p, int fUnsat )
+{
+    if ( p->fFailed || (p->iConcluded != 0) != fUnsat || Vec_PtrSize(p->vPending) )
+        return 0;
+    p->iConcluded = 0;
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Connects the in-memory proof receiver to CaDiCaL.]
+
+  Description []
+
+  SideEffects [Registers the receiver with the supplied solver.]
+
+  SeeAlso     [Imc_PrfEvent]
+
+***********************************************************************/
+void Imc_PrfConnect( Imc_Prf_t * p, CCaDiCaL * pCad )
+{
+    ccadical_connect_proof( pCad, p, Imc_PrfEvent );
+}
+
 // Replay propagation once per reachable clause, then fold every distinct
 // labeling over the recorded pivots in the same topological pass. Plain
 // and dual Pudlak agree as functions but can have different AIG sizes.
@@ -1449,6 +1598,25 @@ Gia_Man_t * Imc_PrfReadIncremental( Imc_Prf_t * p, FILE * pFile, int nVars, int 
     p->pReasons = ABC_CALLOC( int, nVars );
     p->pSeen = ABC_CALLOC( unsigned char, nVars );
     Vec_IntFillExtra( p->vPartA, nVars, p->fDual );
+    if ( !pFile )
+    {
+        if ( Vec_PtrSize(p->vPending) ) goto invalid;
+        Id = p->iConcluded;
+        p->iConcluded = 0;
+        pCls = Imc_PrfLookup( p, Id );
+        if ( !pCls ) goto invalid;
+        // A conclusion is empty or the negation of local assumptions.
+        for ( i = 0; i < pCls->nLits; i++ )
+        {
+            Lit = pCls->pLits[i];
+            if ( (Lit ^ 1) != LitA && (Lit ^ 1) != LitB ) goto invalid;
+            if ( Abc_Lit2Var(Lit) < Vec_IntSize(p->vGlobal) && Vec_IntEntry(p->vGlobal, Abc_Lit2Var(Lit)) >= 0 )
+                goto invalid;
+            Vec_IntPush( vLits, Lit );
+        }
+        Vec_IntPush( vChain, Id );
+        goto interpolate;
+    }
     if ( Imc_ProofSeek(pFile, p->ProofOffset, SEEK_SET) )
         goto invalid;
     Read.Buffer = ABC_ALLOC( unsigned char, 65536 );
@@ -1563,6 +1731,7 @@ Gia_Man_t * Imc_PrfReadIncremental( Imc_Prf_t * p, FILE * pFile, int nVars, int 
     }
     if ( !fFinal )
         goto invalid;
+interpolate:
     // Trim using only dependencies of the current assumption refutation.
     Vec_IntForEachEntry( vChain, Id, i )
     {
@@ -1618,7 +1787,7 @@ finish:
     else
         p->fFailed = 1;
     ABC_FREE( Read.Buffer );
-    Imc_ProofSeek( pFile, 0, SEEK_END );
+    if ( pFile ) Imc_ProofSeek( pFile, 0, SEEK_END );
     // Remove consumed roots even on failure; the remaining roots still
     // belong to this object. A failed stream is permanently rejected.
     for ( i = nPending; i < Vec_PtrSize(p->vPending); i++ )

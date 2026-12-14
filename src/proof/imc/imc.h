@@ -77,9 +77,11 @@ struct Imc_Par_t_
 // McMillan, Interpolation and SAT-based Model Checking, CAV 2003.
 // The separate frontier and incremental induction check follow the design
 // used by Niklas Een's IMC implementation in ZZ/Bip.
+extern Gia_Man_t * Imc_ManRewriteOdc( Gia_Man_t * p, abctime TimeStop );
 extern void Imc_ManSetDefaultParams( Imc_Par_t * p );
 extern int  Imc_ManCheckParams( Imc_Par_t * p );
 extern int  Imc_ManPerform( Gia_Man_t * pGia, Imc_Par_t * pPars );
+extern int  Imc_ManPerform2( Gia_Man_t * pGia, Imc_Par_t * pPars );
 extern int  Imc_ManPerformWithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
     int (*pFuncStop)(void *), void * pStopData );
 // Bounded concrete witness search only: mode bit 1 selects structured

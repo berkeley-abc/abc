@@ -44,6 +44,14 @@ int64_t ccadical_active (CCaDiCaL *);
 int64_t ccadical_irredundant (CCaDiCaL *);
 int ccadical_fixed (CCaDiCaL *, int lit);
 int ccadical_trace_proof (CCaDiCaL *, FILE *, const char *);
+
+// Positive resolution hints and single-clause UNSAT conclusions. Arrays
+// are borrowed for the duration of a callback. The solver owns the tracer.
+enum { CCADICAL_ORIGINAL, CCADICAL_DERIVED, CCADICAL_ASSUMPTION,
+       CCADICAL_CONCLUSION, CCADICAL_UNSUPPORTED };
+typedef void (*ccadical_proof_event) (void *, int kind, int64_t id,
+                                      size_t, const int *, size_t, const int64_t *);
+void ccadical_connect_proof (CCaDiCaL *, void *, ccadical_proof_event);
 void ccadical_close_proof (CCaDiCaL *);
 void ccadical_conclude (CCaDiCaL *);
 void ccadical_terminate (CCaDiCaL *);

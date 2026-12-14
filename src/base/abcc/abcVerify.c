@@ -53,6 +53,7 @@ static int Abc_CommandBmc                    ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandBmc2                   ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandBmc3                   ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandBmcInter               ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9Int2               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Int                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandIndcut                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandInduction              ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -139,6 +140,7 @@ void Abc_InitVerify( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&bmc",          Abc_CommandAbc9Bmc,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&bmcs",         Abc_CommandAbc9SBmc,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&bmc3",         Abc_CommandAbc9Bmc3,         0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&int2",         Abc_CommandAbc9Int2,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&int",          Abc_CommandAbc9Int,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&chainbmc",     Abc_CommandAbc9ChainBmc,     0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&bcore",        Abc_CommandAbc9BCore,        0 );
@@ -1931,6 +1933,66 @@ usage:
     Abc_Print( -2, "\t-d     : toggle dropping (replacing by 0) SAT outputs (with -k is used) [default = %s]\n", pPars->fDropSatOuts? "yes": "no" );
     Abc_Print( -2, "\t-v     : toggle verbose output [default = %s]\n", pPars->fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs incremental interpolation on the current GIA.]
+
+  Description []
+
+  SideEffects [Updates the verification status, frame count and counterexample.]
+
+  SeeAlso     [Abc_CommandAbc9Int Imc_ManPerform2]
+
+***********************************************************************/
+static int Abc_CommandAbc9Int2( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Imc_Par_t Pars;
+    int c;
+    Imc_ManSetDefaultParams( &Pars );
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "TFcvh")) != EOF )
+        switch ( c )
+        {
+        case 'T':
+        case 'F':
+        {
+            char * pEnd;
+            long Value;
+            if ( globalUtilOptind >= argc ) goto usage;
+            errno = 0;
+            Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
+            if ( errno == ERANGE || pEnd == argv[globalUtilOptind] || *pEnd || Value < 0 || Value > INT_MAX )
+                goto usage;
+            globalUtilOptind++;
+            if ( c == 'T' ) Pars.nTimeOut = (int)Value;
+            else            Pars.nFrameMax = (int)Value;
+            break;
+        }
+        case 'c': Pars.fCheck ^= 1; break;
+        case 'v': Pars.fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    if ( globalUtilOptind != argc ) goto usage;
+    if ( !pAbc->pGia || Gia_ManPoNum(pAbc->pGia) != 1 || pAbc->pGia->nConstrs )
+    {
+        Abc_Print( -1, "&int2 requires an AIG with one property and folded constraints.\n" );
+        return 1;
+    }
+    pAbc->Status = Imc_ManPerform2( pAbc->pGia, &Pars );
+    pAbc->nFrames = Pars.iFrame;
+    Abc_FrameReplaceCex( pAbc, &pAbc->pGia->pCexSeq );
+    return 0;
+usage:
+    Abc_Print( -2, "usage: &int2 [-TF <num>] [-cvh]\n" );
+    Abc_Print( -2, "\t           checks one safety property by incremental interpolation\n" );
+    Abc_Print( -2, "\t-T <num> : time limit in seconds (0 = unlimited) [default = 0]\n" );
+    Abc_Print( -2, "\t-F <num> : maximum suffix depth (0 = unlimited) [default = 0]\n" );
+    Abc_Print( -2, "\t-c       : toggle checking interpolants and the invariant [default = no]\n" );
+    Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
     return 1;
 }
 
