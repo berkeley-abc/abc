@@ -399,10 +399,9 @@ void Aig_NodeFixBufferFanins( Aig_Man_t * p, Aig_Obj_t * pObj, int fUpdateLevel 
         assert( Aig_ObjIsBuf(Aig_ObjFanin0(pObj)) );
         pFanReal0 = Aig_ObjReal_rec( Aig_ObjChild0(pObj) );
         assert( Aig_ObjPhaseReal(Aig_ObjChild0(pObj)) == Aig_ObjPhaseReal(pFanReal0) );
+        // the Aig_ObjReplace call that created the buffer updates the new
+        // driver's reverse level once, after all buffers are propagated
         Aig_ObjPatchFanin0( p, pObj, pFanReal0 );
-        // the CO's new driver may be a new node whose reverse level is unset
-        if ( fUpdateLevel && p->vLevelR && Aig_ObjIsNode(Aig_Regular(pFanReal0)) )
-            Aig_ManUpdateReverseLevel( p, Aig_Regular(pFanReal0) );
         return;
     }
     assert( Aig_ObjIsNode(pObj) );
@@ -457,9 +456,9 @@ int Aig_ManPropagateBuffers( Aig_Man_t * p, int fUpdateLevel )
 
   Synopsis    [Deletes the MFFC and records the surviving fanins.]
 
-  Description [Like Aig_ObjDelete_rec, but pushes the IDs of the nodes
-  that lost a fanout and were not deleted, so their reverse levels can be
-  updated.]
+  Description [Like Aig_ObjDelete_rec, but records the nodes that lost a
+  fanout and were not deleted, so their reverse levels can be updated.
+  Entries are pushed as 2*Id; see Aig_ObjReplace.]
 
 ***********************************************************************/
 static void Aig_ObjDeleteCollect_rec( Aig_Man_t * p, Aig_Obj_t * pObj, int fFreeTop, Vec_Int_t * vBound )
@@ -479,15 +478,35 @@ static void Aig_ObjDeleteCollect_rec( Aig_Man_t * p, Aig_Obj_t * pObj, int fFree
         if ( Aig_ObjRefs(pFanin0) == 0 )
             Aig_ObjDeleteCollect_rec( p, pFanin0, 1, vBound );
         else if ( Aig_ObjIsNode(pFanin0) )
-            Vec_IntPush( vBound, pFanin0->Id );
+            Vec_IntPush( vBound, 2*pFanin0->Id );
     }
     if ( pFanin1 && !Aig_ObjIsNone(pFanin1) )
     {
         if ( Aig_ObjRefs(pFanin1) == 0 )
             Aig_ObjDeleteCollect_rec( p, pFanin1, 1, vBound );
         else if ( Aig_ObjIsNode(pFanin1) )
-            Vec_IntPush( vBound, pFanin1->Id );
+            Vec_IntPush( vBound, 2*pFanin1->Id );
     }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Returns 1 if a fanout shows that the reverse level holds.]
+
+  Description [A fanout whose reverse level is one less than the node's
+  proves the node's level cannot be lower. If the level also cannot have
+  increased, it is unchanged. Stops at the first such fanout, so a node
+  with many fanouts is usually not scanned in full.]
+
+***********************************************************************/
+static int Aig_ObjReverseLevelHolds( Aig_Man_t * p, Aig_Obj_t * pObj )
+{
+    int i, iFanout = -1, FanoutId;
+    int Level = Vec_IntGetEntry( p->vLevelR, pObj->Id );
+    Aig_ObjForEachFanoutId( p, pObj, FanoutId, iFanout, i )
+        if ( Vec_IntGetEntry( p->vLevelR, FanoutId ) + 1 == Level )
+            return 1;
+    return 0;
 }
 
 /**Function*************************************************************
@@ -497,7 +516,11 @@ static void Aig_ObjDeleteCollect_rec( Aig_Man_t * p, Aig_Obj_t * pObj, int fFree
   Description [The new object (pObjNew) should be used instead of the old 
   object (pObjOld). If the new object is complemented or used, the buffer 
   is added and the new object remains in the manager; otherwise, the new
-  object is deleted.]
+  object is deleted.
+  When reverse levels are kept, vBound collects the nodes whose reverse
+  level may change, as 2*Id+fMayIncrease, and they are updated after
+  buffer propagation. A node whose level can only decrease skips the full
+  fanout scan when a fanout shows its level holds.]
                
   SideEffects []
 
@@ -541,6 +564,10 @@ void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, in
         pObjOld->Type = AIG_OBJ_BUF;
         Aig_ObjConnect( p, pObjOld, pObjNew, NULL );
         p->nBufReplaces++;
+        // the COs reached through the buffer move to pObjNewR, which may be
+        // a new node whose reverse level is unset
+        if ( vBound && Aig_ObjIsNode(pObjNewR) )
+            Vec_IntPush( vBound, 2*pObjNewR->Id+1 );
     }
     else
     {
@@ -562,13 +589,16 @@ void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, in
         {
             Aig_ObjClearReverseLevel( p, pObjOld );
             Aig_ManUpdateReverseLevel( p, pObjOld );
-            // the fanins moved from the deleted pObjNew to pObjOld
+            // the fanins moved from the deleted pObjNew to pObjOld; if
+            // pObjNew was in the MFFC, their reverse levels may decrease.
+            // If pObjNew was a new node, they may only increase, and the
+            // update of pObjOld above already handled that.
             if ( vBound )
             {
                 if ( Aig_ObjIsNode(Aig_Regular(pFanin0)) )
-                    Vec_IntPush( vBound, Aig_Regular(pFanin0)->Id );
+                    Vec_IntPush( vBound, 2*Aig_Regular(pFanin0)->Id );
                 if ( Aig_ObjIsNode(Aig_Regular(pFanin1)) )
-                    Vec_IntPush( vBound, Aig_Regular(pFanin1)->Id );
+                    Vec_IntPush( vBound, 2*Aig_Regular(pFanin1)->Id );
             }
         }
     }
@@ -580,17 +610,19 @@ void Aig_ObjReplace( Aig_Man_t * p, Aig_Obj_t * pObjOld, Aig_Obj_t * pObjNew, in
         p->nBufMax = Abc_MaxInt( p->nBufMax, Vec_PtrSize(p->vBufs) );
         Aig_ManPropagateBuffers( p, fUpdateLevel );
     }
-    // the surviving fanins of the deleted MFFC lost fanouts, so their
-    // reverse levels may have decreased
+    // update the reverse levels collected in vBound
     if ( vBound )
     {
         Aig_Obj_t * pObj;
-        int i, Id;
-        Vec_IntForEachEntry( vBound, Id, i )
+        int i, Entry;
+        Vec_IntForEachEntry( vBound, Entry, i )
         {
-            pObj = Aig_ManObj( p, Id );
-            if ( pObj && Aig_ObjIsNode(pObj) )
-                Aig_ManUpdateReverseLevel( p, pObj );
+            pObj = Aig_ManObj( p, Entry >> 1 );
+            if ( pObj == NULL || !Aig_ObjIsNode(pObj) )
+                continue;
+            if ( !(Entry & 1) && Aig_ObjReverseLevelHolds( p, pObj ) )
+                continue;
+            Aig_ManUpdateReverseLevel( p, pObj );
         }
         Vec_IntFree( vBound );
     }

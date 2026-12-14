@@ -26,7 +26,8 @@ class AigReverseLevelTest : public ::testing::Test {
     y2_ = Aig_And(p_, y1_, pis_[3]);
     root_ = Aig_And(p_, y2_, pis_[4]);
     Aig_ObjCreateCo(p_, root_);
-    Aig_ObjCreateCo(p_, Aig_And(p_, x_, pis_[5]));
+    z_ = Aig_And(p_, x_, pis_[5]);
+    Aig_ObjCreateCo(p_, z_);
   }
 
   void TearDown() override {
@@ -50,6 +51,7 @@ class AigReverseLevelTest : public ::testing::Test {
   Aig_Obj_t* y1_ = nullptr;
   Aig_Obj_t* y2_ = nullptr;
   Aig_Obj_t* root_ = nullptr;
+  Aig_Obj_t* z_ = nullptr;
 };
 
 // Replacing root with a new node deletes y1 and y2. x survives through z,
@@ -91,6 +93,35 @@ TEST_F(AigReverseLevelTest, BufferPropagationToCoSetsReverseLevelOfNewDriver) {
   // nLevelMax + 1 - reverse level = 4 + 1 - 1
   EXPECT_EQ(Aig_ObjRequiredLevel(p_, new_root), 4);
   EXPECT_EQ(Aig_ObjRequiredLevel(p_, inner), 3);
+}
+
+// Same, but root drives several POs, so buffer propagation connects each
+// of them to the new node before its reverse level is updated.
+TEST_F(AigReverseLevelTest, BufferPropagationToManyCosSetsReverseLevel) {
+  Aig_ObjCreateCo(p_, root_);
+  Aig_ObjCreateCo(p_, Aig_Not(root_));
+  StartLevels();
+  Aig_Obj_t* inner = Aig_And(p_, pis_[2], pis_[3]);
+  Aig_Obj_t* new_root = Aig_And(p_, inner, pis_[4]);
+  Aig_ObjReplace(p_, root_, Aig_Not(new_root), /*fUpdateLevel=*/1);
+
+  EXPECT_EQ(Aig_ManCheck(p_), 1);
+  EXPECT_EQ(Aig_ManVerifyReverseLevel(p_), 0);
+  EXPECT_EQ(Aig_ObjRequiredLevel(p_, new_root), 4);
+  EXPECT_EQ(Aig_ObjRequiredLevel(p_, inner), 3);
+}
+
+// Replacing root with a new node that uses z moves z under root, so z's
+// reverse level must rise from 1 to 2 (and x's goes from 4 to 3).
+TEST_F(AigReverseLevelTest, ReplaceByNewNodeRaisesMovedFanin) {
+  StartLevels();
+  Aig_Obj_t* new_root = Aig_And(p_, z_, pis_[4]);
+  Aig_ObjReplace(p_, root_, new_root, /*fUpdateLevel=*/1);
+
+  EXPECT_EQ(Aig_ManCheck(p_), 1);
+  EXPECT_EQ(Aig_ManVerifyReverseLevel(p_), 0);
+  EXPECT_EQ(Aig_ObjRequiredLevel(p_, z_), 3);
+  EXPECT_EQ(Aig_ObjRequiredLevel(p_, x_), 2);
 }
 
 // Replacing root with y2, a node in its own MFFC, moves y2's fanins to
