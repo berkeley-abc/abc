@@ -1,3 +1,4 @@
+add_subdirectory(aig)
 add_subdirectory(gia)
 
 if(UNIX)
