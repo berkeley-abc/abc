@@ -433,6 +433,9 @@ struct If3_Par_t_
     int             Edge;
     int             fSynthesis;   // preserve construction-proved synthesis alternatives
     int             fPack;        // restructure the mapped LUT network
+    int             fMuxCuts;     // coarsen single-use MUX cuts
+    int             fMap4;        // constant, alias and wide product covers
+    int             nRemapIters;  // optional IF4 rounds on the resynthesized LUT network
 };
 
 static inline unsigned     Gia_ObjCutSign( unsigned ObjId )       { return (1 << (ObjId & 31));                                 }
@@ -1618,9 +1621,13 @@ extern void                Nf2_LibClearCache( void );
 extern Gia_Man_t *         Nf2_ManPerformMapping( Gia_Man_t * pGia, Jf_Par_t * pPars );
 extern Gia_Man_t *         Nf2_ManPerformMappingArea( Gia_Man_t * pGia, Jf_Par_t * pPars );
 extern Gia_Man_t *         Nf2_ManPerformMappingTied( Gia_Man_t * pGia, Jf_Par_t * pPars );
+extern Gia_Man_t *         Nf4_ManMatch( Gia_Man_t * pGia, Jf_Par_t * pPars );
 //=== giaNf3.c ============================================================
 extern void                Nf3_ManSetDefaultPars( Jf_Par_t * pPars );
 extern Gia_Man_t *         Nf3_ManPerformMapping( Gia_Man_t * pGia, Jf_Par_t * pPars, int fSynthesis, int nRecover );
+//=== giaMap4.cpp =========================================================
+extern Gia_Man_t *         If4_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars, int fArithmetic );
+extern Gia_Man_t *         Nf4_ManPerformMapping( Gia_Man_t * pGia, Jf_Par_t * pPars, int nRecover, int fArithmetic );
 //=== giaScmap.c ==========================================================
 // Fast mapping with the electrical model only (the default).
 extern Gia_Man_t *         Gia_ManScmap( Gia_Man_t * pGia, int fVerbose );
@@ -1754,6 +1761,15 @@ extern Gia_Man_t *         Gia_ManDupMuxes( Gia_Man_t * p, int Limit );
 extern Gia_Man_t *         Gia_ManDupNoMuxes( Gia_Man_t * p, int fSkipBufs );
 extern Gia_Man_t *         Gia_ManDupExpand( Gia_Man_t * p );
 extern Gia_Man_t *         Gia_ManCreateXors( Gia_Man_t * p );
+//=== giaMulBox.cpp =======================================================
+// Returns p if unchanged, a new manager on success, or NULL for invalid input.
+extern Gia_Man_t *         Gia_ManMulBox( Gia_Man_t * p, const char * pFile, int fVerbose );
+//=== giaMulFind.c ========================================================
+extern Vec_Wec_t *         Gia_ManMulFindAInputs2( Gia_Man_t * p, int fVerbose );
+//=== giaMuxPrep.cpp ======================================================
+enum { GIA_PREP_WINDOWS = 1, GIA_PREP_CHAINS = 2, GIA_PREP_COMPARE = 4, GIA_PREP_ALL = 7 };
+// Returns p if unchanged, a new manager on success, or NULL for invalid input.
+extern Gia_Man_t *         Gia_ManMuxPrep( Gia_Man_t * p, int nVars, int nWidth, int nGain, int fDecode, int fPriority, int Mask, int Compare, int fVerbose );
 /*=== giaPat.c ===========================================================*/
 extern void                Gia_SatVerifyPattern( Gia_Man_t * p, Gia_Obj_t * pRoot, Vec_Int_t * vCex, Vec_Int_t * vVisit );
 /*=== giaRetime.c ===========================================================*/

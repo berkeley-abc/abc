@@ -160,7 +160,7 @@ Gia_Man_t * Gia_ManDupNormalize( Gia_Man_t * p, int fHashMapping )
         int nAll = Tim_ManCiNum( (Tim_Man_t *)p->pManTime );
         int nPis = nCIs - Gia_ManRegNum(p);
         assert( nAll == Gia_ManCiNum(p) );
-        assert( nPis > 0 );
+        assert( nPis >= 0 );
         // copy PIs first
         for ( i = 0; i < nPis; i++ )
             Gia_ManCi(p, i)->Value = Gia_ManAppendCi(pNew);
@@ -221,7 +221,7 @@ Gia_Man_t * Gia_ManDupUnshuffleInputs( Gia_Man_t * p )
     nAll = Tim_ManCiNum( (Tim_Man_t *)p->pManTime );
     nPis = nCIs - Gia_ManRegNum(p);
     assert( nAll == Gia_ManCiNum(p) );
-    assert( nPis > 0 );
+    assert( nPis >= 0 );
     // copy PIs first
     for ( i = 0; i < nPis; i++ )
         Gia_ManCi(p, i)->Value = Gia_ManAppendCi(pNew);

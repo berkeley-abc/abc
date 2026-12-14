@@ -3007,11 +3007,6 @@ Gia_Man_t * Sbd_NtkPerform( Gia_Man_t * pGia, Sbd_Par_t * pPars )
         Abc_Print( -1, "LUT optimization requires an AIG without external timing constraints, explicit XOR nodes, or barrier buffers.\n" );
         return NULL;
     }
-    if ( Gia_ManBoxNum(pGia) && (pGia->pAigExtra == NULL || Gia_ManCiNum(pGia->pAigExtra) > 15) )
-    {
-        Abc_Print( -1, "LUT optimization with boxes requires box functions with at most 15 inputs.\n" );
-        return NULL;
-    }
     if ( pPars->fArea && pPars->fDelay )
     {
         Abc_Print( -1, "Area-only (-a) and delay (-d) modes cannot be combined.\n" );

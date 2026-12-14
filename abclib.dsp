@@ -7178,6 +7178,22 @@ SOURCE=.\src\aig\gia\giaMuxes.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\aig\gia\giaMap4.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaMulBox.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaMulBox.cpp
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\aig\gia\giaMuxPrep.cpp
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\aig\gia\giaNewBdd.h
 # End Source File
 # Begin Source File

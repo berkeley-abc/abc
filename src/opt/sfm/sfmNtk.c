@@ -166,18 +166,40 @@ void Sfm_CreateLevelR( Vec_Wec_t * vFanouts, Vec_Int_t * vLevelsR, Vec_Str_t * v
   SeeAlso     []
 
 ***********************************************************************/
-static int Sfm_NtkBoxLimit_rec( Sfm_Ntk_t * p, int iObj )
+void Sfm_NtkPrepareBoxes( Sfm_Ntk_t * p )
 {
-    int i, iFan, Pin = Vec_IntEntry(p->vBoxPins, iObj);
-    int Limit = Vec_IntEntry(p->vBoxLimits, iObj);
-    if ( Limit >= 0 )
-        return Limit;
-    Limit = Pin > 0 ? Pin : p->nObjs;
-    if ( Pin <= 0 )
-        Sfm_ObjForEachFanout( p, iObj, iFan, i )
-            Limit = Abc_MinInt( Limit, Sfm_NtkBoxLimit_rec(p, iFan) );
-    Vec_IntWriteEntry( p->vBoxLimits, iObj, Limit );
-    return Limit;
+    Vec_Int_t * vOrder;
+    int i, k, Id, Fan, Pin, Limit;
+    if ( !p->vBoxPins ) return;
+    // Box outputs precede their input drivers in normalized GIA order.
+    // Recompute levels on the actual dependency graph of the SAT network.
+    vOrder = Vec_IntAlloc( p->nObjs );
+    for ( i = 0; i < p->nObjs; i++ )
+    {
+        Vec_IntWriteEntry( &p->vCounts, i, Sfm_ObjFaninNum(p, i) );
+        if ( !Sfm_ObjFaninNum(p, i) ) Vec_IntPush( vOrder, i );
+    }
+    for ( i = 0; i < Vec_IntSize(vOrder); i++ )
+    {
+        Id = Vec_IntEntry( vOrder, i );
+        Sfm_ObjSetLevel( p, Id, Sfm_ObjLevelNew(Sfm_ObjFiArray(p,Id), &p->vLevels, Sfm_ObjAddsLevel(p,Id)) );
+        Sfm_ObjForEachFanout( p, Id, Fan, k )
+            if ( Vec_IntAddToEntry(&p->vCounts, Fan, -1) == 0 ) Vec_IntPush( vOrder, Fan );
+    }
+    assert( Vec_IntSize(vOrder) == p->nObjs );
+    p->vBoxLimits = Vec_IntAlloc( p->nObjs );
+    Vec_IntFill( p->vBoxLimits, p->nObjs, p->nObjs );
+    Vec_IntForEachEntryReverse( vOrder, Id, i )
+    {
+        Sfm_ObjSetLevelR( p, Id, Sfm_ObjLevelNewR(Sfm_ObjFoArray(p,Id), &p->vLevelsR, Sfm_ObjAddsLevel(p,Id)) );
+        Pin = Vec_IntEntry( p->vBoxPins, Id );
+        Limit = Pin > 0 ? Pin : p->nObjs;
+        if ( Pin <= 0 )
+            Sfm_ObjForEachFanout( p, Id, Fan, k )
+                Limit = Abc_MinInt( Limit, Vec_IntEntry(p->vBoxLimits, Fan) );
+        Vec_IntWriteEntry( p->vBoxLimits, Id, Limit );
+    }
+    Vec_IntFree( vOrder );
 }
 static void Sfm_NtkUpdateBoxLimit_rec( Sfm_Ntk_t * p, int iObj )
 {
@@ -240,13 +262,7 @@ Sfm_Ntk_t * Sfm_NtkConstruct( Vec_Wec_t * vFanins, int nPis, int nPos, Vec_Str_t
 }
 void Sfm_NtkPrepare( Sfm_Ntk_t * p )
 {
-    int i;
-    if ( p->vBoxPins )
-    {
-        p->vBoxLimits = Vec_IntStartFull( p->nObjs );
-        for ( i = 0; i < p->nObjs; i++ )
-            Sfm_NtkBoxLimit_rec( p, i );
-    }
+    Sfm_NtkPrepareBoxes( p );
     p->nLevelMax = Vec_IntFindMax(&p->vLevels) + p->pPars->nGrowthLevel;
     p->vNodes    = Vec_IntAlloc( 1000 );
     p->vDivs     = Vec_IntAlloc( 100 );

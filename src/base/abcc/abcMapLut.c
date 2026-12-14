@@ -58,6 +58,7 @@ static int Abc_CommandAbc9Iff                ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Iiff               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9If2                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9If3                ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9If4                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9If2Old             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Sif                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Jf                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -114,6 +115,7 @@ void Abc_InitMapLut( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&iiff",         Abc_CommandAbc9Iiff,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&if2",          Abc_CommandAbc9If2,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&if3",          Abc_CommandAbc9If3,          0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&if4",          Abc_CommandAbc9If4,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&if2old",       Abc_CommandAbc9If2Old,       0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&sif",          Abc_CommandAbc9Sif,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&jf",           Abc_CommandAbc9Jf,           0 );
@@ -3922,7 +3924,7 @@ usage:
 
 /**Function*************************************************************
 
-  Synopsis    []
+  Synopsis    [Parses the options and runs the selected LUT mapper.]
 
   Description []
 
@@ -3931,17 +3933,19 @@ usage:
   SeeAlso     []
 
 ***********************************************************************/
-int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Abc_CommandAbc9If3Int( Abc_Frame_t * pAbc, int argc, char ** argv, int fV4 )
 {
     If3_Par_t Pars, * pPars = &Pars;
     Gia_Man_t * pNew;
     char * pEnd;
     long Value;
     double Delay;
+    int fArithmetic = 1;
     int c;
     If3_ManSetDefaultPars( pPars );
+    if ( fV4 ) pPars->nRemapIters = -1;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "KCFARDmadrspvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fV4 ? "KCFAREDmadrsbpvh" : "KCFARDmadrspvh")) != EOF )
     {
         switch ( c )
         {
@@ -3950,6 +3954,7 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'F':
         case 'A':
         case 'R':
+        case 'E':
             if ( globalUtilOptind >= argc ) goto usage;
             Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
             if ( pEnd == argv[globalUtilOptind] || *pEnd || Value < 0 || Value > 1000 ) goto usage;
@@ -3966,6 +3971,7 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             else if ( c == 'F' ) pPars->nFlowIters = (int)Value;
             else if ( c == 'A' ) pPars->nAreaIters = (int)Value;
+            else if ( c == 'E' ) pPars->nRemapIters = (int)Value;
             else pPars->nExploreIters = (int)Value;
             break;
         case 'D':
@@ -3976,6 +3982,7 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
             pPars->DelayTarget = (float)Delay;
             break;
         case 'm': pPars->fCutMin ^= 1; break;
+        case 'b': fArithmetic ^= 1; break;
         case 'a': pPars->fArea ^= 1; break;
         case 'd': pPars->fDiverse ^= 1; break;
         case 'r': pPars->fReverse ^= 1; break;
@@ -3991,15 +3998,41 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Empty GIA network.\n" );
         return 1;
     }
-    pNew = If3_ManPerformMapping( pAbc->pGia, pPars );
+    pNew = fV4 ? If4_ManPerformMapping( pAbc->pGia, pPars, fArithmetic ) :
+                 If3_ManPerformMapping( pAbc->pGia, pPars );
     if ( pNew == NULL )
     {
-        Abc_Print( -1, "Abc_CommandAbc9If3(): LUT mapping has failed.\n" );
+        Abc_Print( -1, "&if%d: LUT mapping has failed.\n", fV4 ? 4 : 3 );
         return 1;
     }
+    if ( !pPars->fArea && pPars->DelayTarget > 0 && pPars->Delay > pPars->DelayTarget + 1.e-4f )
+        Abc_Print( 0, "&if%d: achieved delay %.3f exceeds target %.3f.\n", fV4 ? 4 : 3, pPars->Delay, pPars->DelayTarget );
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
+    if ( fV4 )
+    {
+        Abc_Print( -2, "usage: &if4 [-KCFARE <num>] [-D float] [-madrsbpvh]\n" );
+        Abc_Print( -2, "\t           maps LUTs using shared control functions and arithmetic covers\n" );
+        Abc_Print( -2, "\t-K <num> : maximum LUT size (2 to 6) [default = 6]\n" );
+        Abc_Print( -2, "\t-C <num> : cut limit per node (1 to 32) [default = 8]\n" );
+        Abc_Print( -2, "\t-F <num> : number of area flow rounds [default = 2]\n" );
+        Abc_Print( -2, "\t-A <num> : number of exact area recovery rounds [default = 1]\n" );
+        Abc_Print( -2, "\t-R <num> : number of additional sharing recovery rounds [default = 0]\n" );
+        Abc_Print( -2, "\t-E <num> : maximum packed-cover remaps (0 disables) [default = auto]\n" );
+        Abc_Print( -2, "\t           auto tries one remap on dense 6-LUT covers without -D\n" );
+        Abc_Print( -2, "\t-D float : mapping delay constraint [default = best found]\n" );
+        Abc_Print( -2, "\t-m       : toggle truth-table cuts and support minimization [default = yes]\n" );
+        Abc_Print( -2, "\t-a       : toggle area-only mapping [default = no]\n" );
+        Abc_Print( -2, "\t-d       : toggle retaining a delay alternative [default = yes]\n" );
+        Abc_Print( -2, "\t-r       : toggle reverse exact area recovery [default = yes]\n" );
+        Abc_Print( -2, "\t-s       : toggle synthesis alternatives [default = yes]\n" );
+        Abc_Print( -2, "\t-b       : toggle arithmetic matching with 6-LUT packing [default = yes]\n" );
+        Abc_Print( -2, "\t-p       : toggle LUT network resynthesis [default = yes]\n" );
+        Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
+        Abc_Print( -2, "\t-h       : print the command usage\n" );
+        return 1;
+    }
     Abc_Print( -2, "usage: &if3 [-KCFAR num] [-D float] [-madrspvh]\n" );
     Abc_Print( -2, "\t           performs delay-constrained LUT area recovery on the GIA\n" );
     Abc_Print( -2, "\t           uses construction-proved alternatives and LUT-directed resynthesis\n" );
@@ -4014,11 +4047,31 @@ usage:
     Abc_Print( -2, "\t-a       : toggles area-only mapping [default = %s]\n", pPars->fArea ? "yes" : "no" );
     Abc_Print( -2, "\t-d       : toggles retaining a delay alternative [default = %s]\n", pPars->fDiverse ? "yes" : "no" );
     Abc_Print( -2, "\t-r       : toggles reverse exact-area recovery [default = %s]\n", pPars->fReverse ? "yes" : "no" );
-    Abc_Print( -2, "\t-s       : toggles synthesis alternatives for plain AIGs [default = %s]\n", pPars->fSynthesis ? "yes" : "no" );
+    Abc_Print( -2, "\t-s       : toggles construction-proved synthesis alternatives [default = %s]\n", pPars->fSynthesis ? "yes" : "no" );
     Abc_Print( -2, "\t-p       : toggles LUT-network resynthesis [default = %s]\n", pPars->fPack ? "yes" : "no" );
     Abc_Print( -2, "\t-v       : toggles printing verbose information [default = %s]\n", pPars->fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-h       : print the command usage\n" );
     return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs delay-constrained LUT area recovery.]
+
+***********************************************************************/
+int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9If3Int( pAbc, argc, argv, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs LUT mapping with shared control functions.]
+
+***********************************************************************/
+int Abc_CommandAbc9If4( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9If3Int( pAbc, argc, argv, 1 );
 }
 
 /**Function*************************************************************

@@ -227,6 +227,8 @@ extern int          Sfm_LibImplementGatesArea( Sfm_Lib_t * p, int * pFanins, int
 extern int          Sfm_LibImplementGatesDelay( Sfm_Lib_t * p, int * pFanins, Mio_Gate_t * pGateB, Mio_Gate_t * pGateT, char * pFansB, char * pFansT, Vec_Int_t * vGates, Vec_Wec_t * vFanins );
 //=== sfmNtk.c ==========================================================
 extern Sfm_Ntk_t *  Sfm_ConstructNetwork( Vec_Wec_t * vFanins, int nPis, int nPos );
+extern void         Sfm_NtkPrepareBoxes( Sfm_Ntk_t * p );
+extern void         Sfm_NtkSetBoxLimit( Sfm_Ntk_t * p, int iNode );
 extern void         Sfm_NtkPrepare( Sfm_Ntk_t * p );
 extern void         Sfm_NtkUpdate( Sfm_Ntk_t * p, int iNode, int f, int iFaninNew, word uTruth, word * pTruth );
 //=== sfmSat.c ==========================================================

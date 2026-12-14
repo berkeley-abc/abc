@@ -19,6 +19,7 @@
 ***********************************************************************/
 
 #include "gia.h"
+#include "giaEdit.h"
 #include "bool/kit/kit.h"
 #include "misc/tim/tim.h"
 #include "misc/util/utilSignal.h"
@@ -106,7 +107,6 @@ static inline int If3_Stopped( If3_Man_t * p )
     return p->fStopped;
 }
 
-extern int Kit_GraphToGia( Gia_Man_t * pMan, Kit_Graph_t * pGraph, Vec_Int_t * vLeaves, int fHash );
 
 #if defined(__GNUC__) || defined(__clang__)
 #define IF3_INLINE static inline __attribute__((always_inline))
@@ -387,7 +387,7 @@ static void If3_CutTruth( If3_Man_t * p, If3_Cut_t * p0, If3_Cut_t * p1, If3_Cut
         memcpy( Leaves, pRes->Leaves, sizeof(int) * n );
         nMin = Abc_Tt6MinBase( &Truth, Leaves, n );
         // Collapsing to an alias or constant can discard useful cut alternatives.
-        if ( nMin >= 2 )
+        if ( nMin >= 2 || p->pPars->fMap4 )
         {
             n = nMin;
             pRes->Truth = Truth;
@@ -800,7 +800,7 @@ static void If3_ObjMapMux( If3_Man_t * p, int Id )
                     word Truth = Cut.Truth;
                     memcpy( Leaves, Cut.Leaves, sizeof( int ) * Cut.nLeaves );
                     n = Abc_Tt6MinBase( &Truth, Leaves, Cut.nLeaves );
-                    if ( n >= 2 && n < Cut.nLeaves )
+                    if ( (n >= 2 || p->pPars->fMap4) && n < Cut.nLeaves )
                     {
                         Cut.Truth = Truth;
                         Cut.nLeaves = n;
@@ -2494,6 +2494,20 @@ static int If3_ExpandSelected( If3_Man_t * p, If3_Cut_t * Root, int Pos, If3_Cut
 
 /**Function*************************************************************
 
+  Synopsis    [Selects full area recovery for IF4 and boxed IF3 mappings.]
+
+  Description [Share the entire recovery sequence on boxed covers while keeping the
+  original cut selection of each mapper. Local care minimization can produce
+  zero-cost aliases even when the initial cuts contained none.]
+
+***********************************************************************/
+static inline int If3_FullRecovery( If3_Man_t * p )
+{
+    return p->pPars->fMap4 || (p->pTim && Tim_ManBoxNum(p->pTim));
+}
+
+/**Function*************************************************************
+
   Synopsis    [Eliminates a shared LUT from all of its consumers together.]
 
   Description [Every replacement uses only leaves already present in the
@@ -2515,10 +2529,11 @@ static int If3_AbsorbShared( If3_Man_t * p )
     int Fans[IF3_ABSORB_FANOUTS], * Starts, * Ends, * Edges;
     int i, k, j, Leaf, Root, nFans, nEdges = 0, Count = 0;
     int nObjs = Gia_ManObjNum(p->pGia), AreaBefore = p->pPars->Area;
+    int fAliases = If3_FullRecovery(p);
     float Area, Edge, Delay;
     abctime clk = Abc_Clock();
     (void)AreaBefore;
-    if ( p->pTim || Gia_ManBufNum(p->pGia) ) return 0;
+    if ( (p->pTim && !Tim_ManBoxNum(p->pTim)) || Gia_ManBufNum(p->pGia) ) return 0;
     Gia_ManForEachAnd(p->pGia, Obj, i)
     {
         if ( p->pRefs[i] > INT_MAX - nEdges ) return 0;
@@ -2547,12 +2562,14 @@ static int If3_AbsorbShared( If3_Man_t * p )
     {
         if ( p->Deadline && !(i & 63) && If3_Stopped(p) ) goto cleanup;
         if ( !p->pRefs[i] || p->pRefs[i] > IF3_ABSORB_FANOUTS ) continue;
+        if ( fAliases && If3_ObjBest(p,i)->nLeaves < 2 ) continue;
         nFans = 0;
         for ( j = Starts[i]; j < Ends[i]; j++ )
         {
             Root = Edges[j];
             if ( !p->pRefs[Root] ) continue;
             Cut = If3_ObjBest(p, Root);
+            if ( fAliases && Cut->nLeaves < 2 ) break;
             for ( k = 0; k < Cut->nLeaves && Cut->Leaves[k] != i; k++ ) {}
             if ( k == Cut->nLeaves ) continue;
             if ( !If3_ExpandSelected(p, Cut, k, If3_ObjBest(p, i), Cuts + nFans) ) break;
@@ -2685,7 +2702,7 @@ struct If3_Pack_t_
     Vec_Int_t * Order, * Cover, * Release;
     Vec_Wrd_t * Scratch;
     int nObjs, nCap, nCis, nLuts, nRecipes, nCache, K;
-    int Trials, Hits, Changes, Saved, Shared;
+    int Trials, Hits, Changes, Saved, Shared, fAliases;
     int * HashBins, * Aliases;
     int nHashBins, ResubHits;
     int * FanHeads, * Slots;
@@ -2735,6 +2752,8 @@ static int If3_PackExpand( If3_Pack_t * p, int * Nodes, int * pnNodes,
     {
         Id = Leaves[i];
         if ( Id <= p->nCis || !p->Luts[Id].Refs || If3_PackHas(Nodes, *pnNodes, Id) >= 0 ) continue;
+        // A zero-area alias cannot be counted among the removed LUTs.
+        if ( p->fAliases && p->Luts[Id].nFans < 2 ) continue;
         Count = 0;
         for ( j = 0; j < *pnNodes; j++ )
             for ( k = 0; k < p->Luts[Nodes[j]].nFans; k++ )
@@ -3912,6 +3931,33 @@ static int If3_PackCareWindow( If3_Pack_t * p, int Root, int * Nodes )
 
 /**Function*************************************************************
 
+  Synopsis    [Removes LUT inputs that are redundant on the care set.]
+
+  Description [Drop an input if its two cofactors agree wherever both are cared for.]
+
+***********************************************************************/
+static word If3_PackMinimizeCare( If3_Lut_t * Root, word Care )
+{
+    word On, Off, On0, On1, Off0, Off1;
+    int i;
+    On = Root->Truth & Care;
+    Off = ~Root->Truth & Care;
+    for ( i = Root->nFans-1; i >= 0; i-- )
+    {
+        On0 = Abc_Tt6Cofactor0(On, i);
+        On1 = Abc_Tt6Cofactor1(On, i);
+        Off0 = Abc_Tt6Cofactor0(Off, i);
+        Off1 = Abc_Tt6Cofactor1(Off, i);
+        if ( (On0 & Off1) || (On1 & Off0) ) continue;
+        On = On0 | On1;
+        Off = Off0 | Off1;
+    }
+    assert(((On ^ Root->Truth) & Care) == 0);
+    return On;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Minimizes LUT supports using exact local care conditions.]
 
   Description [A root may change only where every immediate fanout is
@@ -3927,7 +3973,7 @@ static int If3_PackOdc( If3_Pack_t * p, int fVerbose )
 {
     enum { IF3_ODC_ALIAS_EDGES = 256 };
     If3_Lut_t * Root, * Fan, * Lut;
-    word Care, Derivative, Values[6], On, Off, On0, On1, Off0, Off1, Truth;
+    word Care, Derivative, Values[6], Truth;
     int Id, i, j, k, Edge, FanId, Pos, Count, Offset, OldFans[6], NewFans[6];
     int Nodes[8], nNodes, Alias, Candidate, CandidateEdge, Scanned;
     word CandidateTruth;
@@ -4006,20 +4052,7 @@ static int If3_PackOdc( If3_Pack_t * p, int fVerbose )
                 else if ( !((~CandidateTruth ^ Root->Truth)&Care) ) Alias = 2*Candidate+1;
                 if ( Alias >= 0 ) break;
             }
-        On = Root->Truth & Care;
-        Off = ~Root->Truth & Care;
-        for ( i = Root->nFans-1; i >= 0; i-- )
-        {
-            On0 = Abc_Tt6Cofactor0(On, i);
-            On1 = Abc_Tt6Cofactor1(On, i);
-            Off0 = Abc_Tt6Cofactor0(Off, i);
-            Off1 = Abc_Tt6Cofactor1(Off, i);
-            if ( (On0 & Off1) || (On1 & Off0) ) continue;
-            On = On0 | On1;
-            Off = Off0 | Off1;
-        }
-        Truth = On;
-        assert(((Truth ^ Root->Truth) & Care) == 0);
+        Truth = If3_PackMinimizeCare(Root, Care);
         nOld = Root->nFans;
         memcpy(OldFans, Root->Fans, sizeof(int)*nOld);
         memcpy(NewFans, Root->Fans, sizeof(int)*nOld);
@@ -4069,6 +4102,673 @@ static int If3_PackOdc( If3_Pack_t * p, int fVerbose )
 
 /**Function*************************************************************
 
+  Synopsis    [Recognizes a product or its complement in a mapped LUT.]
+
+  Description [A cube (or its complement) has one distinguished minterm. Record the
+  input phases of its product and the output phase in a single byte.]
+
+***********************************************************************/
+static int If4_Product( If3_Lut_t * L )
+{
+    if ( L->nFans >= 2 && L->Refs )
+    {
+        if ( Abc_Tt6IsAndType(L->Truth,L->nFans) ) return If3_FirstBit(L->Truth) ^ 63;
+        if ( Abc_Tt6IsOrType(L->Truth,L->nFans) ) return (If3_FirstBit(~L->Truth) ^ 63) | 64;
+    }
+    return -1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Regroups wide products into shared LUTs.]
+
+  Description [Cover a wide product with full K-LUTs. Common sorted groups are shared
+  during canonical export. Only single-use, phase-compatible LUTs can be
+  taken out of the existing cover. The boundary signals remain unchanged.]
+
+***********************************************************************/
+static void If4_Products( If3_Pack_t * p, int Verbose )
+{
+    Vec_Int_t * Roots = Vec_IntAlloc(64), * Leaves = Vec_IntAlloc(64), * Order = Vec_IntAlloc(p->nObjs);
+    signed char * Codes = ABC_FALLOC(signed char,p->nObjs);
+    char * Inline = ABC_CALLOC(char,p->nObjs);
+    If3_Lut_t * Temp = NULL;
+    int i, j, k, h, Root, Id, n, m, Limit = 0, Count = 0, Visited = 0, Used = 0;
+    abctime Start = Abc_Clock();
+    Vec_IntForEachEntry(p->Order,Id,i)
+    {
+        If3_Lut_t * L = p->Luts + Id;
+        Codes[Id] = If4_Product(L);
+        if ( Codes[Id] < 0 ) continue;
+        for ( k = 0; k < L->nFans; k++ )
+        {
+            int Leaf = L->Fans[k];
+            if ( Codes[Leaf] >= 0 && p->Luts[Leaf].Refs == 1 && (Codes[Leaf] >> 6) == ((Codes[Id] >> k)&1) )
+                Inline[Leaf] = 1;
+        }
+    }
+    Vec_IntForEachEntry(p->Order,Root,i)
+    {
+        if ( Inline[Root] ) continue;
+        if ( Codes[Root] < 0 )
+        {
+            Vec_IntPush(Order,Root);
+            continue;
+        }
+        Vec_IntClear(Roots);
+        Vec_IntClear(Leaves);
+        Vec_IntPush(Roots,Root);
+        for ( j = 0; j < Vec_IntSize(Roots); j++ )
+        {
+            If3_Lut_t * L;
+            Id = Vec_IntEntry(Roots,j);
+            L = p->Luts+Id;
+            for ( k = 0; k < L->nFans; k++ )
+            {
+                int F = L->Fans[k];
+                if ( Inline[F] ) Vec_IntPush(Roots,F);
+                else Vec_IntPush(Leaves,Abc_Var2Lit(F,(Codes[Id]>>k)&1));
+            }
+        }
+        m = Vec_IntSize(Roots);
+        n = Vec_IntSize(Leaves);
+        if ( n <= p->K || m == 1 ) goto original;
+        Visited += m;
+        if ( m > Limit )
+        {
+            Limit = m;
+            Temp = ABC_REALLOC(If3_Lut_t,Temp,Limit);
+        }
+        Vec_IntSort(Leaves,0);
+        h = 0;
+        // The next K leaves are replaced by one product. Treat the array as
+        // a queue to avoid starting another level until all early pins fit.
+        for ( j = 0; n-h > 1; j++ )
+        {
+            If3_Lut_t * L = Temp+j;
+            int Size = Abc_MinInt(n-h,p->K);
+            assert(j < m);
+            memset(L,0,sizeof(*L));
+            L->Truth = ~(word)0;
+            for ( k = 0; k < Size; k++ )
+            {
+                int Lit = Vec_IntEntry(Leaves,h++);
+                L->Fans[k] = Abc_Lit2Var(Lit);
+                L->Truth &= Abc_LitIsCompl(Lit) ? ~p->Vars[k][0] : p->Vars[k][0];
+            }
+            L->nFans = Size;
+            L->Refs = 1;
+            Id = h == n ? Root : Vec_IntEntry(Roots,j+1);
+            Vec_IntPush(Leaves,Abc_Var2Lit(Id,0));
+            n++;
+        }
+        // Reused intermediate IDs can appear in a different topological
+        // order. Measure their arrival in the proposed order before commit.
+        {
+            int Old = p->Luts[Root].Level;
+            for ( k = 0; k < j; k++ )
+            {
+                If3_Lut_t * L = Temp+k;
+                L->Level = 1;
+                for ( h = 0; h < L->nFans; h++ )
+                    L->Level = Abc_MaxInt(L->Level,p->Luts[L->Fans[h]].Level+1);
+                Id = k == j-1 ? Root : Vec_IntEntry(Roots,k+1);
+                ABC_SWAP(int,L->Level,p->Luts[Id].Level);
+            }
+            n = p->Luts[Root].Level;
+            for ( k = 0; k < j; ++k )
+            {
+                Id = k == j-1 ? Root : Vec_IntEntry(Roots,k+1);
+                ABC_SWAP(int,Temp[k].Level,p->Luts[Id].Level);
+            }
+            if ( n > Old ) goto original;
+        }
+        if ( Codes[Root] >> 6 ) Temp[j-1].Truth = ~Temp[j-1].Truth;
+        Temp[j-1].Refs = p->Luts[Root].Refs;
+        for ( k = 0; k < j; k++ )
+        {
+            Id = k == j-1 ? Root : Vec_IntEntry(Roots,k+1);
+            p->Luts[Id] = Temp[k];
+            Vec_IntPush(Order,Id);
+        }
+        for ( k = j; k < m; k++ ) p->Luts[Vec_IntEntry(Roots,k)].Refs = 0;
+        Used += m;
+        Count += m-j;
+        continue;
+original:
+        Vec_IntForEachEntryReverse(Roots,Id,k) Vec_IntPush(Order,Id);
+    }
+    if ( Verbose ) Abc_Print(1,"LUT products: %d of %d LUTs repacked, %d removed before sharing in %.3f sec\n",
+        Used,Visited,Count,(double)(Abc_Clock()-Start)/CLOCKS_PER_SEC);
+    Vec_IntFree(p->Order);
+    p->Order = Order;
+    Vec_IntFree(Roots);
+    Vec_IntFree(Leaves);
+    ABC_FREE(Temp);
+    ABC_FREE(Codes);
+    ABC_FREE(Inline);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Looks up or creates one shared control function.]
+
+  Description [Intern a code bit over the high-fanout leaves of a pair. Class zero
+  contains assignment zero, so a one-pin code is always a positive wire.
+  Count at most one use per root, even when several cuts offer this bit.]
+
+***********************************************************************/
+static int If4_CodeBit( If3_Pack_t * p, int * Pins, int nPins, word Truth,
+                        int Collect )
+{
+    If3_Lut_t Lut = {0}, * Other;
+    int i, k;
+    unsigned Hash;
+    Lut.Truth = Truth;
+    Lut.Required = INT_MAX/4;
+    memcpy(Lut.Fans, Pins, nPins*sizeof(int));
+    Lut.nFans = Abc_Tt6MinBase(&Lut.Truth, Lut.Fans, nPins);
+    if ( Lut.nFans == 1 ) return Lut.Fans[0];
+    if ( !Lut.nFans ) return 0;
+    If3_PackSort(&Lut);
+    Hash = If3_PackHash(&Lut) & (p->nHashBins-1);
+    for ( i = p->HashBins[Hash]; i; i = p->Luts[i].Next )
+    {
+        Other = p->Luts+i;
+        if ( Other->Truth == Lut.Truth && Other->nFans == Lut.nFans &&
+             !memcmp(Other->Fans, Lut.Fans, Lut.nFans*sizeof(int)) ) break;
+    }
+    if ( !i )
+    {
+        if ( !Collect || p->nObjs == p->nCap ) return 0;
+        i = p->nObjs++;
+        Lut.Next = p->HashBins[Hash];
+        p->HashBins[Hash] = i;
+        for ( k = 0; k < Lut.nFans; k++ )
+            Lut.Level = Abc_MaxInt(Lut.Level, p->Luts[Lut.Fans[k]].Level+1);
+        p->Luts[i] = Lut;
+    }
+    return i;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Encodes the control cofactors of two adjacent LUTs.]
+
+  Description [Split a composed function into controls and data. Equal cofactors of
+  the controls get the same binary code, in order of first occurrence.
+  The data and the code must fit together in one LUT. The code bits
+  amortize over lanes, each of which eliminates a single-use LUT.]
+
+***********************************************************************/
+static int If4_EncodePair( If3_Pack_t * p, int Root, int Child, int Start, int * Uses,
+                           int Collect, int * Score, If3_Lut_t * Best )
+{
+    If3_Lut_t * L = p->Luts+Root, * A = p->Luts+Child;
+    int Pins[IF3_PACK_VARS], Nodes[2] = {Root, Child};
+    word Truth[IF3_PACK_WORDS];
+    int n = 0, i, k, High = 0, c, Found = 0;
+    if ( Child <= p->nCis || A->Refs != 1 || A->nFans < 2 || A->nFans+L->nFans <= p->K+1 ) return 0;
+    for ( i = 0; i < A->nFans; i++ ) Pins[n++] = A->Fans[i];
+    for ( i = 0; i < L->nFans; i++ )
+        if ( L->Fans[i] != Child && If3_PackHas(Pins,n,L->Fans[i]) < 0 ) Pins[n++] = L->Fans[i];
+    if ( n <= p->K ) return 0;
+    for ( i = 0; i < n; i++ )
+    {
+        int x = Pins[i];
+        for ( k = i; k > 0; k-- )
+        {
+            int y = Pins[k-1];
+            if ( p->Luts[x].Refs < p->Luts[y].Refs || (p->Luts[x].Refs == p->Luts[y].Refs && x > y) ) break;
+            Pins[k] = y;
+        }
+        Pins[k] = x;
+        High += p->Luts[x].Refs >= 6;
+    }
+    if ( High < n-p->K+1 ) return 0;
+    If3_PackTruth(p, Nodes, 2, Pins, n, Truth);
+    for ( c = n-p->K+1; c <= Abc_MinInt(p->K,High); c++ )
+    {
+        word Classes[64], Code[6] = {0};
+        int Count = 0, Data = n-c, Limit = 1 << (p->K-Data), Bits, Cost = 0, x, y, z;
+        If3_Lut_t Last = {0};
+        for ( x = 0; x < (1<<c) && Count <= Limit; x++ )
+        {
+            word Cof = 0;
+            for ( y = 0; y < (1<<Data); y++ )
+                Cof |= (word)Abc_TtGetBit(Truth,(y<<c)|x) << y;
+            for ( z = 0; z < Count; z++ ) if ( Classes[z] == Cof ) break;
+            if ( z == Count ) Classes[Count++] = Cof;
+            for ( k = 0; k < p->K-Data; k++ ) if ( (z>>k)&1 ) Code[k] |= (word)1 << x;
+        }
+        if ( Count <= 1 || Count > Limit ) continue;
+        Bits = Abc_Base2Log(Count);
+        for ( k = 0; k < Bits; k++ )
+        {
+            int Id = If4_CodeBit(p, Pins, c, Abc_Tt6Stretch(Code[k],c), Collect);
+            if ( !Id || (!Collect && Id >= Start && !Uses[Id]) ) break;
+            if ( !Collect && Id >= Start ) Cost += 1024/Uses[Id];
+            Last.Fans[Last.nFans++] = Id;
+        }
+        if ( Bits != k || Cost >= *Score ) continue;
+        for ( k = c; k < n; k++ ) Last.Fans[Last.nFans++] = Pins[k];
+        for ( k = 0; k < Last.nFans; k++ )
+            Last.Level = Abc_MaxInt(Last.Level, 1+p->Luts[Last.Fans[k]].Level);
+        // Selection runs from outputs to inputs. The root's required time
+        // includes the extra levels of all selected downstream controls.
+        if ( Last.Level > L->Required ) continue;
+        if ( Collect )
+        {
+            for ( k = 0; k < Bits; k++ )
+            {
+                int Id = Last.Fans[k];
+                if ( Id >= Start && p->FanHeads[Id] != Root )
+                    p->FanHeads[Id] = Root, Uses[Id]++;
+            }
+            continue;
+        }
+        for ( i = 0; i < 64; i++ )
+        {
+            z = i & ((1<<Bits)-1);
+            if ( z < Count ) Last.Truth |= ((Classes[z] >> ((i>>Bits)&((1<<Data)-1))) & 1) << i;
+        }
+        Last.Required = L->Required;
+        Last.Refs = L->Refs;
+        *Score = Cost;
+        *Best = Last;
+        Found = 1;
+    }
+    return Found;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Propagates a LUT's required time to its fanins.]
+
+***********************************************************************/
+static void If3_PackPropagate( If3_Pack_t * p, If3_Lut_t * L )
+{
+    int j, Limit = L->Required - 1;
+    for ( j = 0; j < L->nFans; j++ )
+    {
+        If3_Lut_t * Fan = p->Luts + L->Fans[j];
+        Fan->Required = Abc_MinInt(Fan->Required, Limit);
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reuses control functions across LUT pairs within the delay bound.]
+
+***********************************************************************/
+static void If4_ShareCodes( If3_Pack_t * p, int Verbose )
+{
+    int Start = p->nObjs, Count = 0, Used = 0, i, j, Root, Pass;
+    int * Uses = ABC_CALLOC(int,p->nCap);
+    int * Merge = ABC_CALLOC(int,Start);
+    If3_Lut_t * Plans = ABC_ALLOC(If3_Lut_t,Vec_IntSize(p->Order));
+    Vec_Int_t * Order;
+    memset(p->HashBins, 0, p->nHashBins*sizeof(int));
+    memset(p->FanHeads, 0, p->nCap*sizeof(int));
+    for ( Pass = 0; Pass < 2; Pass++ )
+    Vec_IntForEachEntryReverse(p->Order, Root, i)
+    {
+        If3_Lut_t * L = p->Luts+Root;
+        int Score = 1024, Child = 0;
+        // Retain the original constraints too. An uneconomical group
+        // can be peeled later, restoring the original pair of LUTs.
+        if ( Pass && L->Refs ) If3_PackPropagate(p, L);
+        if ( !L->Refs || L->nFans < 2 || Merge[Root] < 0 ) continue;
+        for ( j = 0; j < L->nFans; j++ )
+            if ( If4_EncodePair(p,Root,L->Fans[j],Start,Uses,!Pass,&Score,Plans+i) )
+                Child = L->Fans[j];
+        if ( !Child ) continue;
+        Count++;
+        Merge[Root] = Child;
+        Merge[Child] = -1;
+        If3_PackPropagate(p, Plans+i);
+        for ( j = 0; j < Plans[i].nFans; j++ )
+        {
+            int Id = Plans[i].Fans[j];
+            if ( Id < Start ) continue;
+            // A shared control is a new LUT outside the original order.
+            // Forward its tightest bound to its pins on every use.
+            If3_PackPropagate(p, p->Luts+Id);
+            if ( !p->Luts[Id].Refs++ ) Used++;
+        }
+    }
+    // Charge a code bit only to selected users. A private code costs
+    // the entire saving of the pair. Peel such plans, including those
+    // made uneconomical when their neighbors are removed.
+    for ( Pass = 0; Pass < 8; Pass++ )
+    {
+        int Old = Count;
+        Vec_IntForEachEntry(p->Order, Root, i)
+        {
+            int Cost = 0;
+            if ( Merge[Root] <= 0 ) continue;
+            for ( j = 0; j < Plans[i].nFans; j++ )
+            {
+                int Id = Plans[i].Fans[j];
+                if ( Id >= Start ) Cost += 1024 / p->Luts[Id].Refs;
+            }
+            if ( Cost < 1024 ) continue;
+            Merge[Merge[Root]] = 0;
+            Merge[Root] = 0;
+            Count--;
+            for ( j = 0; j < Plans[i].nFans; j++ )
+            {
+                int Id = Plans[i].Fans[j];
+                if ( Id >= Start && !--p->Luts[Id].Refs ) Used--;
+            }
+        }
+        if ( Count == Old ) break;
+    }
+    if ( Used < Count )
+    {
+        Order = Vec_IntAlloc(Vec_IntSize(p->Order));
+        Vec_IntForEachEntry(p->Order, Root, i)
+        {
+            if ( Merge[Root] < 0 ) { p->Luts[Root].Refs = 0; continue; }
+            if ( Merge[Root] > 0 )
+            {
+                p->Luts[Root] = Plans[i];
+                for ( j = 0; j < Plans[i].nFans; j++ )
+                {
+                    int Id = Plans[i].Fans[j];
+                    if ( Id >= Start && Uses[Id] )
+                    {
+                        Uses[Id] = 0;
+                        Vec_IntPush(Order,Id);
+                    }
+                }
+            }
+            Vec_IntPush(Order,Root);
+        }
+        Vec_IntFree(p->Order);
+        p->Order = Order;
+        // Report actual depth after accepting or peeling plans. A
+        // rewritten control may itself read an earlier rewritten LUT.
+        Vec_IntForEachEntry(p->Order, Root, i)
+        {
+            If3_Lut_t * L = p->Luts+Root;
+            if ( !L->Refs ) continue;
+            L->Level = 0;
+            for ( j = 0; j < L->nFans; ++j )
+                L->Level = Abc_MaxInt(L->Level, p->Luts[L->Fans[j]].Level);
+            L->Level += L->nFans > 1;
+        }
+    }
+    else p->nObjs = Start;
+    if ( Verbose ) Abc_Print(1,"&if4: %d LUT pairs, %d control LUTs, %d saved.\n",
+                             Count, Used, Abc_MaxInt(0,Count-Used));
+    ABC_FREE(Plans);
+    ABC_FREE(Merge);
+    ABC_FREE(Uses);
+}
+
+
+// An internal LUT can be observed only when all LUTs on its single-use
+// path are sensitive to the path input. Project each Boolean derivative
+// onto high-fanout controls, treating private data as independent. Cache
+// the reachable control assignments for the whole group of bit slices.
+enum { IF4_CTRL_REFS = 32, IF4_CTRL_STEPS = 5, IF4_CTRL_BINS = 1024 };
+typedef struct If4_Test_t_ {
+    word Truth;
+    int Pins[6], n;
+} If4_Test_t;
+typedef struct If4_Group_t_ {
+    int Pins[6], n, Size;
+    If4_Test_t Steps[IF4_CTRL_STEPS];
+} If4_Group_t;
+typedef struct If4_Care_t_ {
+    If4_Group_t Key;
+    word Care;
+} If4_Care_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Computes when a change at one input can affect the consumer.]
+
+***********************************************************************/
+static void If4_Sensitive( If3_Pack_t * p, int Id, int Fan, If4_Test_t * Test )
+{
+    If3_Lut_t * L = p->Luts+Fan;
+    int i = If3_PackHas(L->Fans,L->nFans,Id);
+    assert(i >= 0);
+    Test->Truth = Abc_Tt6Cofactor0(L->Truth,i) ^ Abc_Tt6Cofactor1(L->Truth,i);
+    for ( i = 0; i < L->nFans; ++i )
+        if ( p->Luts[L->Fans[i]].Refs < IF4_CTRL_REFS )
+            Test->Truth = Abc_Tt6Cofactor0(Test->Truth,i) | Abc_Tt6Cofactor1(Test->Truth,i);
+    memcpy(Test->Pins,L->Fans,sizeof(int)*L->nFans);
+    Test->n = Abc_Tt6MinBase(&Test->Truth,Test->Pins,L->nFans);
+    for ( i = Test->n; i < 6; ++i ) Test->Pins[i] = 0;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simulates a control cone over the local cut.]
+
+  Description [Use only the first two levels of the control cones. Their roots and
+  direct fanins are held fixed throughout this pass. Leaves at the cut
+  are independent variables, even when they are box outputs.]
+
+***********************************************************************/
+static word If4_ControlValue( If3_Pack_t * p, int Id, int Depth, int * Cut, int * Size, int w )
+{
+    If3_Lut_t * L = p->Luts+Id;
+    int i;
+    word Values[6];
+    if ( *Size > IF3_PACK_VARS ) return 0;
+    if ( Depth == 0 || Id <= p->nCis )
+    {
+        i = If3_PackHas(Cut,*Size,Id);
+        if ( i < 0 )
+        {
+            i = (*Size)++;
+            if ( i == IF3_PACK_VARS ) return 0;
+            Cut[i] = Id;
+        }
+        return If3_PackVariable(i,w);
+    }
+    for ( i = 0; i < L->nFans; ++i )
+        Values[i] = If4_ControlValue(p,L->Fans[i],Depth-1,Cut,Size,w);
+    return If3_PackEvalDirect(L->Truth,L->nFans,Values);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Finds observable assignments to a shared group of controls.]
+
+***********************************************************************/
+static word If4_GroupCare( If3_Pack_t * p, If4_Group_t * G )
+{
+    int Cut[IF3_PACK_VARS], Size = 0, w, i, j;
+    word Values[6], Active, Care = 0;
+    // The first word discovers the support, including all guard inputs.
+    for ( w = 0; w == 0 || w < Abc_Truth6WordNum(Size); ++w )
+    {
+        Active = ~(word)0;
+        for ( i = 0; i < G->Size; ++i )
+        {
+            If4_Test_t * T = G->Steps+i;
+            for ( j = 0; j < T->n; ++j )
+                Values[j] = If4_ControlValue(p,T->Pins[j],2,Cut,&Size,w);
+            Active &= If3_PackEvalDirect(T->Truth,T->n,Values);
+        }
+        for ( i = 0; i < G->n; ++i )
+            Values[i] = If4_ControlValue(p,G->Pins[i],2,Cut,&Size,w);
+        if ( Size > IF3_PACK_VARS ) return ~(word)0;
+        // Remove all assignments of each encountered control code at once.
+        while ( Active )
+        {
+            int Code = 0;
+            word Bit = Active & -Active, Match = Active;
+            for ( i = 0; i < G->n; ++i )
+            {
+                if ( Bit & Values[i] ) Code |= 1<<i;
+                Match &= Bit & Values[i] ? Values[i] : ~Values[i];
+            }
+            Care |= (word)1 << Code;
+            Active &= ~Match;
+        }
+    }
+    return Abc_Tt6Stretch(Care,G->n);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reuses care sets to reduce the support of control LUTs.]
+
+***********************************************************************/
+static void If4_ControlCare( If3_Man_t * m, If3_Pack_t * p, int * Map )
+{
+    If4_Care_t * Cache = ABC_CALLOC(If4_Care_t,IF4_CTRL_BINS);
+    int Id, i, j, k, Next, Second, Pos, Hits = 0, Misses = 0, Changed = 0;
+    Gia_Obj_t * Obj;
+    abctime Start = Abc_Clock();
+    // Record up to two consumers. A CO, repeated pin or third consumer
+    // stops the walk. No update adds an edge. By visiting roots in
+    // topological order we always see their original downstream logic.
+    memset(p->FanHeads,0,sizeof(int)*p->nObjs);
+    memset(p->Slots,0,sizeof(int)*p->nObjs);
+    Gia_ManForEachCo(m->pGia,Obj,i)
+        p->FanHeads[Map[Gia_ObjFaninId0p(m->pGia,Obj)]] = -1;
+    Vec_IntForEachEntry(p->Order,Id,i)
+    {
+        If3_Lut_t * L = p->Luts+Id;
+        if ( !L->Refs ) continue;
+        for ( j = 0; j < L->nFans; ++j )
+        {
+            k = L->Fans[j];
+            if ( !p->FanHeads[k] ) p->FanHeads[k] = Id;
+            else if ( !p->Slots[k] && p->FanHeads[k] != Id ) p->Slots[k] = Id;
+            else p->FanHeads[k] = -1;
+        }
+    }
+    Vec_IntForEachEntry(p->Order,Id,i)
+    {
+        If3_Lut_t * L = p->Luts+Id;
+        If4_Group_t G;
+        If4_Care_t * Entry;
+        word Values[6], Care, Truth;
+        unsigned Hash = 0;
+        int Fans[6], n = 0;
+        // Keep the functions used by If4_ControlValue immutable. Every
+        // high-fanout LUT and each of its direct inputs is excluded.
+        if ( L->Refs != 1 || L->nFans < 3 || p->FanHeads[Id] <= 0 || p->Slots[Id] ||
+             p->Luts[p->FanHeads[Id]].Refs >= IF4_CTRL_REFS ) continue;
+        for ( j = 0; j < L->nFans; ++j )
+            n += p->Luts[L->Fans[j]].Refs >= IF4_CTRL_REFS;
+        if ( n < 2 ) continue;
+        memset(&G,0,sizeof(G));
+        for ( j = 0; j < L->nFans; ++j )
+            if ( p->Luts[L->Fans[j]].Refs >= IF4_CTRL_REFS )
+            {
+                Values[G.n] = If3_PackVariable(j,0);
+                G.Pins[G.n++] = L->Fans[j];
+                Hash = Hash*33u + L->Fans[j];
+            }
+        for ( j = 0, Pos = Id; j < IF4_CTRL_STEPS; ++j, Pos = Next )
+        {
+            If4_Test_t Test;
+            memset(&Test,0,sizeof(Test));
+            Next = p->FanHeads[Pos];
+            Second = p->Slots[Pos];
+            if ( Next <= 0 ) break;
+            If4_Sensitive(p,Pos,Next,&Test);
+            // At a fork, either consumer can observe the signal. Use
+            // their union if both derivatives use the same controls.
+            if ( Second )
+            {
+                If4_Test_t Other = {0};
+                If4_Sensitive(p,Pos,Second,&Other);
+                if ( Test.n != Other.n || memcmp(Test.Pins,Other.Pins,sizeof(Test.Pins)) ) break;
+                Test.Truth |= Other.Truth;
+            }
+            if ( Test.Truth != ~(word)0 )
+            {
+                G.Steps[G.Size++] = Test;
+                for ( k = 0; k < Test.n; ++k ) Hash = Hash*33u + Test.Pins[k];
+                Hash = Hash*33u + (unsigned)Test.Truth;
+            }
+            if ( Second ) break;
+        }
+        if ( !G.Size ) continue;
+        Entry = Cache+((Hash^(Hash>>16))&(IF4_CTRL_BINS-1));
+        if ( memcmp(&Entry->Key,&G,sizeof(G)) )
+        {
+            Entry->Key = G;
+            Entry->Care = If4_GroupCare(p,&G);
+            Misses++;
+        }
+        else Hits++;
+        if ( Entry->Care == ~(word)0 ) continue;
+        Care = If3_PackEvalDirect(Entry->Care,G.n,Values);
+        Truth = If3_PackMinimizeCare(L, Care);
+        memcpy(Fans,L->Fans,sizeof(int)*L->nFans);
+        n = Abc_Tt6MinBase(&Truth,Fans,L->nFans);
+        if ( n >= L->nFans ) continue;
+        L->Truth = Truth;
+        L->nFans = n;
+        memcpy(L->Fans,Fans,sizeof(int)*n);
+        Changed++;
+    }
+    if ( m->pPars->fVerbose )
+        Abc_Print(1,"&if4: control care, %d groups, %d hits, %d reduced in %.3f sec.\n",
+                  Misses, Hits, Changed, (double)(Abc_Clock()-Start)/CLOCKS_PER_SEC);
+    ABC_FREE(Cache);
+}
+
+
+/**Function*************************************************************
+
+  Synopsis    [Sets the timing bounds at box inputs before LUT packing.]
+
+  Description [IF3 retains the original arrival bound. IF4 may spend slack from
+  the reverse TIM traversal. In either case check the whole cover through
+  TIM before export, as two regions can share a path across a box.]
+
+***********************************************************************/
+static void If3_PackBoxBounds( If3_Man_t * m, If3_Pack_t * p, int * Map )
+{
+    int i, Id, Driver, nIns;
+    if ( m->pPars->fArea ) return;
+    if ( m->pPars->fMap4 == IF4_MAP_REGION )
+        nIns = Gia_ManCoNum(m->pGia);
+    else if ( m->pTim )
+        nIns = Gia_ManCoNum(m->pGia) - Tim_ManPoNum(m->pTim);
+    else return;
+    for ( i = 0; i < nIns; i++ )
+    {
+        float Limit;
+        Id = Gia_ObjFaninId0p(m->pGia, Gia_ManCo(m->pGia, i));
+        Driver = p->Aliases ? Abc_Lit2Var(p->Aliases[Map[Id]]) : Map[Id];
+        if ( m->pPars->fMap4 == IF4_MAP_REGION ) Limit = m->pCoRequired[i];
+        else if ( m->pPars->fMap4 ) Limit = m->pRequired[Id];
+        else Limit = If3_ObjBest(m, Id)->Delay;
+        if ( Limit < p->Luts[Driver].Required )
+            p->Luts[Driver].Required = (int)Abc_MaxFloat(0,Limit);
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Computes required levels of the live LUTs in reverse order.]
+
+***********************************************************************/
+static void If3_PackRequired( If3_Man_t * m, If3_Pack_t * p, int * Map, int Target )
+{
+    int Id, i;
+    for ( Id = p->nCis+1; Id < p->nObjs; Id++ ) p->Luts[Id].Required = Target;
+    If3_PackBoxBounds(m, p, Map);
+    Vec_IntForEachEntryReverse(p->Order, Id, i)
+        if ( p->Luts[Id].Refs )
+            If3_PackPropagate(p, p->Luts+Id);
+}
+
+/**Function*************************************************************
+
   Synopsis    [Refactors mapped LUT cones while preserving area and depth bounds.]
 
   Description []
@@ -4088,9 +4788,15 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
     int * Map = ABC_CALLOC(int, Gia_ManObjNum(m->pGia));
     int Nodes[IF3_PACK_NODES], Leaves[IF3_PACK_VARS], nNodes, nLeaves;
     Vec_Int_t * OldOrder;
+    int fFullRecovery = If3_FullRecovery(m);
     int i, j, Id, Original, Pass, Before, Target = (m->pPars->fArea || m->Target >= (float)(INT_MAX/4)) ? INT_MAX/4 : (int)(m->Target + IF3_EPSILON);
     size_t Capacity = 1 + (size_t)Gia_ManCiNum(m->pGia) + 3*(size_t)m->pPars->Area;
     abctime clk = Abc_Clock();
+    if ( fFullRecovery )
+    {
+        Gia_ManForEachAnd(m->pGia, Obj, i)
+            Capacity += m->pRefs[i] && If3_ObjBest(m,i)->nLeaves < 2;
+    }
     if ( Capacity > INT_MAX/8 || Capacity > ((size_t)-1)/sizeof(If3_Lut_t) )
     {
         ABC_FREE(Map);
@@ -4100,6 +4806,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
     p->Deadline = Deadline;
     p->nCis = Gia_ManCiNum(m->pGia);
     p->nLuts = m->pPars->Area;
+    p->fAliases = fFullRecovery;
     p->nCap = (int)Capacity;
     p->Luts = ABC_CALLOC(If3_Lut_t, p->nCap);
     p->FanHeads = ABC_CALLOC(int, p->nCap);
@@ -4118,7 +4825,12 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
     p->nHashBins = 1 << Abc_Base2Log(Abc_MaxInt(1024, 2*p->nLuts));
     p->HashBins = ABC_CALLOC(int, p->nHashBins);
     p->nObjs = 1;
-    Gia_ManForEachCi(m->pGia, Obj, i) Map[Gia_ObjId(m->pGia, Obj)] = p->nObjs++;
+    Gia_ManForEachCi(m->pGia, Obj, i)
+    {
+        Id = Map[Gia_ObjId(m->pGia, Obj)] = p->nObjs++;
+        if ( m->pTim || m->pPars->fMap4 == IF4_MAP_REGION )
+            p->Luts[Id].Level = (int)ceil(Abc_MaxFloat(0, If3_ObjBest(m,Gia_ObjId(m->pGia, Obj))->Delay));
+    }
     Gia_ManForEachAnd(m->pGia, Obj, i)
     {
         if ( Deadline && !(i & 1023) && Util_StopAt(Deadline) ) goto cleanup;
@@ -4140,6 +4852,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
     }
     Original = p->nObjs;
     Gia_ManForEachCo(m->pGia, Obj, i) p->Luts[Map[Gia_ObjFaninId0p(m->pGia, Obj)]].Refs++;
+    If3_PackBoxBounds(m, p, Map);
     for ( Id = Original-1; Id > p->nCis; Id-- )
     {
         Lut = p->Luts + Id;
@@ -4174,7 +4887,7 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
         {
             int Bounds[IF3_PACK_NODES+1][IF3_PACK_VARS];
             int Sizes[IF3_PACK_NODES+1], N;
-            while ( nNodes < IF3_PACK_NODES && If3_PackExpand(p, Nodes, &nNodes, Leaves, &nLeaves) )
+            while ( (!p->fAliases || Lut->nFans >= 2) && nNodes < IF3_PACK_NODES && If3_PackExpand(p, Nodes, &nNodes, Leaves, &nLeaves) )
             {
                 Sizes[nNodes] = nLeaves;
                 memcpy(Bounds[nNodes], Leaves, sizeof(int)*nLeaves);
@@ -4199,19 +4912,20 @@ static Gia_Man_t * If3_Pack( If3_Man_t * m, abctime Deadline )
     Vec_IntForEachEntryReverse(p->Order, Id, i)
         if ( p->Luts[Id].Refs )
             for ( j = 0; j < p->Luts[Id].nFans; j++ ) p->Luts[p->Luts[Id].Fans[j]].Refs++;
-    for ( Id = p->nCis+1; Id < p->nObjs; Id++ ) p->Luts[Id].Required = Target;
-    Vec_IntForEachEntryReverse(p->Order, Id, i)
-        if ( p->Luts[Id].Refs )
-            for ( j = 0; j < p->Luts[Id].nFans; j++ )
-            {
-                int Fan = p->Luts[Id].Fans[j];
-                p->Luts[Fan].Required = Abc_MinInt(p->Luts[Fan].Required, p->Luts[Id].Required-1);
-            }
+    If3_PackRequired(m, p, Map, Target);
     if ( Before == p->Changes ) break;
     }
     if ( m->pPars->fVerbose ) Abc_Print(1, "If3 LUT sharing hits = %d\n", p->Shared);
     if ( m->pPars->fVerbose ) Abc_Print(1, "If3 LUT resub hits = %d\n", p->ResubHits);
+    if ( fFullRecovery ) If4_Products(p,m->pPars->fVerbose);
+    if ( m->pPars->fMap4 && p->K >= 4 ) If4_ControlCare(m,p,Map);
     if ( !If3_PackCanonical(m, p, Map) ) goto cleanup;
+    if ( m->pPars->fMap4 && p->K >= 4 )
+    {
+        // Canonicalization may change the driver of a bounded output.
+        If3_PackRequired(m, p, Map, Target);
+        If4_ShareCodes(p,m->pPars->fVerbose);
+    }
     i = m->pPars->Area;
     New = If3_PackExport(m, p, Map);
     assert(!New || m->pPars->Area <= i-p->Saved);
@@ -4462,10 +5176,29 @@ static Gia_Man_t * If3_ManPerformMappingCore( Gia_Man_t * pGia, If3_Par_t * pPar
             if ( !If3_AbsorbShared(p) ) break;
     if ( If3_Stopped(p) ) goto cleanup;
     clkExport = Abc_Clock();
-    if ( pPars->fPack && !p->pTim && !Gia_ManBufNum(pGia) && !pGia->vCiArrs && !pGia->vInArrs &&
-         !pGia->vCoReqs && !pGia->vOutReqs && pPars->nAreaIters > 0 )
+    if ( pPars->fPack && (!p->pTim || Tim_ManBoxNum(p->pTim)) && !Gia_ManBufNum(pGia) &&
+         (pPars->fMap4 == IF4_MAP_REGION || (!pGia->vCiArrs && !pGia->vInArrs && !pGia->vCoReqs && !pGia->vOutReqs)) &&
+         pPars->nAreaIters > 0 )
     {
+        If3_Par_t Before = *pPars;
         if ( p->fTruth || If3_ManSelectedTruth(p, Deadline) ) pNew = If3_Pack(p, Deadline);
+        if ( pNew && p->pTim )
+        {
+            float Delay;
+            pNew->pManTime = p->pTim;
+            Delay = Gie_ManLutBoxDelay(pNew);
+            pNew->pManTime = NULL;
+            if ( Delay < 0 || (!pPars->fArea && Delay > p->Target + IF3_EPSILON) )
+            {
+                Gia_ManStopP(&pNew);
+                *pPars = Before;
+            }
+            else
+            {
+                pPars->Delay = Delay;
+                pNew->MappedDelay = (int)ceil(Delay);
+            }
+        }
     }
     else pNew = p->fTruth ? NULL : If3_ManExportStructural(p);
     if ( pNew == NULL && !If3_Stopped(p) )
@@ -4649,9 +5382,29 @@ static Gia_Man_t * If3_ManPerformMappingInt( Gia_Man_t * pGia, If3_Par_t * pPars
     Gia_Man_t * pCls, * pNew;
     if ( pGia->fGiaSimple || pGia->pManTime || pGia->vCiArrs || pGia->vInArrs || pGia->vCoReqs || pGia->vOutReqs || Gia_ManBufNum(pGia) )
         return If3_ManPerformMappingCore(pGia, pPars, Deadline);
-    pCls = If3_ManCoarsen(pGia, Gia_ManHasChoices(pGia) && pPars->nLutSize >= 3);
+    pCls = If3_ManCoarsen(pGia, (Gia_ManHasChoices(pGia) || pPars->fMuxCuts) && pPars->nLutSize >= 3);
     pNew = If3_ManPerformMappingCore(pCls, pPars, Deadline);
     Gia_ManStop(pCls);
+    // A MUX cut can hide a faster AND cut. Retry only on a depth
+    // miss, before moving any interface metadata to the winning cover.
+    if ( pNew && pPars->fMuxCuts && !pPars->fArea && pPars->DelayTarget > 0 &&
+         pPars->Delay > pPars->DelayTarget && !Gia_ManHasChoices(pGia) )
+    {
+        If3_Par_t Plain = *pPars;
+        Gia_Man_t * Alternative;
+        Plain.fMuxCuts = 0;
+        if ( pPars->fVerbose ) Abc_Print(1,"&if4: retrying without MUX cuts at depth %.0f.\n",pPars->DelayTarget);
+        pCls = If3_ManCoarsen(pGia,0);
+        Alternative = If3_ManPerformMappingCore(pCls, &Plain, Deadline);
+        Gia_ManStop(pCls);
+        if ( Alternative && Plain.Delay < pPars->Delay )
+        {
+            Gia_ManStop(pNew);
+            pNew = Alternative;
+            *pPars = Plain;
+        }
+        else if ( Alternative ) Gia_ManStop(Alternative);
+    }
     return pNew;
 }
 
@@ -5101,7 +5854,7 @@ static int If3_ReexprEquivFind( Vec_Int_t * v, int Lit )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose, abctime Deadline )
+static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose, abctime Deadline, int fForce )
 {
     Gia_Man_t * q = Gia_ManStart(Gia_ManObjNum(p)), * Result = NULL;
     Vec_Int_t * Copies = Vec_IntStartFull(Gia_ManObjNum(p));
@@ -5176,10 +5929,10 @@ static Gia_Man_t * If3_Reexpress( Gia_Man_t * p, int fVerbose, abctime Deadline 
     Gia_ManStop(q);
     if ( fVerbose && Result ) Abc_Print(1, "If3 shared LUT choices: %d equalities, %d choices, %d ANDs\n",
                                        Choices, Gia_ManChoiceNum(Result), Gia_ManAndNum(Result));
-    // A second mapping is worthwhile only with sufficient alternatives.
+    // The automatic IF3 pass requires sufficient alternatives.
     // Require at least one distinct choice per four mapped LUTs; in particular,
     // an empty choice set never triggers another complete mapping and packing.
-    if ( Result && (long long)4*Gia_ManChoiceNum(Result) < Abc_MaxInt(1, Gia_ManLutNum(p)) )
+    if ( !fForce && Result && (long long)4*Gia_ManChoiceNum(Result) < Abc_MaxInt(1, Gia_ManLutNum(p)) )
     {
         Gia_ManStop(Result);
         Result = NULL;
@@ -5229,7 +5982,9 @@ Gia_Man_t * If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abc
         return Best;
     }
     Best = If3_ManPerformMappingBase(pGia, pPars, Deadline);
-    if ( !Best || pGia->pManTime || pGia->vCiArrs || pGia->vInArrs || pGia->vCoReqs || pGia->vOutReqs ||
+    // The first cover now owns the timing manager. Testing pGia here
+    // would allow the plain-AIG re-expression pass to discard the boxes.
+    if ( !Best || Best->pManTime || Best->vCiArrs || Best->vInArrs || Best->vCoReqs || Best->vOutReqs ||
          Gia_ManBufNum(pGia) || !pPars->fPack || !pPars->fSynthesis || pPars->nAreaIters < 1 ) return Best;
     // Re-expression targets covers dense in input ANDs per mapped LUT.
     // This is a structural-density threshold, not a circuit-size threshold.
@@ -5242,7 +5997,7 @@ Gia_Man_t * If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abc
     Params.nExploreIters = 0;
     Params.DelayTarget = pPars->Delay;
     if ( Deadline && Util_StopAt(Deadline) ) return Best;
-    Choice = If3_Reexpress(Best, pPars->fVerbose, Deadline);
+    Choice = If3_Reexpress(Best, pPars->fVerbose, Deadline, 0);
     if ( !Choice ) return Best;
     New = If3_ManPerformMappingBase(Choice, &Params, Deadline);
     Gia_ManStop(Choice);
@@ -5263,6 +6018,88 @@ Gia_Man_t * If3_ManPerformMapping( Gia_Man_t * pGia, If3_Par_t * pPars )
     return If3_ManPerformMappingTimed(pGia, pPars, 0);
 }
 
+
+/**Function*************************************************************
+
+  Synopsis    [Maps cuts with the requested construction choices and recovery.]
+
+  Description [Use the same construction-proved alternatives as &if3 when enabled.]
+
+***********************************************************************/
+Gia_Man_t * If4_ManMapCuts( Gia_Man_t * pGia, If3_Par_t * pPars )
+{
+    if ( !pPars ) return NULL;
+    return If3_ManPerformMappingBase(pGia, pPars, 0);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Tries bounded remapping of an existing LUT cover.]
+
+  Description [Remap the LUT functions across an opaque interface. Use the cut-open
+  delay for search and the original timing manager for acceptance. Keep
+  the incumbent and all of its metadata until a strictly better map wins.]
+
+***********************************************************************/
+Gia_Man_t * If4_ManRemap( Gia_Man_t * Best, If3_Par_t * pPars, float CutTarget, int nAnds )
+{
+    float Limit = pPars->DelayTarget > 0 ? pPars->DelayTarget : pPars->Delay;
+    int i, nIters = pPars->nRemapIters;
+    // In automatic mode, try one more cover when the input has at least
+    // one full tree of two-input ANDs per LUT. The first delay is binding.
+    if ( nIters < 0 )
+        nIters = pPars->nLutSize == 6 && pPars->fSynthesis && !pPars->fArea &&
+                 pPars->DelayTarget <= 0 && nAnds >= (pPars->nLutSize-1)*(double)pPars->Area;
+    if ( !nIters || !pPars->fPack || !pPars->nAreaIters ||
+         !Gia_ManHasMapping(Best) || !pPars->Area || Gia_ManBufNum(Best) ||
+         Best->vCiArrs || Best->vInArrs || Best->vCoReqs || Best->vOutReqs ||
+         (Best->pManTime && (Gia_ManRegNum(Best) || !Gia_ManIsNormalized(Best))) )
+        return Best;
+    for ( i = 0; i < nIters; ++i )
+    {
+        If3_Par_t Params = *pPars;
+        Gia_Man_t * New, * Choice = If3_Reexpress(Best, pPars->fVerbose, 0, 1);
+        float Delay;
+        int Keep;
+        if ( !Choice ) break;
+        Params.fSynthesis = 0;
+        Params.nRemapIters = 0;
+        Params.nCutsMax = 12;
+        Params.nFlowIters = Params.nAreaIters = 1;
+        Params.nExploreIters = 0;
+        Params.DelayTarget = CutTarget > 0 ? CutTarget : Limit;
+        New = If3_ManPerformMappingBase(Choice, &Params, 0);
+        if ( Choice != New ) Gia_ManStop(Choice);
+        if ( !New ) break;
+        Delay = Params.Delay;
+        if ( Gia_ManCiNum(New) != Gia_ManCiNum(Best) || Gia_ManCoNum(New) != Gia_ManCoNum(Best) ||
+             Gia_ManRegNum(New) != Gia_ManRegNum(Best) )
+            Delay = -1;
+        else if ( Best->pManTime )
+        {
+            New->pManTime = Best->pManTime;
+            Delay = Gie_ManLutBoxDelay(New);
+            New->pManTime = NULL;
+        }
+        Keep = Params.Area < pPars->Area && Delay >= 0 && (pPars->fArea || Delay <= Limit+IF3_EPSILON);
+        if ( pPars->fVerbose )
+            Abc_Print(1, "&if4: remap %d, %d -> %d LUTs, delay %.3f, %s.\n",
+                      i+1, pPars->Area, Params.Area, Delay, Keep ? "accepted" : "rejected");
+        if ( !Keep )
+        {
+            Gia_ManStop(New);
+            break;
+        }
+        If3_ManTransferMetadata(New, Best);
+        Gia_ManStop(Best);
+        Best = New;
+        Best->MappedDelay = (int)ceil(Delay);
+        pPars->Area = Params.Area;
+        pPars->Edge = Params.Edge;
+        pPars->Delay = Delay;
+    }
+    return Best;
+}
 
 ////////////////////////////////////////////////////////////////////////
 ///                       END OF FILE                                ///

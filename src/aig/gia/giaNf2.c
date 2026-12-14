@@ -32,6 +32,7 @@
 #include <float.h>
 #include <limits.h>
 #include "gia.h"
+#include "misc/vec/vecHsh.h"
 #include "map/amap/amap.h"
 #include "misc/st/st.h"
 #include "map/mio/mio.h"
@@ -221,6 +222,7 @@ static void Nf2_TemplateStop( Nf2_Man_t * p );
 static void Nf2_BankStart( Nf2_Man_t * p );
 static void Nf2_BankStop( Nf2_Man_t * p );
 static int Nf2_SharedAttach( Nf2_Man_t * p );
+static void Nf2_LibraryFlags( Nf2_Man_t * p, Vec_Int_t * Matches, Vec_Int_t * Flags );
 static void Nf2_SharedDetach( Nf2_Man_t * p );
 static void Nf2_StoDelete( Nf2_Man_t * p );
 /**Function*************************************************************
@@ -1179,6 +1181,9 @@ static void Nf2_ProgramBuild( Nf2_Man_t * p,Nf2_Template_t * T )
         {
             assert(Set[0]==1); T->fConstant=1; continue;
         }
+        // Only the match lists reached by a live template need filtering.
+        if ( !Vec_IntSize(Flags) && Vec_IntSize(Matches) )
+            Nf2_LibraryFlags(p, Matches, Flags);
         Vec_IntForEachEntryDouble(Matches,Gate,Config,j)
         {
             Nf2_Cfg_t Cfg=Nf2_Int2Cfg(Config);
@@ -1489,58 +1494,49 @@ static int Nf2_SharedValid( Nf2_Man_t * p, Nf2_Shared_t * S )
   SeeAlso     []
 
 ***********************************************************************/
-static void Nf2_LibraryDelayFlags( Nf2_Man_t * p )
+static void Nf2_LibraryDelayFlags( Nf2_Man_t * p, Vec_Int_t * Matches, Vec_Int_t * Flags )
 {
-    Vec_Int_t * Matches, * Flags;
     int * Delays, * Phases, * Memory;
-    int t, i, j, k, n, N, Max = 0, Gate, Strict;
+    int i, j, k, n, N = Vec_IntSize(Matches) / 2, Gate, Strict;
     unsigned Mask;
     Nf2_Cfg_t Cfg;
-    if ( p->InvDelayI <= 0 ) return;
-    Vec_WecForEachLevel(p->Data.vTt2Match, Matches, t)
-        Max = Abc_MaxInt(Max, Vec_IntSize(Matches) / 2);
-    if ( Max == 0 || Max > INT_MAX / 7 ) return;
-    Memory = ABC_ALLOC(int, 7 * Max);
-    Delays = Memory; Phases = Memory + 6 * Max;
-    Vec_WecForEachLevel(p->Data.vTt2Match, Matches, t)
+    if ( p->InvDelayI <= 0 || N < 2 || N > INT_MAX / 7 ) return;
+    Memory = ABC_ALLOC(int, 7 * N);
+    Delays = Memory; Phases = Memory + 6 * N;
+    for ( i = 0; i < N; i++ )
     {
-        N = Vec_IntSize(Matches) / 2;
-        Flags = Vec_WecEntry(p->Data.vMatchFlags, t);
-        for ( i = 0; i < N; i++ )
+        Gate = Vec_IntEntry(Matches, 2*i);
+        Cfg = Nf2_Int2Cfg(Vec_IntEntry(Matches, 2*i+1));
+        Phases[i] = Cfg.fCompl << 6;
+        Mask = 0;
+        for ( k = 0; k < (int)p->pCells[Gate].nFanins; k++ )
         {
-            Gate = Vec_IntEntry(Matches, 2*i);
-            Cfg = Nf2_Int2Cfg(Vec_IntEntry(Matches, 2*i+1));
-            Phases[i] = Cfg.fCompl << 6;
-            Mask = 0;
-            for ( k = 0; k < (int)p->pCells[Gate].nFanins; k++ )
-            {
-                int Var = Nf2_CfgVar(Cfg, k);
-                assert(Var < (int)p->pCells[Gate].nFanins && !(Mask & (1u << Var)));
-                Mask |= 1u << Var;
-                Delays[6*i+Var] = p->pCells[Gate].iDelays[k];
-                Phases[i] |= Nf2_CfgCompl(Cfg, k) << Var;
-            }
+            int Var = Nf2_CfgVar(Cfg, k);
+            assert(Var < (int)p->pCells[Gate].nFanins && !(Mask & (1u << Var)));
+            Mask |= 1u << Var;
+            Delays[6*i+Var] = p->pCells[Gate].iDelays[k];
+            Phases[i] |= Nf2_CfgCompl(Cfg, k) << Var;
         }
-        for ( i = 0; i < N; i++ )
+    }
+    for ( i = 0; i < N; i++ )
+    {
+        Gate = Vec_IntEntry(Matches, 2*i);
+        n = p->pCells[Gate].nFanins;
+        for ( j = 0; j < N; j++ )
         {
-            Gate = Vec_IntEntry(Matches, 2*i);
-            n = p->pCells[Gate].nFanins;
-            for ( j = 0; j < N; j++ )
+            if ( i == j || ((Phases[i] ^ Phases[j]) & 64) ||
+                 p->pCells[Vec_IntEntry(Matches, 2*j)].nFanins != (unsigned)n ) continue;
+            Strict = 0;
+            for ( k = 0; k < n; k++ )
             {
-                if ( i == j || ((Phases[i] ^ Phases[j]) & 64) ||
-                     p->pCells[Vec_IntEntry(Matches, 2*j)].nFanins != (unsigned)n ) continue;
-                Strict = 0;
-                for ( k = 0; k < n; k++ )
-                {
-                    long long Bound = (long long)Delays[6*j+k] +
-                        ((((Phases[j] ^ Phases[i]) >> k) & 1) ? p->InvDelayI : 0);
-                    if ( Bound > Delays[6*i+k] ) break;
-                    Strict |= Bound < Delays[6*i+k];
-                }
-                if ( k < n || (j > i && !Strict) ) continue;
-                Vec_IntWriteEntry(Flags, i, Vec_IntEntry(Flags, i) & 1);
-                break;
+                long long Bound = (long long)Delays[6*j+k] +
+                    ((((Phases[j] ^ Phases[i]) >> k) & 1) ? p->InvDelayI : 0);
+                if ( Bound > Delays[6*i+k] ) break;
+                Strict |= Bound < Delays[6*i+k];
             }
+            if ( k < n || (j > i && !Strict) ) continue;
+            Vec_IntWriteEntry(Flags, i, Vec_IntEntry(Flags, i) & 1);
+            break;
         }
     }
     ABC_FREE(Memory);
@@ -1558,41 +1554,36 @@ static void Nf2_LibraryDelayFlags( Nf2_Man_t * p )
   SeeAlso     []
 
 ***********************************************************************/
-static void Nf2_LibraryFlags( Nf2_Man_t * p )
+static void Nf2_LibraryFlags( Nf2_Man_t * p, Vec_Int_t * Matches, Vec_Int_t * Flags )
 {
-    int t,i,Size,Slot,Config,Old,Gate,*Bins,*Keys,k,Key; unsigned Hash;
-    Vec_Int_t * Matches, * Flags;
-    p->Data.vMatchFlags=Vec_WecStart(Vec_WecSize(p->Data.vTt2Match));
-    Vec_WecForEachLevel(p->Data.vTt2Match,Matches,t)
+    int i,Size,Slot,Config,Old,Gate,*Bins,*Keys,k,Key; unsigned Hash;
+    Vec_IntFill(Flags,Vec_IntSize(Matches)/2,3);
+    if ( Vec_IntSize(Matches) <= 2 ) return;
+    Size=16; while ( Size<Vec_IntSize(Matches) ) Size*=2;
+    Bins=ABC_CALLOC(int,Size);
+    Keys=ABC_ALLOC(int,Vec_IntSize(Matches)/2);
+    for ( i=0; i<Vec_IntSize(Matches)/2; i++ )
     {
-        Flags=Vec_WecEntry(p->Data.vMatchFlags,t);
-        Vec_IntFill(Flags,Vec_IntSize(Matches)/2,3);
-        if ( !Vec_IntSize(Matches) ) continue;
-        Size=16; while ( Size<Vec_IntSize(Matches) ) Size*=2;
-        Bins=ABC_CALLOC(int,Size);
-        Keys=ABC_ALLOC(int,Vec_IntSize(Matches)/2);
-        for ( i=0; i<Vec_IntSize(Matches)/2; i++ )
-        {
-            Nf2_Cfg_t Cfg=Nf2_Int2Cfg(Vec_IntEntry(Matches,2*i+1));
-            Gate=Vec_IntEntry(Matches,2*i); Key=Cfg.fCompl;
-            for ( k=0; k<(int)p->pCells[Gate].nFanins; k++ )
-                Key|=Nf2_CfgCompl(Cfg,k)<<(1+Nf2_CfgVar(Cfg,k));
-            Keys[i]=Key;
-        }
-        for ( i=0; i<Vec_IntSize(Matches)/2; i++ )
-        {
-            Gate=Vec_IntEntry(Matches,2*i); Config=Keys[i];
-            Hash=(unsigned)Config*12582917u; Slot=(Hash^(Hash>>16))&(Size-1);
-            while ( Bins[Slot] && Keys[Bins[Slot]-1]!=Config ) Slot=(Slot+1)&(Size-1);
-            if ( Bins[Slot] )
-            {
-                Old=Vec_IntEntry(Matches,2*(Bins[Slot]-1));
-                if ( p->pCells[Old].AreaF<=p->pCells[Gate].AreaF ) { Vec_IntWriteEntry(Flags,i,2); continue; }
-            }
-            Bins[Slot]=i+1;
-        }
-        ABC_FREE(Bins); ABC_FREE(Keys);
+        Nf2_Cfg_t Cfg=Nf2_Int2Cfg(Vec_IntEntry(Matches,2*i+1));
+        Gate=Vec_IntEntry(Matches,2*i); Key=Cfg.fCompl;
+        for ( k=0; k<(int)p->pCells[Gate].nFanins; k++ )
+            Key|=Nf2_CfgCompl(Cfg,k)<<(1+Nf2_CfgVar(Cfg,k));
+        Keys[i]=Key;
     }
+    for ( i=0; i<Vec_IntSize(Matches)/2; i++ )
+    {
+        Gate=Vec_IntEntry(Matches,2*i); Config=Keys[i];
+        Hash=(unsigned)Config*12582917u; Slot=(Hash^(Hash>>16))&(Size-1);
+        while ( Bins[Slot] && Keys[Bins[Slot]-1]!=Config ) Slot=(Slot+1)&(Size-1);
+        if ( Bins[Slot] )
+        {
+            Old=Vec_IntEntry(Matches,2*(Bins[Slot]-1));
+            if ( p->pCells[Old].AreaF<=p->pCells[Gate].AreaF ) { Vec_IntWriteEntry(Flags,i,2); continue; }
+        }
+        Bins[Slot]=i+1;
+    }
+    ABC_FREE(Bins); ABC_FREE(Keys);
+    Nf2_LibraryDelayFlags(p, Matches, Flags);
 }
 /**Function*************************************************************
 
@@ -1618,8 +1609,7 @@ static void Nf2_PrivateMatches( Nf2_Man_t * p )
         assert(Entry==i);
     }
     p->Data.vTt2Match=Vec_WecDup(p->Data.vTt2Match);
-    Nf2_LibraryFlags(p);
-    Nf2_LibraryDelayFlags(p);
+    p->Data.vMatchFlags = Vec_WecStart(Count);
 }
 /**Function*************************************************************
 
@@ -1685,6 +1675,412 @@ static void Nf2_SharedDetach( Nf2_Man_t * p )
     if ( p->pPars->fVerbose ) printf("Cached %d pattern banks and %d cut templates\n",p->Data.nBanks,p->Data.nTemplates);
     Nf2_SharedMove(&S->Man,p);
 }
+// Functional matching admits library gates even when their factored AIG
+// patterns differ from the cone. Keep a small frontier of nonmatching cuts
+// as well, since combining two of them can produce a useful gate.
+enum { NF4_MAX = 24, NF4_FUNCTIONAL = 2, NF4_PINS = 6 * NF4_MAX + 1 };
+typedef struct Nf4_Cut_t_
+{
+    word Truth;
+    int Leaves[6];
+    int n, Cost;
+    unsigned Sign;
+} Nf4_Cut_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Merges two cut supports and computes the phased AND function.]
+
+***********************************************************************/
+static inline int Nf4_Merge( Nf4_Cut_t * A, Nf4_Cut_t * B, int cA, int cB, int K, Nf4_Cut_t * R )
+{
+    int i = 0, j = 0, n = 0;
+    word a, b;
+    while ( i < A->n || j < B->n )
+    {
+        if ( n == K ) return 0;
+        if ( j == B->n || (i < A->n && A->Leaves[i] < B->Leaves[j]) )
+            R->Leaves[n++] = A->Leaves[i++];
+        else if ( i == A->n || B->Leaves[j] < A->Leaves[i] )
+            R->Leaves[n++] = B->Leaves[j++];
+        else
+            R->Leaves[n++] = A->Leaves[i++], j++;
+    }
+    a = Abc_Tt6Expand(A->Truth, A->Leaves, A->n, R->Leaves, n);
+    b = Abc_Tt6Expand(B->Truth, B->Leaves, B->n, R->Leaves, n);
+    R->Truth = (cA ? ~a : a) & (cB ? ~b : b);
+    R->Sign = A->Sign | B->Sign;
+    R->n = n < A->n+B->n || !A->n || !B->n ? Abc_Tt6MinBase(&R->Truth,R->Leaves,n) : n;
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Interns the pin assignments for a cut function.]
+
+  Description [Intern programs by function and local pin numbers. The same program works
+  at different physical nodes, even when the two AIG cones have different shapes.]
+
+***********************************************************************/
+static void Nf4_Bind( Nf2_Man_t * p, Vec_Int_t * Result, Nf2_Cut_t ** Cuts, int nCuts )
+{
+    int Map[7*NF2_CUT_MAX], Unique[6*NF2_CUT_MAX], n = 0, m = 0, i, k, j, Entry;
+    int Slot[2*NF4_PINS+1] = {0};
+    unsigned Hash = 0;
+    Nf2_Template_t * T;
+    assert(nCuts > 0);
+    for ( i = 0; i < nCuts; i++ )
+    {
+        Nf2_Cut_t * C = Cuts[i];
+        Map[m++] = Nf2_CutSetBoth(C->nLeaves,C->iFunc);
+        for ( k = 0; k < (int)C->nLeaves; k++ )
+        {
+            j = C->pLeaves[k];
+            assert( j > 0 && j <= 2*NF4_PINS );
+            if ( !Slot[j] ) { Unique[n++] = j; Slot[j] = n; }
+            Map[m++] = C->pLeaves[k] = Slot[j];
+        }
+    }
+    for ( i = 0; i < m; ++i ) Hash = (Hash ^ (unsigned)Map[i])*4256249u;
+    Hash = (Hash^(Hash>>16)) & (p->Data.nBankBins-1);
+    p->nBindQueries++;
+    for ( Entry = p->Data.pTemplateBins[Hash]; Entry; Entry = T->Next )
+    {
+        T = p->Data.pTemplates[Entry];
+        if ( T->Bank == -1 && T->nMap == m && !memcmp(T->Map,Map,m*sizeof(int)) ) break;
+    }
+    if ( Entry ) p->nBindHits++;
+    else
+    {
+        T = (Nf2_Template_t *)ABC_CALLOC(char,sizeof(Nf2_Template_t)+sizeof(int)*m);
+        T->Bank = -1;
+        T->nBindings = n;
+        T->nMap = m;
+        T->Handle = Nf2_ManSaveCuts(p,Cuts,nCuts);
+        memcpy(T->Map,Map,m*sizeof(int));
+        Nf2_ProgramBuild(p,T);
+        Entry = p->Data.nTemplates++;
+        if ( p->Data.nTemplates > p->Data.nTemplateCap )
+        {
+            p->Data.nTemplateCap *= 2;
+            p->Data.pTemplates = ABC_REALLOC(Nf2_Template_t *,p->Data.pTemplates,p->Data.nTemplateCap);
+        }
+        p->Data.pTemplates[Entry] = T;
+        T->Next = p->Data.pTemplateBins[Hash];
+        p->Data.pTemplateBins[Hash] = Entry;
+    }
+    Vec_IntPush(Result,Entry);
+    for ( i = 0; i < n; i++ ) Vec_IntPush(Result,Unique[i]);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Decodes a cut frontier using local pin numbers.]
+
+  Description [An input frontier is an ordered list of cuts on local, sorted net numbers.
+  Slot zero denotes the constant. The last slot denotes the node itself.
+  Frontier IDs and the interleaving of the two support lists uniquely specify
+  the result. No assumption about independence of the two supports is made.]
+
+***********************************************************************/
+static int Nf4_ReadFront( int * Data, int * Pins, Nf4_Cut_t * C )
+{
+    int n = Data[1], i, j;
+    C->n = Data[0] != 0;
+    C->Truth = C->n ? ABC_CONST(0xaaaaaaaaaaaaaaaa) : 0;
+    if ( C->n ) C->Leaves[0] = Pins[Data[0]-1];
+    Data += 2;
+    for ( i = 1; i <= n; i++ )
+    {
+        C[i].n = *Data++;
+        C[i].Truth = (unsigned)Data[0] | ((word)(unsigned)Data[1] << 32);
+        Data += 2;
+        for ( j = 0; j < C[i].n; j++ ) C[i].Leaves[j] = Pins[*Data++];
+    }
+    for ( i = 0; i <= n; i++ )
+    {
+        C[i].Sign = 0;
+        for ( j = 0; j < C[i].n; j++ )
+            C[i].Sign |= 1u << (C[i].Leaves[j] & 31);
+    }
+    return n;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks both phases of a repeated input in a cell match.]
+
+  Description [Match a selector or a parity through both phases of one signal. Keep
+  both physical pins in the cut, so the usual phase reference counts,
+  inverter costs and individual pin arrival checks all still apply.]
+
+***********************************************************************/
+static int Nf4_DualMatch( Nf2_Man_t * p, Nf4_Cut_t * C, Nf2_Cut_t * D )
+{
+    static const word X[4] = { ABC_CONST(0xAAAAAAAAAAAAAAAA), ABC_CONST(0xCCCCCCCCCCCCCCCC),
+                               ABC_CONST(0xF0F0F0F0F0F0F0F0), ABC_CONST(0xFF00FF00FF00FF00) };
+    int i, k, s, t, e, Phase, f;
+    word T, a, b;
+    if ( C->n < 2 || C->n > 3 ) return 0;
+    for ( i = 0; i < C->n; i++ )
+    for ( k = 0; k < C->n-1; k++ )
+    {
+        s = i;
+        t = (i+k+1)%C->n;
+        e = C->n == 2 ? t : 3-s-t;
+        a = (C->Truth ^ X[t]) & X[s];
+        b = (C->Truth ^ X[e]) & ~X[s];
+        if ( (a && a != X[s]) || (b && b != ~X[s]) ) continue;
+        T = (X[0] & (a ? ~X[1] : X[1])) | (~X[2] & (b ? ~X[3] : X[3]));
+        Phase = T & 1;
+        if ( Phase ) T = ~T;
+        f = *Vec_MemHashLookup(p->Data.vTtMem,&T);
+        if ( f < 0 || Nf2_ObjCutUseless(p,f) ) continue;
+        D->iFunc = Abc_Var2Lit(f,Phase);
+        D->nLeaves = 4;
+        D->pLeaves[0] = D->pLeaves[2] = C->Leaves[s];
+        D->pLeaves[1] = C->Leaves[t];
+        D->pLeaves[3] = C->Leaves[e];
+        return 1;
+    }
+    return 0;
+}
+
+
+/**Function*************************************************************
+
+  Synopsis    [Collects cell matches with repeated input pins.]
+
+  Description [A 5- or 6-pin match may implement a smaller cut when two of its
+  inputs are the same signal. The library already enumerates phases
+  and pin permutations. Equate the last variable with each earlier one,
+  then index the original match by the resulting normalized truth table.
+  Use the existing direct matches for functions already in the library.]
+
+***********************************************************************/
+static Vec_Wec_t * Nf4_RepeatedPinMatches( Nf2_Man_t * p )
+{
+    Vec_Wec_t * Dups = Vec_WecAlloc(1024);
+    Vec_Int_t * Matches;
+    int id, K = p->pPars->nLutSize;
+    if ( K < 5 ) return Dups;
+    Vec_WecForEachLevel( p->Data.vTt2Match, Matches, id )
+    {
+        word Truth;
+        int k, n;
+        if ( !Vec_IntSize(Matches) ) continue;
+        n = p->pCells[Vec_IntEntry(Matches,0)].nFanins;
+        if ( n < 5 || n > K ) continue;
+        Truth = *Vec_MemReadEntry(p->Data.vTtMem,id);
+        for ( k = 0; k < n-1; k++ )
+        {
+            word Result = (Abc_Tt6Cofactor0(Truth,n-1) & ~s_Truths6[k]) |
+                          (Abc_Tt6Cofactor1(Truth,n-1) &  s_Truths6[k]);
+            // Interchanging the two tied variables gives the same
+            // physical connections. Keep the first available orientation.
+            word Swap = Abc_Tt6SwapVars(Truth,k,n-1);
+            int f, z, Other = *Vec_MemHashLookup(p->Data.vTtMem,&Swap);
+            if ( Other >= 0 && Other < id && Vec_IntSize(Vec_WecEntry(p->Data.vTt2Match,Other)) ) continue;
+            for ( z = 0; z < n-1; z++ )
+                if ( !Abc_Tt6HasVar(Result,z) ) break;
+            if ( z != n-1 ) continue;
+            assert( !(Result & 1) );
+            f = Vec_MemHashInsert(p->Data.vTtMem,&Result);
+            if ( !Nf2_ObjCutUseless(p,f) ) continue;
+            Vec_WecPush(Dups,f,(id << 3) | k);
+        }
+    }
+    return Dups;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Computes the cut frontier for one pair of input patterns.]
+
+***********************************************************************/
+static int Nf4_Compile( Nf2_Man_t * p, Hsh_VecMan_t * Shapes, Vec_Int_t * Result,
+                         int * L, int * R, int * Code, int nPins, Vec_Wec_t * Dups )
+{
+    Nf4_Cut_t A[NF4_MAX+1], B[NF4_MAX+1], Out[NF4_MAX], C;
+    Nf2_Cut_t Set[NF2_CUT_MAX], * Ptrs[NF2_CUT_MAX];
+    int Used[2*NF4_PINS+1] = {0};
+    int Limit = Abc_MinInt(NF4_MAX,p->pPars->nCutNum), K = p->pPars->nLutSize;
+    int nA = Nf4_ReadFront(L,Code+2,A), nB = Nf4_ReadFront(R,Code+2+L[0],B);
+    int i, k, j, n = 0, m = 0, nUsed = 0;
+    Vec_Int_t Key = {0};
+    for ( i = 0; i <= nA; i++ )
+    for ( k = 0; k <= nB; k++ )
+    {
+        int f, Match;
+        word Truth;
+        // Disjoint signatures prove that no input can be merged.
+        if ( A[i].n + B[k].n > K && !(A[i].Sign & B[k].Sign) ) continue;
+        if ( !Nf4_Merge(A+i,B+k,Code[0]&1,Code[1]&1,K,&C) ) continue;
+        for ( j = 0; j < n; j++ )
+            if ( Out[j].n == C.n && Out[j].Truth == C.Truth && !memcmp(C.Leaves,Out[j].Leaves,C.n*sizeof(int)) ) break;
+        if ( j < n ) continue;
+        Truth = C.Truth & 1 ? ~C.Truth : C.Truth;
+        // All usable truths (including repeated-pin reductions) were
+        // indexed before this sweep. Unmatched cuts carry their truth in
+        // the frontier and never need a library entry.
+        f = *Vec_MemHashLookup(p->Data.vTtMem,&Truth);
+        Match = f >= 0 && !Nf2_ObjCutUseless(p,f);
+        C.Cost = 2*C.n + !Match;
+        if ( Match && (m < p->pPars->nCutNum || !C.n) )
+        {
+            if ( !C.n ) m = 0;
+            Ptrs[m] = Set+m;
+            Set[m].iFunc = Abc_Var2Lit(f,C.Truth&1);
+            Set[m].nLeaves = C.n;
+            memcpy(Set[m].pLeaves,C.Leaves,C.n*sizeof(int));
+            if ( !C.n ) { Out[0] = C; n = m = 1; goto finish; }
+            m++;
+        }
+        if ( K >= 4 && m < p->pPars->nCutNum && Nf4_DualMatch(p,&C,Set+m) )
+        {
+            Ptrs[m] = Set+m;
+            m++;
+        }
+        // Retain both physical pins for phase costing and arrival checks.
+        if ( C.n >= 4 && C.n < K && f >= 0 && f < Vec_WecSize(Dups) )
+        {
+            Vec_Int_t * Choices = Vec_WecEntry(Dups,f);
+            int q, Link;
+            Vec_IntForEachEntry(Choices,Link,q)
+            {
+                if ( m >= p->pPars->nCutNum || q >= 4 ) break;
+                Ptrs[m] = Set+m;
+                Set[m].iFunc = Abc_Var2Lit(Link>>3,C.Truth&1);
+                Set[m].nLeaves = C.n+1;
+                memcpy(Set[m].pLeaves,C.Leaves,C.n*sizeof(int));
+                Set[m].pLeaves[C.n] = C.Leaves[Link&7];
+                m++;
+            }
+        }
+        if ( n == Limit && Out[n-1].Cost <= C.Cost ) continue;
+        if ( n < Limit ) n++;
+        for ( j = n-1; j > 0 && Out[j-1].Cost > C.Cost; j-- ) Out[j] = Out[j-1];
+        Out[j] = C;
+    }
+finish:
+    // Result stores the output frontier index, then the program and its
+    // binding, followed by input slots needed by the next frontier.
+    Vec_IntPush(Result,0);
+    Nf4_Bind(p,Result,Ptrs,m);
+    for ( i = 0; i < n; i++ )
+        for ( k = 0; k < Out[i].n; k++ )
+            Used[Out[i].Leaves[k]] = 1;
+    for ( i = 1; i <= nPins; i++ )
+        if ( Used[i] )
+        {
+            Vec_IntPush(Result,i);
+            Used[i] = nUsed++;
+        }
+    Vec_IntPushTwo(&Key,nUsed+1,n);
+    for ( i = 0; i < n; i++ )
+    {
+        Vec_IntPush(&Key,Out[i].n);
+        Vec_IntPushTwo(&Key,(int)Out[i].Truth,(int)(Out[i].Truth>>32));
+        for ( k = 0; k < Out[i].n; k++ ) Vec_IntPush(&Key,Used[Out[i].Leaves[k]]);
+    }
+    i = Hsh_VecManAdd(Shapes,&Key);
+    ABC_FREE(Key.pArray);
+    return i;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Enumerates functional cuts and reuses repeated frontier pairs.]
+
+***********************************************************************/
+static void Nf4_FunctionalCuts( Nf2_Man_t * p )
+{
+    int Id, nObjs = Gia_ManObjNum(p->pGia);
+    Vec_Wec_t * Dups = Nf4_RepeatedPinMatches(p);
+    int * Front = ABC_CALLOC(int,nObjs), * Offset = ABC_CALLOC(int,nObjs);
+    Hsh_VecMan_t * Shapes = Hsh_VecManStart(1024), * Pairs = Hsh_VecManStart(1024);
+    Vec_Int_t Data = {0}, Slots = {0}, Nums = {0}, Code = {0};
+    Gia_Obj_t * Obj;
+    Vec_IntPushTwo(&Code,0,0);
+    Hsh_VecManAdd(Shapes,&Code);
+    Vec_IntWriteEntry(&Code,0,1);
+    Hsh_VecManAdd(Shapes,&Code);
+    Vec_IntPush(&Nums,0);
+    Gia_ManForEachCi(p->pGia,Obj,Id)
+    {
+        int Ci = Gia_ObjId(p->pGia,Obj);
+        Front[Ci] = 1;
+        Offset[Ci] = Vec_IntSize(&Nums);
+        Vec_IntPush(&Nums,Ci);
+    }
+    // The unnormalized traversal interleaves box CO/CI groups with
+    // the ordinary ANDs. Seed their arrival times before matching any
+    // dependent cuts, as in Nf2_ManComputeCuts.
+    if ( p->pManTim ) Tim_ManIncrementTravId(p->pManTim);
+    Gia_ManForEachObjWithBoxes(p->pGia,Obj,Id)
+    {
+        if ( Gia_ObjIsCo(Obj) )
+        {
+            int Arr = Nf2_ObjMatchD(p,Gia_ObjFaninId0(Obj,Id),Gia_ObjFaninC0(Obj))->D;
+            Tim_ManSetCoArrival(p->pManTim,Gia_ObjCioId(Obj),Arr);
+            continue;
+        }
+        if ( Gia_ObjIsCi(Obj) )
+        {
+            Nf2_ObjPrepareCi(p,Id,Tim_ManGetCiArrival(p->pManTim,Gia_ObjCioId(Obj)));
+            continue;
+        }
+        int a = Gia_ObjFaninId0(Obj,Id), b = Gia_ObjFaninId1(Obj,Id);
+        int * L = Hsh_VecReadArray(Shapes,Front[a]), * R = Hsh_VecReadArray(Shapes,Front[b]);
+        int * A = Nums.pArray+Offset[a], * B = Nums.pArray+Offset[b];
+        int Pins[2*NF4_PINS+1], n = 0, i = 0, j = 0, h, * D, Entry;
+        Nf2_Template_t * T;
+        Vec_IntFill(&Code,2+L[0]+R[0],0);
+        Code.pArray[0] = 2*Front[a]+Gia_ObjFaninC0(Obj);
+        Code.pArray[1] = 2*Front[b]+Gia_ObjFaninC1(Obj);
+        while ( i < L[0] || j < R[0] )
+        {
+            int v = j == R[0] || (i < L[0] && A[i] < B[j]) ? A[i] : B[j];
+            Pins[++n] = v;
+            if ( i < L[0] && A[i] == v ) Code.pArray[2+i++] = n;
+            if ( j < R[0] && B[j] == v ) Code.pArray[2+L[0]+j++] = n;
+        }
+        h = Hsh_VecManAdd(Pairs,&Code);
+        if ( h == Vec_IntSize(&Slots) )
+        {
+            int Start = Vec_IntSize(&Data);
+            int Class = Nf4_Compile(p,Shapes,&Data,L,R,Code.pArray,n,Dups);
+            Vec_IntWriteEntry(&Data,Start,Class);
+            Vec_IntPush(&Slots,Start);
+        }
+        D = Data.pArray+Vec_IntEntry(&Slots,h);
+        Front[Id] = *D++;
+        Entry = p->pNodeTemplates[Id] = *D++;
+        T = p->Data.pTemplates[Entry];
+        p->pBindOffsets[Id] = Vec_IntSize(&p->vBindings);
+        Vec_IntPush(&p->vBindings,0);
+        for ( i = 0; i < T->nBindings; i++ ) Vec_IntPush(&p->vBindings,Pins[*D++]);
+        Offset[Id] = Vec_IntSize(&Nums);
+        for ( i = Hsh_VecReadArray(Shapes,Front[Id])[0]-1; i > 0; --i ) Vec_IntPush(&Nums,Pins[*D++]);
+        Vec_IntPush(&Nums,Id);
+        *Vec_IntEntryP(&p->vCutSets,Id) = T->Handle;
+        p->nCutsTotal += *Nf2_ManCutSet(p,T->Handle);
+        Nf2_ManCutMatch(p,Id);
+    }
+    if ( p->pPars->fVerbose )
+        Abc_Print(1, "&nf4: %d frontier shapes, %d distinct merges for %d ANDs\n",
+            Vec_IntSize(Shapes->vMap),Vec_IntSize(&Slots),Gia_ManAndNum(p->pGia));
+    Vec_WecFree(Dups);
+    Hsh_VecManStop(Shapes);
+    Hsh_VecManStop(Pairs);
+    ABC_FREE(Front);
+    ABC_FREE(Offset);
+    ABC_FREE(Nums.pArray);
+    ABC_FREE(Slots.pArray);
+    ABC_FREE(Code.pArray);
+    ABC_FREE(Data.pArray);
+}
+
 /**Function*************************************************************
 
   Synopsis    [Builds a node cut template and computes its initial matches.]
@@ -3557,7 +3953,11 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
             Nf2_ObjPrepareCi( p, Id, Scl_Flt2Int(p->pGia->vInArrs ? Vec_FltEntry(p->pGia->vInArrs, i) : 0.0) );
     }
     if ( Gia_ManHasChoices(pGia) ) Gia_ManSetPhase(pGia);
-    Nf2_ManComputeCuts( p );
+    if ( fAdaptive == NF4_FUNCTIONAL && !Gia_ManHasChoices(pGia) && !Gia_ManXorNum(pGia) &&
+         !Gia_ManBufNum(pGia) && !pGia->fGiaSimple )
+        Nf4_FunctionalCuts(p);
+    else
+        Nf2_ManComputeCuts( p );
     if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto cleanup;
     // Child binding programs are needed only while importing the choices.
     ABC_FREE( p->pChoiceOffsets );
@@ -3579,8 +3979,8 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
             SavedPars = *pPars;
         }
         // The area-oriented caller permits early termination after two weak
-        // rounds. Ordinary NF2 retains its requested iteration schedule.
-        if ( fAdaptive )
+        // rounds. NF2 and NF4 retain their requested iteration schedules.
+        if ( fAdaptive && fAdaptive != NF4_FUNCTIONAL )
         {
             Stable = p->Iter && pPars->MapAreaF > 0.998f * OldArea ? Stable+1 : 0;
             OldArea = pPars->MapAreaF;
@@ -3600,7 +4000,7 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
         Nf2_ManUpdateStats( p );
         Nf2_ManPrintStats( p, "Ela  " );
         if ( Deadline ) LastEla = Abc_ClockHr()-StartEla;
-        if ( fAdaptive )
+        if ( fAdaptive && fAdaptive != NF4_FUNCTIONAL )
         {
             Stable = pPars->MapAreaF > 0.9995f * OldArea ? Stable+1 : 0;
             OldArea = pPars->MapAreaF;
@@ -3716,10 +4116,21 @@ static Gia_Man_t * Nf2_ManPerformMappingWithLibInt( Gia_Man_t * p, Jf_Par_t * pP
     }
     if ( p->pManTime && Tim_ManBoxNum((Tim_Man_t*)p->pManTime) && Gia_ManIsNormalized(p) )
     {
+        // A normalized sequential XAIG stores register outputs last.
+        // TIM expects them immediately before the first box output.
+        if ( Gia_ManRegNum(p) )
+        {
+            p = Gia_ManDupUnshuffleInputs(pOrig);
+            Gia_ManTransferTiming(p, pOrig);
+        }
         pNew = Gia_ManDupUnnormalize( p );
         if ( pNew == NULL )
+        {
+            if ( p != pOrig ) { Gia_ManTransferTiming(pOrig,p); Gia_ManStop(p); }
             return NULL;
+        }
         Gia_ManTransferTiming( pNew, p );
+        if ( p != pOrig ) Gia_ManStop(p);
         p = pNew;
         // mapping
         pNew = Nf2_ManPerformMappingInt( p, pPars, pMio, pAmap, fAdaptive, Deadline, NULL );
@@ -3788,6 +4199,17 @@ Gia_Man_t * Nf2_ManPerformMappingArea( Gia_Man_t * pGia, Jf_Par_t * pPars )
 {
     return Nf2_ManPerformMappingWithLibInt( pGia, pPars,
         (Mio_Library_t *)Abc_FrameReadLibGen(), (Amap_Lib_t *)Abc_FrameReadLibGen2(), 1, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps functional cuts using the standard-cell library.]
+
+***********************************************************************/
+Gia_Man_t * Nf4_ManMatch( Gia_Man_t * pGia, Jf_Par_t * pPars )
+{
+    return Nf2_ManPerformMappingWithLibInt( pGia, pPars,
+        (Mio_Library_t *)Abc_FrameReadLibGen(), (Amap_Lib_t *)Abc_FrameReadLibGen2(), NF4_FUNCTIONAL, 0 );
 }
 
 /**Function*************************************************************

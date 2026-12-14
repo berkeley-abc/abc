@@ -19,6 +19,7 @@
 ***********************************************************************/
 
 #include "gia.h"
+#include "giaEdit.h"
 #include "opt/sfm/sfm.h"
 #include "misc/tim/tim.h"
 #include "misc/util/utilTruth.h"
@@ -32,6 +33,44 @@ ABC_NAMESPACE_IMPL_START
 ////////////////////////////////////////////////////////////////////////
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
+
+// Only small white boxes contribute Boolean relations to the SAT window.
+// Wider boxes have independent outputs and observable inputs, exactly like
+// black boxes. Do not change the type or timing table of the original box.
+#define GIA_MFS_BOX_MAX 15
+
+/**Function*************************************************************
+
+  Synopsis    [Identifies boxes whose internal logic is excluded from MFS.]
+
+***********************************************************************/
+static int Gia_MfsOpaque( Gia_Man_t * p, int i )
+{
+    Tim_Man_t * t = (Tim_Man_t *)p->pManTime;
+    return !p->pAigExtra || Tim_ManBoxIsBlack(t,i) ||
+           Tim_ManBoxInputNum(t,i) > GIA_MFS_BOX_MAX;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Counts opaque pins and returns the largest visible box support.]
+
+***********************************************************************/
+static int Gia_MfsCountPins( Gia_Man_t * p, int * pIns, int * pOuts )
+{
+    Tim_Man_t * t = (Tim_Man_t *)p->pManTime;
+    int i, nVars = 0;
+    *pIns = *pOuts = 0;
+    for ( i = 0; i < Gia_ManBoxNum(p); ++i )
+        if ( Gia_MfsOpaque(p,i) )
+        {
+            *pIns += Tim_ManBoxInputNum(t,i);
+            *pOuts += Tim_ManBoxOutputNum(t,i);
+        }
+        else
+            nVars = Abc_MaxInt(nVars, Tim_ManBoxInputNum(t,i));
+    return nVars;
+}
 
 /**Function*************************************************************
 
@@ -55,6 +94,7 @@ Sfm_Ntk_t * Gia_ManExtractMfs( Gia_Man_t * p )
         ABC_CONST(0xFFFFFFFF00000000)
     };
     Gia_Obj_t * pObj, * pObjExtra;
+    Sfm_Ntk_t * pNtk;
     Vec_Wec_t * vFanins; // mfs data
     Vec_Str_t * vFixed;  // mfs data 
     Vec_Str_t * vEmpty;  // mfs data
@@ -70,10 +110,9 @@ Sfm_Ntk_t * Gia_ManExtractMfs( Gia_Man_t * p )
     int i, j, k, curCi, curCo, nBoxIns, nBoxOuts, w, nWords;
     int Id, iFan, nMfsVars, nBbIns = 0, nBbOuts = 0, Counter = 0;
     int nLutSizeMax = Gia_ManLutSizeMax( p );
+    int nBoxVars = Gia_MfsCountPins( p, &nBbIns, &nBbOuts );
     nLutSizeMax = Abc_MaxInt( nLutSizeMax, 6 );
     assert( nLutSizeMax < 16 );
-    //assert( !p->pAigExtra || Gia_ManPiNum(p->pAigExtra) <= 6 );
-    if ( pManTime ) Tim_ManBlackBoxIoNum( pManTime, &nBbIns, &nBbOuts );
     // skip PIs due to box outputs
     Counter += nBbOuts;
     // prepare storage
@@ -148,11 +187,11 @@ Sfm_Ntk_t * Gia_ManExtractMfs( Gia_Man_t * p )
     Counter += nBbIns;
     assert( Counter == nMfsVars );
     // add functions of the boxes
-    if ( p->pAigExtra )
+    if ( nBoxes )
     {
         int iBbIn = 0, iBbOut = 0;
-        assert( Gia_ManCiNum(p->pAigExtra) < 16 );
-        Gia_ObjComputeTruthTableStart( p->pAigExtra, Gia_ManCiNum(p->pAigExtra) );
+        if ( nBoxVars )
+            Gia_ObjComputeTruthTableStart( p->pAigExtra, nBoxVars );
         curCi = nRealPis;
         curCo = 0;
         for ( k = 0; k < nBoxes; k++ )
@@ -160,7 +199,7 @@ Sfm_Ntk_t * Gia_ManExtractMfs( Gia_Man_t * p )
             nBoxIns = Tim_ManBoxInputNum( pManTime, k );
             nBoxOuts = Tim_ManBoxOutputNum( pManTime, k );
             // iterate through box outputs
-            if ( !Tim_ManBoxIsBlack(pManTime, k) ) //&& Tim_ManBoxInputNum(pManTime, k) <= 6 )
+            if ( !Gia_MfsOpaque(p, k) )
             {
                 // collect truth table leaves
                 Vec_IntClear( vLeaves );
@@ -183,39 +222,29 @@ Sfm_Ntk_t * Gia_ManExtractMfs( Gia_Man_t * p )
                     Vec_StrWriteEntry( vFixed, Counter, (char)1 );
                     // box output in the extra manager
                     pObjExtra = Gia_ManCo( p->pAigExtra, curCi - nRealPis + j );
-                    // compute truth table
-                    pTruth = NULL;
-                    if ( Gia_ObjFaninId0p(p->pAigExtra, pObjExtra) == 0 )
+                    // Use a private copy. A constant or a direct CI can be a
+                    // multi-word truth table, and the elementary tables are shared.
                     {
-                        uTruth = 0;
-                        uTruth = Gia_ObjFaninC0(pObjExtra) ? ~uTruth : uTruth;
-                        pTruth = &uTruth;
-                    }
-                    else if ( Gia_ObjIsCi(Gia_ObjFanin0(pObjExtra)) )
-                    {
-                        uTruth = uTruths6[Gia_ObjCioId(Gia_ObjFanin0(pObjExtra))];
-                        uTruth = Gia_ObjFaninC0(pObjExtra) ? ~uTruth : uTruth;
-                        pTruth = &uTruth;
-                    }
-                    else
-                    {
-                        pTruth = Gia_ObjComputeTruthTableCut( p->pAigExtra, Gia_ObjFanin0(pObjExtra), vLeaves );
-                        if ( Gia_ObjFaninC0(pObjExtra) )
-                            Abc_TtNot( pTruth, Abc_Truth6WordNum(Vec_IntSize(vLeaves)) );
-                    }
-                    //uTruth = Gia_ObjFaninC0(pObjExtra) ? ~uTruth : uTruth;
-                    //Dau_DsdPrintFromTruth( &uTruth, Vec_IntSize(vArray) );
-                    //nVars = Abc_Tt6MinBase( &uTruth, Vec_IntArray(vArray), Vec_IntSize(vArray) );
-                    nVars = Abc_TtMinBase( pTruth, Vec_IntArray(vArray), Vec_IntSize(vArray), Vec_IntSize(vLeaves) );
-                    Vec_IntShrink( vArray, nVars );
-                    if ( nVars <= 6 )
-                        Vec_WrdWriteEntry( vTruths, Counter, pTruth[0] );
-                    else
-                    {
-                        int w, nWords = Abc_Truth6WordNum( nVars );
-                        Vec_IntWriteEntry( vStarts, Counter, Vec_WrdSize(vTruths2) );
-                        for ( w = 0; w < nWords; w++ )
-                            Vec_WrdPush( vTruths2, pTruth[w] );
+                        word Truth[1 << (GIA_MFS_BOX_MAX - 6)];
+                        if ( !nBoxIns )
+                            Truth[0] = Gia_ObjFaninC0(pObjExtra) ? ~(word)0 : 0;
+                        else
+                        {
+                            pTruth = Gia_ObjComputeTruthTableCut( p->pAigExtra, Gia_ObjFanin0(pObjExtra), vLeaves );
+                            Abc_TtCopy( Truth, pTruth, Abc_Truth6WordNum(nBoxIns), Gia_ObjFaninC0(pObjExtra) );
+                        }
+                        pTruth = Truth;
+                        nVars = Abc_TtMinBase( pTruth, Vec_IntArray(vArray), Vec_IntSize(vArray), Vec_IntSize(vLeaves) );
+                        Vec_IntShrink( vArray, nVars );
+                        if ( nVars <= 6 )
+                            Vec_WrdWriteEntry( vTruths, Counter, pTruth[0] );
+                        else
+                        {
+                            int w, nWords = Abc_Truth6WordNum( nVars );
+                            Vec_IntWriteEntry( vStarts, Counter, Vec_WrdSize(vTruths2) );
+                            for ( w = 0; w < nWords; w++ )
+                                Vec_WrdPush( vTruths2, pTruth[w] );
+                        }
                     }
                 }
             }
@@ -258,17 +287,46 @@ Sfm_Ntk_t * Gia_ManExtractMfs( Gia_Man_t * p )
             curCi += nBoxOuts;
         }
         curCo += nRealPos;
-        Gia_ObjComputeTruthTableStop( p->pAigExtra );
+        if ( nBoxVars ) Gia_ObjComputeTruthTableStop( p->pAigExtra );
         // verify counts
         assert( curCi == Gia_ManCiNum(p) );
         assert( curCo == Gia_ManCoNum(p) );
-        assert( curCi - nRealPis == Gia_ManCoNum(p->pAigExtra) );
+        assert( !p->pAigExtra || curCi - nRealPis == Gia_ManCoNum(p->pAigExtra) );
         assert( iBbIn  == nBbIns );
         assert( iBbOut == nBbOuts );
     }
     // finalize 
     Vec_IntFree( vLeaves );
-    return Sfm_NtkConstruct( vFanins, nBbOuts + nRealPis, nRealPos + nBbIns, vFixed, vEmpty, vTruths, vStarts, vTruths2 );
+    pNtk = Sfm_NtkConstruct( vFanins, nBbOuts + nRealPis, nRealPos + nBbIns, vFixed, vEmpty, vTruths, vStarts, vTruths2 );
+    if ( Gia_ManBoxNum(p) )
+    {
+        Tim_Man_t * pTim = (Tim_Man_t *)p->pManTime;
+        int i, k, Id;
+        for ( i = 0; i < Tim_ManBoxNum(pTim); i++ )
+        {
+            for ( k = 0; k < Tim_ManBoxInputNum(pTim, i); k++ )
+            {
+                Id = Gia_ObjId( p, Gia_ManCo(p, Tim_ManBoxInputFirst(pTim, i) + k) );
+                Sfm_NtkSetBoxPin( pNtk, Gia_ObjCopyArray(p, Id), i + 1 );
+            }
+            for ( k = 0; k < Tim_ManBoxOutputNum(pTim, i); k++ )
+            {
+                int iMfs;
+                Id = Gia_ObjId( p, Gia_ManCi(p, Tim_ManBoxOutputFirst(pTim, i) + k) );
+                iMfs = Gia_ObjCopyArray( p, Id );
+                Sfm_NtkSetBoxPin( pNtk, iMfs, -i - 1 );
+                if ( Gia_MfsOpaque(p, i) )
+                {
+                    // Black-box outputs also have independent SAT inputs.
+                    // Selecting those directly must obey the same order.
+                    Vec_Int_t * vFanins = Sfm_NodeReadFanins( pNtk, iMfs );
+                    assert( Vec_IntSize(vFanins) == 1 );
+                    Sfm_NtkSetBoxPin( pNtk, Vec_IntEntry(vFanins, 0), -i - 1 );
+                }
+            }
+        }
+    }
+    return pNtk;
 }
 
 /**Function*************************************************************
@@ -300,17 +358,15 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
     Vec_Int_t * vArray, * vLeaves;
     Vec_Int_t * vMapping, * vMapping2;
     Vec_Int_t * vCoDrivers;
-    Vec_Int_t * vPiBoxes = NULL;
-    Vec_Int_t * vBbCiMap = NULL;
     Vec_Int_t * vBbOutLit = NULL;
-    int nBbIns = 0, nBbOuts = 0;
-    if ( pManTime ) Tim_ManBlackBoxIoNum( pManTime, &nBbIns, &nBbOuts );
+    int nBbIns, nBbOuts, iBbOut = 0;
+    Gia_MfsCountPins( p, &nBbIns, &nBbOuts );
     nMfsNodes = 1 + Gia_ManCiNum(p) + Gia_ManLutNum(p) + Gia_ManCoNum(p) + nBbIns + nBbOuts;
     vMfs2Gia  = Vec_IntStartFull( nMfsNodes );
     vMfs2Old  = Vec_IntStartFull( nMfsNodes );
     vGroupMap = Vec_IntStartFull( nMfsNodes );
     Gia_ManForEachObj( p, pObj, i )
-        if ( Gia_ObjCopyArray(p, i) > 0 )
+        if ( Gia_ObjCopyArray(p, i) >= 0 )
             Vec_IntWriteEntry( vMfs2Old, Gia_ObjCopyArray(p, i), i );
     // collect nodes
     curCi = nRealPis;
@@ -324,7 +380,7 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
         {
             pObj = Gia_ManCo( p, curCo + k );
             iMfsId = Gia_ObjCopyArray( p, Gia_ObjId(p, pObj) );
-            assert( iMfsId > 0 );
+            assert( iMfsId >= 0 );
             Vec_IntPush( vArray, iMfsId );
             Vec_IntWriteEntry( vGroupMap, iMfsId, Abc_Var2Lit(i,0) );
         }
@@ -332,7 +388,7 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
         {
             pObj = Gia_ManCi( p, curCi + k );
             iMfsId = Gia_ObjCopyArray( p, Gia_ObjId(p, pObj) );
-            assert( iMfsId > 0 );
+            assert( iMfsId >= 0 );
             Vec_IntPush( vArray, iMfsId );
             Vec_IntWriteEntry( vGroupMap, iMfsId, Abc_Var2Lit(i,1) );
         }
@@ -343,43 +399,19 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
     assert( curCi == Gia_ManCiNum(p) );
     assert( curCo == Gia_ManCoNum(p) );
 
-    // collect nodes in the given order
-    if ( nBbOuts > 0 )
-    {
-        int iBbOut = 0;
-        vPiBoxes = Vec_IntStartFull( nBbOuts + nRealPis );
-        vBbCiMap = Vec_IntStartFull( Gia_ManCiNum(p) );
-        vBbOutLit = Vec_IntStartFull( nBbOuts );
-        curCi = nRealPis;
-        curCo = 0;
-        for ( i = 0; i < nBoxes; i++ )
-        {
-            nBoxIns = Tim_ManBoxInputNum( pManTime, i );
-            nBoxOuts = Tim_ManBoxOutputNum( pManTime, i );
-            if ( Tim_ManBoxIsBlack(pManTime, i) )
-                for ( k = 0; k < nBoxOuts; k++ )
-                {
-                    assert( iBbOut < nBbOuts );
-                    Vec_IntWriteEntry( vPiBoxes, iBbOut, i );
-                    Vec_IntWriteEntry( vBbCiMap, curCi + k, iBbOut );
-                    iBbOut++;
-                }
-            curCo += nBoxIns;
-            curCi += nBoxOuts;
-        }
-        curCo += nRealPos;
-        assert( curCi == Gia_ManCiNum(p) );
-        assert( curCo == Gia_ManCoNum(p) );
-        assert( iBbOut == nBbOuts );
-    }
-    vBoxesLeft = Vec_IntAlloc( nBoxes );
-    vMfsTopo = Sfm_NtkDfs( pNtk, vGroups, vGroupMap, vBoxesLeft, fAllBoxes, vPiBoxes );
-    Vec_IntUniqify( vBoxesLeft ); // reduce to sorted unique indices expected by the timing manager
+    // Opaque terminals and the register groups at the end of the box
+    // list must survive even if unobserved. Other white boxes follow -b.
     vBoxKeep = Vec_IntStart( nBoxes );
+    for ( i = 0; i < nBoxes; ++i )
+        if ( Gia_MfsOpaque(p,i) || i >= Gia_ManNonRegBoxNum(p) )
+            Vec_IntWriteEntry( vBoxKeep, i, 1 );
+    if ( nBbOuts ) vBbOutLit = Vec_IntStartFull( nBbOuts );
+    vBoxesLeft = Vec_IntAlloc( nBoxes );
+    vMfsTopo = Sfm_NtkDfsKeep( pNtk, vGroups, vGroupMap, vBoxesLeft, fAllBoxes, NULL, vBoxKeep );
+    Vec_IntUniqify( vBoxesLeft ); // reduce to sorted unique indices expected by the timing manager
     Vec_IntForEachEntry( vBoxesLeft, iBox, i )
         Vec_IntWriteEntry( vBoxKeep, iBox, 1 );
     assert( Vec_IntSize(vBoxesLeft) <= nBoxes );
-    assert( Vec_IntSize(vMfsTopo) > 0 );
 
     // start new GIA
     pNew = Gia_ManStart( Gia_ManObjNum(p) );
@@ -401,19 +433,17 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
     {
         int iCiId = Gia_ObjId( p, pObj );
         int iBox = pManTime ? Tim_ManBoxForCi( pManTime, Gia_ObjCioId(pObj) ) : -1;
-        int iBbOut = vBbCiMap ? Vec_IntEntry(vBbCiMap, i) : -1;
         if ( iBox >= 0 && !Vec_IntEntry(vBoxKeep, iBox) )
         {
             Vec_IntWriteEntry( vMfs2Gia, Gia_ObjCopyArray(p, iCiId), -1 );
-            if ( iBbOut >= 0 && vBbOutLit )
-                Vec_IntWriteEntry( vBbOutLit, iBbOut, -1 );
             continue;
         }
         iLitNew = Gia_ManAppendCi(pNew);
         Vec_IntWriteEntry( vMfs2Gia, Gia_ObjCopyArray(p, iCiId), iLitNew );
-        if ( iBbOut >= 0 && vBbOutLit )
-            Vec_IntWriteEntry( vBbOutLit, iBbOut, iLitNew );
+        if ( nBbOuts && iBox >= 0 && Gia_MfsOpaque(p, iBox) )
+            Vec_IntWriteEntry( vBbOutLit, iBbOut++, iLitNew );
     }
+    assert( iBbOut == nBbOuts );
     // map internal nodes
     vLeaves = Vec_IntAlloc( 6 );
     vCover = Vec_IntAlloc( 1 << 16 );
@@ -520,19 +550,26 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
     assert( pNew->vMapping == NULL );
     pNew->vMapping = vMapping;
 
-    // create new timing manager and extra AIG
-    if ( pManTime )
-        pNew->pManTime = Gia_ManUpdateTimMan2( p, vBoxesLeft, 0 );
-    // update extra STG
-    if ( p->pAigExtra )
-        pNew->pAigExtra = Gia_ManUpdateExtraAig2( p->pManTime, p->pAigExtra, vBoxesLeft );
-    // duplicated flops
-    if ( p->vRegClasses )
-        pNew->vRegClasses = Vec_IntDup( p->vRegClasses );
-    // duplicated initial state
-    if ( p->vRegInits )
-        pNew->vRegInits = Vec_IntDup( p->vRegInits );
-    pNew->nAnd2Delay = p->nAnd2Delay;
+    // Keeping every box preserves copy indices, holes and timing verbatim.
+    if ( nBoxes && Vec_IntSize(vBoxesLeft) == nBoxes )
+        Gie_ManDupMetadata( pNew, p );
+    else
+    {
+        // create new timing manager and extra AIG
+        if ( pManTime )
+            pNew->pManTime = Gia_ManUpdateTimMan2( p, vBoxesLeft, 0 );
+        // update extra STG
+        if ( p->pAigExtra )
+            pNew->pAigExtra = Gia_ManUpdateExtraAig2( p->pManTime, p->pAigExtra, vBoxesLeft );
+        // duplicated flops
+        if ( p->vRegClasses )
+            pNew->vRegClasses = Vec_IntDup( p->vRegClasses );
+        // duplicated initial state
+        if ( p->vRegInits )
+            pNew->vRegInits = Vec_IntDup( p->vRegInits );
+        pNew->nAnd2Delay = p->nAnd2Delay;
+
+    }
 
     // cleanup
     Vec_WecFree( vGroups );
@@ -543,8 +580,6 @@ Gia_Man_t * Gia_ManInsertMfs( Gia_Man_t * p, Sfm_Ntk_t * pNtk, int fAllBoxes )
     Vec_IntFree( vBoxesLeft );
     Vec_IntFree( vBoxKeep );
     Vec_IntFree( vCoDrivers );
-    Vec_IntFreeP( &vPiBoxes );
-    Vec_IntFreeP( &vBbCiMap );
     Vec_IntFreeP( &vBbOutLit );
     return pNew;
 }
@@ -567,16 +602,6 @@ Gia_Man_t * Gia_ManPerformMfsTimed( Gia_Man_t * p, Sfm_Par_t * pPars, abctime De
     int nFaninMax, nNodes = 0;
     assert( Gia_ManRegNum(p) == 0 );
     assert( p->vMapping != NULL );
-    if ( Gia_ManBoxNum(p) && p->pAigExtra == NULL )
-    {
-        Abc_Print( 1, "Timing manager is given but there is no GIA of boxes.\n" );
-        return NULL;
-    }
-    if ( p->pManTime != NULL && p->pAigExtra != NULL && Gia_ManCiNum(p->pAigExtra) > 15 )
-    {
-        Abc_Print( 1, "Currently \"&mfs\" cannot process the network containing white-boxes with more than 15 inputs.\n" );
-        return NULL;
-    }
     // count fanouts
     nFaninMax = Gia_ManLutSizeMax( p );
     if ( nFaninMax > 15 )
@@ -586,40 +611,12 @@ Gia_Man_t * Gia_ManPerformMfsTimed( Gia_Man_t * p, Sfm_Par_t * pPars, abctime De
     }
     // collect information
     pNtk = Gia_ManExtractMfs( p );
-    if ( pPars->fBoxOrder && Gia_ManBoxNum(p) )
-    {
-        Tim_Man_t * pTim = (Tim_Man_t *)p->pManTime;
-        int i, k, Id;
-        for ( i = 0; i < Tim_ManBoxNum(pTim); i++ )
-        {
-            for ( k = 0; k < Tim_ManBoxInputNum(pTim, i); k++ )
-            {
-                Id = Gia_ObjId( p, Gia_ManCo(p, Tim_ManBoxInputFirst(pTim, i) + k) );
-                Sfm_NtkSetBoxPin( pNtk, Gia_ObjCopyArray(p, Id), i + 1 );
-            }
-            for ( k = 0; k < Tim_ManBoxOutputNum(pTim, i); k++ )
-            {
-                int iMfs;
-                Id = Gia_ObjId( p, Gia_ManCi(p, Tim_ManBoxOutputFirst(pTim, i) + k) );
-                iMfs = Gia_ObjCopyArray( p, Id );
-                Sfm_NtkSetBoxPin( pNtk, iMfs, -i - 1 );
-                if ( Tim_ManBoxIsBlack(pTim, i) )
-                {
-                    // Black-box outputs also have independent SAT inputs.
-                    // Selecting those directly must obey the same order.
-                    Vec_Int_t * vFanins = Sfm_NodeReadFanins( pNtk, iMfs );
-                    assert( Vec_IntSize(vFanins) == 1 );
-                    Sfm_NtkSetBoxPin( pNtk, Vec_IntEntry(vFanins, 0), -i - 1 );
-                }
-            }
-        }
-    }
     // perform optimization
     nNodes = Sfm_NtkPerformTimed( pNtk, pPars, Deadline );
     if ( nNodes == 0 )
     {
         if ( p->pManTime )
-        Abc_Print( 1, "The network is not changed by \"&mfs\".\n" );
+            Abc_Print( 1, "The network is not changed by \"&mfs\".\n" );
         pNew = Gia_ManDup( p );
         pNew->vMapping = Vec_IntDup( p->vMapping );
         Gia_ManTransferTiming( pNew, p );

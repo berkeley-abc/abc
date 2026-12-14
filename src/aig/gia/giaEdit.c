@@ -82,6 +82,90 @@ int Gie_ObjectLimit( void )
 
 /**Function*************************************************************
 
+  Synopsis    [Times a normalized LUT cover in TIM interface order.]
+
+  Description [Returns -1 for an illegal dependency across a box boundary.
+  The caller places register outputs before box outputs. Only the timing
+  arcs are used, including for white boxes. The optional arrays hold
+  arrival times indexed by CI and required times indexed by CO.
+  Propagation uses a private timing manager for the backward pass
+  to preserve the original required times.]
+
+***********************************************************************/
+float Gie_ManLutBoxTimes( Gia_Man_t * p, float Target, float * pArrivals, float * pLimits )
+{
+    Tim_Man_t * t = (Tim_Man_t *)p->pManTime;
+    Vec_Int_t * order = Gia_ManOrderWithBoxes(p);
+    Gia_Obj_t * obj;
+    float * arrival, delay = 0;
+    int i, id, k, fan;
+    if ( !order ) return -1;
+    arrival = ABC_CALLOC(float, Gia_ManObjNum(p));
+    Tim_ManIncrementTravId(t);
+    Vec_IntForEachEntryStart(order, id, i, 1)
+    {
+        obj = Gia_ManObj(p, id);
+        if ( Gia_ObjIsCi(obj) )
+        {
+            arrival[id] = Tim_ManGetCiArrival(t, Gia_ObjCioId(obj));
+            if ( pArrivals ) pArrivals[Gia_ObjCioId(obj)] = arrival[id];
+        }
+        else if ( Gia_ObjIsCo(obj) )
+        {
+            float a = arrival[Gia_ObjFaninId0(obj, id)];
+            Tim_ManSetCoArrival(t, Gia_ObjCioId(obj), a);
+            if ( Gia_ObjCioId(obj) >= Tim_ManCoNum(t) - Tim_ManPoNum(t) )
+                delay = Abc_MaxFloat(delay, a);
+        }
+        else if ( Gia_ObjIsLut(p, id) )
+        {
+            Gia_LutForEachFanin(p, id, fan, k)
+                arrival[id] = Abc_MaxFloat(arrival[id], arrival[fan]);
+            arrival[id] += 1;
+        }
+    }
+    if ( pLimits && Gia_ManCoNum(p) )
+    {
+        Tim_Man_t * r = Tim_ManDup(t,0);
+        float * req = arrival;
+        for ( i = 0; i < Gia_ManObjNum(p); ++i ) req[i] = TIM_ETERNITY;
+        Tim_ManIncrementTravId(r);
+        Tim_ManInitPoRequiredAll(r, Target);
+        Vec_IntForEachEntryReverse(order, id, i)
+        {
+            obj = Gia_ManObj(p, id);
+            if ( Gia_ObjIsCo(obj) )
+            {
+                int pin = Gia_ObjCioId(obj);
+                fan = Gia_ObjFaninId0(obj, id);
+                pLimits[pin] = Tim_ManGetCoRequired(r, pin);
+                req[fan] = Abc_MinFloat(req[fan], pLimits[pin]);
+            }
+            else if ( Gia_ObjIsCi(obj) )
+                Tim_ManSetCiRequired(r, Gia_ObjCioId(obj), req[id]);
+            else if ( id && Gia_ObjIsLut(p, id) )
+                Gia_LutForEachFanin(p, id, fan, k)
+                    req[fan] = Abc_MinFloat(req[fan], req[id]-1);
+        }
+        Tim_ManStop(r);
+    }
+    ABC_FREE(arrival);
+    Vec_IntFree(order);
+    return delay;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Measures the delay of a LUT cover across the timing boxes.]
+
+***********************************************************************/
+float Gie_ManLutBoxDelay( Gia_Man_t * p )
+{
+    return Gie_ManLutBoxTimes(p, 0, NULL, NULL);
+}
+
+/**Function*************************************************************
+
   Synopsis    [Computes XAIG input levels from the timing manager.]
 
   Description [Recomputes box-aware levels because the incoming level

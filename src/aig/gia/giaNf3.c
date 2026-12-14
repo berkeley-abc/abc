@@ -24,6 +24,7 @@
 #include "misc/util/utilSignal.h"
 #include "gia.h"
 #include "giaEdit.h"
+#include "misc/tim/tim.h"
 #include "base/main/main.h"
 #include "map/mio/mio.h"
 #include "map/mio/exp.h"
@@ -69,7 +70,7 @@ typedef struct Nf3_Man_t_
     Vec_Wec_t * Matches;
     Nf3_Obj_t * Objs;
     Vec_Int_t * Inputs, * Outputs, * Stack;
-    int nObjs, nCells, Target, fDecompose;
+    int nObjs, nCells, Target, fDecompose, nBoxIns;
     abctime Deadline;
     word nTrials, nHits, Saved, nCacheHits, nTwo, nOdc, nCanonical, MinArea;
     Nf3_Cache_t * Cache;
@@ -203,6 +204,64 @@ static int Nf3_ImportCell( Nf3_Man_t * p, int * Map, int Lit )
 }
 /**Function*************************************************************
 
+  Synopsis    [Times the live cell cones in box order.]
+
+  Description [Visit each cell once. A box output becomes available only
+  after all inputs of that instance have been timed. A negative arrival
+  marks an unavailable signal. No box function is required.]
+
+***********************************************************************/
+static int Nf3_BoxTiming( Nf3_Man_t * p )
+{
+    Tim_Man_t * t = (Tim_Man_t *)p->Gia->pManTime;
+    int nRegs = Gia_ManRegNum(p->Gia), nPis = Tim_ManPiNum(t) - nRegs;
+    int i, k, b, ci, co = 0, id, delay = 0;
+    Nf3_Obj_t * obj;
+    Tim_ManIncrementTravId(t);
+    for ( i = 2; i < p->nObjs; i++ ) p->Objs[i].Arrival = -1;
+    for ( i = 0; i < Tim_ManPiNum(t); i++ )
+    {
+        ci = i < nPis ? i : Vec_IntSize(p->Inputs) - nRegs + i - nPis;
+        p->Objs[Vec_IntEntry(p->Inputs,ci)].Arrival = Abc_MaxInt(0, (int)Tim_ManGetCiArrival(t,i));
+    }
+    Vec_IntClear(p->Stack);
+    for ( b = 0; b <= Tim_ManBoxNum(t); b++ )
+    {
+        int last = b == Tim_ManBoxNum(t) ? Tim_ManCoNum(t) : co + Tim_ManBoxInputNum(t,b);
+        for ( ; co < last; co++ )
+        {
+            id = Vec_IntEntry(p->Outputs,co);
+            Vec_IntPush(p->Stack,id);
+            while ( Vec_IntSize(p->Stack) )
+            {
+                obj = p->Objs + Vec_IntEntryLast(p->Stack);
+                if ( obj->Arrival >= 0 ) { Vec_IntPop(p->Stack); continue; }
+                if ( obj->Gate == NF3_CI ) return -1;
+                for ( k = 0; k < obj->nFans; k++ )
+                    if ( p->Objs[obj->Fans[k]].Arrival < 0 ) break;
+                if ( k < obj->nFans )
+                    Vec_IntPush(p->Stack,obj->Fans[k]);
+                else
+                {
+                    obj->Arrival = Nf3_Delay(p,obj->Gate,obj->Fans,obj->nFans);
+                    Vec_IntPop(p->Stack);
+                }
+            }
+            Tim_ManSetCoArrival(t,co,p->Objs[id].Arrival);
+            if ( co >= p->nBoxIns ) delay = Abc_MaxInt(delay,p->Objs[id].Arrival);
+        }
+        if ( b == Tim_ManBoxNum(t) ) break;
+        for ( k = 0; k < Tim_ManBoxOutputNum(t,b); k++ )
+        {
+            ci = Tim_ManBoxOutputFirst(t,b) + k;
+            p->Objs[Vec_IntEntry(p->Inputs,ci-nRegs)].Arrival = Abc_MaxInt(0, (int)Tim_ManGetCiArrival(t,ci));
+        }
+    }
+    return delay;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Builds a compact topological physical-cell network.]
 
   Description []
@@ -300,7 +359,13 @@ static void Nf3_Required( Nf3_Man_t * p )
     Nf3_Obj_t * Obj;
     int i, k, Id, Req;
     for ( i = 0; i < p->nObjs; i++ ) p->Objs[i].Required = SCL_INFINITY;
-    Vec_IntForEachEntry(p->Outputs, Id, i) p->Objs[Id].Required = p->Target;
+    Vec_IntForEachEntry(p->Outputs, Id, i)
+    {
+        // An unchanged (or earlier) arrival at every box input keeps the
+        // precomputed downstream arrivals conservative throughout recovery.
+        Req = i < p->nBoxIns ? p->Objs[Id].Arrival : p->Target;
+        p->Objs[Id].Required = Abc_MinInt(p->Objs[Id].Required, Req);
+    }
     for ( i = p->nObjs-1; i >= 2; i-- )
     {
         Obj = p->Objs+i;
@@ -486,9 +551,9 @@ static Nf3_Cache_t * Nf3_Recipes( Nf3_Man_t * p, word Truth, int nVars )
     Nf3_Cache_t * Entry;
     Nf3_Recipe_t Recipes[NF3_RECIPE_MAX], R;
     Vec_Int_t * GMatches, * HMatches;
-    word Hash, Rows[64], First, Second, G, H, Key, Check, Inputs[6];
+    word Hash, Cofactors, RowMask, First, Second, G, H, Key, Check, Inputs[6];
     unsigned CfgG, CfgH, Phase, Perm;
-    int Bin, Mask, Bound[6], Free[6], nBound, nFree, b, f, m, i, j, k, nRecipes = 0;
+    int Bin, Mask, Bound[6], Free[6], nBound, nFree, b, i, j, k, nRecipes = 0;
     int GId, HId, GCfg, HCfg, GGate, HGate, HIndex, Valid;
     Hash = Truth ^ (Truth >> 31); Hash *= ABC_CONST(0xbf58476d1ce4e5b9); Hash ^= Hash >> 29;
     Bin = (int)(Hash & (NF3_CACHE_BINS-1));
@@ -505,28 +570,33 @@ static Nf3_Cache_t * Nf3_Recipes( Nf3_Man_t * p, word Truth, int nVars )
     for ( Mask = 1; Mask < (1 << nVars); Mask++ )
     {
         if ( p->Deadline && Util_StopAt(p->Deadline) ) break;
+        // Move free variables to the low positions in their original order.
+        // Each bound assignment then selects one contiguous cofactor.
+        Cofactors = Truth;
         nBound = nFree = 0;
         for ( k = 0; k < nVars; k++ )
-            if ( (Mask >> k) & 1 ) Bound[nBound++] = k; else Free[nFree++] = k;
-        memset(Rows, 0, sizeof(word)*(1 << nBound));
-        for ( m = 0; m < (1 << nVars); m++ )
+            if ( (Mask >> k) & 1 )
+                Bound[nBound++] = k;
+            else
+            {
+                for ( i = k; i > nFree; i-- )
+                    Cofactors = Abc_Tt6SwapAdjacent(Cofactors, i-1);
+                Free[nFree++] = k;
+            }
+        RowMask = Abc_Tt6Mask(1 << nFree);
+        First = Second = Cofactors & RowMask;
+        G = 0;
+        for ( b = 1; b < (1 << nBound); b++ )
         {
-            if ( !((Truth >> m) & 1) ) continue;
-            for ( b = 0, k = 0; k < nBound; k++ ) b |= ((m >> Bound[k]) & 1) << k;
-            for ( f = 0, k = 0; k < nFree; k++ ) f |= ((m >> Free[k]) & 1) << k;
-            Rows[b] |= (word)1 << f;
+            word Row = (Cofactors >> (b << nFree)) & RowMask;
+            if ( Row == First ) continue;
+            if ( Second == First ) Second = Row;
+            if ( Row != Second ) break;
+            G |= (word)1 << b;
         }
-        First = Rows[0]; Second = First;
-        for ( b = 1; b < (1 << nBound); b++ ) if ( Rows[b] != First ) { Second = Rows[b]; break; }
-        if ( Second == First ) continue;
-        for ( ; b < (1 << nBound); b++ ) if ( Rows[b] != First && Rows[b] != Second ) break;
-        if ( b < (1 << nBound) ) continue;
-        G = H = 0;
-        for ( m = 0; m < 64; m++ )
-        {
-            if ( Rows[m & ((1 << nBound)-1)] == Second ) G |= (word)1 << m;
-            if ( (((m >> nFree) & 1) ? Second : First) & ((word)1 << (m & ((1 << nFree)-1))) ) H |= (word)1 << m;
-        }
+        if ( b < (1 << nBound) || !G ) continue;
+        G = Abc_Tt6Stretch(G, nBound);
+        H = Abc_Tt6Stretch(First | (Second << (1 << nFree)), nFree+1);
         // The zero bound assignment belongs to First, so G is normalized.
         assert(!(G & 1));
         GId = *Vec_MemHashLookup(p->Truths, &G);
@@ -1363,6 +1433,142 @@ done:
     Nf3_Free(a); Nf3_Free(b);
     return maps;
 }
+
+/**Function*************************************************************
+
+  Synopsis    [Recognizes a product through either polarity of a cell.]
+
+  Description [A product can pass through a gate in either polarity. For a gate with
+  one distinguished minterm, bits 0..5 describe the signed product and bit
+  6 says whether the output is inverted.]
+
+***********************************************************************/
+static int Nf4_Product( Mio_Cell2_t * G )
+{
+    int i, n = G->nFanins, Out;
+    word T = G->uTruth;
+    if ( n < 2 ) return -1;
+    if ( Abc_Tt6IsAndType(T,n) ) Out = 0;
+    else if ( Abc_Tt6IsOrType(T,n) ) Out = 64, T = ~T;
+    else return -1;
+    for ( i = 0; !(T & 1); i++ ) T >>= 1;
+    return (i ^ 63) | Out;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Regroups products while retaining the physical gate inventory.]
+
+  Description [Preserve the physical gate inventory while regrouping long, single-use
+  products. A queue for each phase preserves the sign of every pin. The
+  original topological gate order guarantees both queues have enough inputs.]
+
+***********************************************************************/
+static void Nf4_Products( Nf3_Man_t * p, int Verbose )
+{
+    Vec_Int_t * Nodes = Vec_IntAlloc(64);
+    Vec_Int_t * Q[2] = { Vec_IntAlloc(64), Vec_IntAlloc(64) };
+    int * Map = ABC_FALLOC(int,p->nObjs), * Codes = ABC_ALLOC(int,p->nCells);
+    char * Inline = ABC_CALLOC(char,p->nObjs);
+    Nf3_Obj_t * Old = p->Objs;
+    int i, j, k, c, Root, Id, n = 2, Num = 0, Used = 0, Count = 0;
+    abctime Start = Abc_Clock();
+    for ( i = 0; i < p->nCells; i++ ) Codes[i] = Nf4_Product(p->Cells+i);
+    for ( i = 2; i < p->nObjs; i++ )
+    {
+        Nf3_Obj_t * O = Old+i;
+        if ( !O->Refs || O->Gate < 0 || Codes[O->Gate] < 0 ) continue;
+        for ( j = 0; j < O->nFans; j++ )
+        {
+            int F = O->Fans[j], G = Old[F].Gate;
+            if ( Old[F].Refs == 1 && G >= 0 && Codes[G] >= 0 &&
+                 (Codes[G]>>6) == ((Codes[O->Gate]>>j)&1) )
+                Inline[F] = 1, Count++;
+        }
+    }
+    if ( !Count ) goto done;
+    p->Objs = ABC_ALLOC(Nf3_Obj_t,p->nObjs);
+    p->Objs[0] = Old[0]; p->Objs[1] = Old[1];
+    Map[0] = 0; Map[1] = 1;
+    for ( Root = 2; Root < p->nObjs; Root++ )
+    {
+        Nf3_Obj_t * O = Old+Root;
+        if ( Inline[Root] || (!O->Refs && O->Gate != NF3_CI) ) continue;
+        if ( O->Gate < 0 || Codes[O->Gate] < 0 )
+        {
+            Nf3_Obj_t * T = p->Objs+n;
+            *T = *O; T->Compl = -1;
+            for ( k = 0; k < T->nFans; k++ ) T->Fans[k] = Map[O->Fans[k]];
+            if ( T->Gate != NF3_CI ) T->Arrival = Nf3_Delay(p,T->Gate,T->Fans,T->nFans);
+            Map[Root] = n++;
+            continue;
+        }
+        Vec_IntClear(Nodes);
+        Vec_IntClear(Q[0]); Vec_IntClear(Q[1]);
+        Vec_IntPush(Nodes,Root);
+        for ( j = 0; j < Vec_IntSize(Nodes); j++ )
+        {
+            Nf3_Obj_t * L = Old+Vec_IntEntry(Nodes,j);
+            for ( k = 0; k < L->nFans; k++ )
+            {
+                int F = L->Fans[k];
+                if ( Inline[F] ) Vec_IntPush(Nodes,F);
+                else Vec_IntPush(Q[(Codes[L->Gate]>>k)&1],Map[F]);
+            }
+        }
+        Vec_IntSort(Nodes,0);
+        if ( Vec_IntSize(Nodes) > 2 )
+        {
+            int Pos[2] = {0,0};
+            Num += Vec_IntSize(Nodes);
+            Vec_IntSort(Q[0],0);
+            Vec_IntSort(Q[1],0);
+            Vec_IntForEachEntry(Nodes,Id,i)
+            {
+                Nf3_Obj_t * T = p->Objs+n+i;
+                *T = Old[Id]; T->Compl = -1;
+                for ( k = 0; k < T->nFans; k++ )
+                {
+                    c = (Codes[T->Gate]>>k)&1;
+                    T->Fans[k] = Vec_IntEntry(Q[c],Pos[c]++);
+                }
+                T->Arrival = Nf3_Delay(p,T->Gate,T->Fans,T->nFans);
+                Vec_IntPush(Q[Codes[T->Gate]>>6],n+i);
+            }
+            if ( p->Objs[n+Vec_IntSize(Nodes)-1].Arrival <= O->Arrival )
+            {
+                Used += Vec_IntSize(Nodes);
+                n += Vec_IntSize(Nodes);
+                Map[Root] = n-1;
+                continue;
+            }
+        }
+        // A late pin can defeat an otherwise balanced grouping.
+        Vec_IntForEachEntry(Nodes,Id,i)
+        {
+            Nf3_Obj_t * T = p->Objs+n;
+            *T = Old[Id]; T->Compl = -1;
+            for ( k = 0; k < T->nFans; k++ ) T->Fans[k] = Map[T->Fans[k]];
+            T->Arrival = Nf3_Delay(p,T->Gate,T->Fans,T->nFans);
+            Map[Id] = n++;
+        }
+    }
+    Vec_IntForEachEntry(p->Inputs,Id,i) Vec_IntWriteEntry(p->Inputs,i,Map[Id]);
+    Vec_IntForEachEntry(p->Outputs,Id,i) Vec_IntWriteEntry(p->Outputs,i,Map[Id]);
+    p->nObjs = n;
+    ABC_FREE(Old);
+done:
+    if ( Verbose )
+        Abc_Print(1,"Cell products: %d of %d cells regrouped in %.3f sec\n",
+            Used,Num,(double)(Abc_Clock()-Start)/CLOCKS_PER_SEC);
+    ABC_FREE(Codes);
+    ABC_FREE(Inline);
+    ABC_FREE(Map);
+    Vec_IntFree(Nodes);
+    Vec_IntFree(Q[0]);
+    Vec_IntFree(Q[1]);
+}
+
 /**Function*************************************************************
 
   Synopsis    [Runs bounded cell-window recovery under the original delay bound.]
@@ -1374,7 +1580,7 @@ done:
   SeeAlso     []
 
 ***********************************************************************/
-Gia_Man_t * Nf3_ManRecoverTimed( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, abctime Deadline )
+static Gia_Man_t * Nf3_ManRecoverInt( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, abctime Deadline, int fProducts )
 {
     Nf3_Man_t * p;
     Nf3_Obj_t * Obj;
@@ -1384,7 +1590,8 @@ Gia_Man_t * Nf3_ManRecoverTimed( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, 
     int Round, Id, k, nNodes, nLeaves, Nodes[NF3_WINDOW_MAX], Leaves[NF3_LEAF_MAX];
     word Hits;
     abctime Start = Abc_Clock();
-    if ( Gia->pManTime || (Gia_ManBufNum(Gia) && (!Deadline || !Gia_ManHasCellMapping(Gia))) || Gia->vInArrs || Gia->vOutReqs ||
+    int fBoxes = fProducts && Gia_ManBoxNum(Gia);
+    if ( (Gia->pManTime && !fBoxes) || (Gia_ManBufNum(Gia) && (!Deadline || !Gia_ManHasCellMapping(Gia))) || Gia->vInArrs || Gia->vOutReqs ||
          Gia->vCiArrs || Gia->vCoReqs || Scl_ConIsRunning() ) return Gia;
     // A timed mapped-netlist search can import explicit physical buffer
     // instances. An unbound GIA buffer can represent a timing barrier.
@@ -1392,6 +1599,13 @@ Gia_Man_t * Nf3_ManRecoverTimed( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, 
         if ( !Gia_ObjIsCell(Gia,2*Id) && !Gia_ObjIsCell(Gia,2*Id+1) ) return Gia;
     p = Nf3_Import(Gia, Pars, nRounds > 1);
     if ( p == NULL ) return Gia;
+    if ( fBoxes )
+    {
+        p->nBoxIns = Gia_ManCoNum(Gia) - Tim_ManPoNum((Tim_Man_t *)Gia->pManTime);
+        p->Target = Nf3_BoxTiming(p);
+        if ( p->Target < 0 ) { Nf3_Free(p); return Gia; }
+        p->Target = Pars->fAreaOnly ? SCL_INFINITY-1 : Abc_MaxInt(p->Target,(int)Pars->MapDelayTarget);
+    }
     p->Deadline = Deadline;
     Nf3_Canonical(p);
     for ( Round = 0; Round < nRounds; Round++ )
@@ -1417,8 +1631,16 @@ Gia_Man_t * Nf3_ManRecoverTimed( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, 
     }
     Nf3_Odc(p, Deadline);
 export_cover:
+    if ( fProducts ) Nf4_Products(p,Pars->fVerbose);
     Nf3_Canonical(p);
-    Result = Nf3_Export(p, Pars);
+    if ( fBoxes )
+    {
+        int Delay = Nf3_BoxTiming(p);
+        if ( Delay < 0 || Delay > p->Target ) { Nf3_Free(p); return Gia; }
+        Result = Nf3_Export(p, Pars);
+        Pars->MapDelay = Delay;
+    }
+    else Result = Nf3_Export(p, Pars);
     if ( Pars->fVerbose )
         Abc_Print(1, "&nf3 cell recovery: %lld trials, %lld changes, area saving >= %.3f, time %.3f sec\n",
             (long long)p->nTrials, (long long)p->nHits, (double)p->Saved/SCL_NUM,
@@ -1428,6 +1650,16 @@ export_cover:
     if ( Pars->fVerbose ) Abc_Print(1, "&nf3 cell sharing: %lld changes\n", (long long)p->nCanonical);
     Nf3_Free(p);
     return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Recovers area in a mapped cell network with an optional deadline.]
+
+***********************************************************************/
+Gia_Man_t * Nf3_ManRecoverTimed( Gia_Man_t * Gia, Jf_Par_t * Pars, int nRounds, abctime Deadline )
+{
+    return Nf3_ManRecoverInt(Gia,Pars,nRounds,Deadline,0);
 }
 
 /**Function*************************************************************
@@ -1446,6 +1678,143 @@ void Nf3_ManSetDefaultPars( Jf_Par_t * pPars )
     Nf2_ManSetDefaultPars( pPars );
     pPars->nRounds = 8;
     pPars->nRoundsEla = 6;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Patches late outputs with a faster mapping on the same XAIG.]
+
+  Description [Use the fast cover's CI arrivals for both covers. Bound
+  every box input by its arrival in that cover. By induction over TIM
+  order the resulting box outputs cannot arrive later. Recompute timing
+  on the live union before accepting; sharing between cones affects cost.]
+
+***********************************************************************/
+static Gia_Man_t * Nf3_PatchOutputs( Gia_Man_t * pFirst, Gia_Man_t * pFast, Jf_Par_t * pPars )
+{
+    Nf3_Man_t Mix = {0}, * p = &Mix, * a, * b;
+    Gia_Man_t * pRes = NULL;
+    Vec_Int_t * aOut, * bOut;
+    Hsh_VecMan_t * hash;
+    int i, x, y, delay, limit, changes = 0;
+    word area = 0;
+    a = Nf3_Import(pFirst, pPars, 0);
+    b = Nf3_Import(pFast, pPars, 0);
+    if ( !a || !b || a->nObjs > INT_MAX - b->nObjs ) goto done;
+    p->nBoxIns = b->nBoxIns = Gia_ManCoNum(pFast) - Tim_ManPoNum((Tim_Man_t *)pFast->pManTime);
+    delay = Nf3_BoxTiming(b);
+    if ( delay < 0 || delay > pPars->MapDelayTarget ) goto done;
+    p->Gia = pFast;
+    p->Cells = b->Cells;
+    p->Inputs = b->Inputs;
+    p->nObjs = 2 + Vec_IntSize(p->Inputs);
+    p->Objs = ABC_CALLOC(Nf3_Obj_t, a->nObjs + b->nObjs);
+    for ( i = 0; i < p->nObjs; ++i )
+    {
+        p->Objs[i].Gate = b->Objs[i].Gate;
+        p->Objs[i].Arrival = b->Objs[i].Arrival;
+    }
+    hash = Hsh_VecManStart(Abc_MinInt(a->nObjs, 1 << 18));
+    aOut = Nf3_AddCover(p, a, hash);
+    bOut = Nf3_AddCover(p, b, hash);
+    Hsh_VecManStop(hash);
+    p->Stack = Vec_IntAlloc(128);
+    p->Outputs = Vec_IntDup(bOut);
+    Vec_IntForEachEntryTwo(aOut, bOut, x, y, i)
+    {
+        limit = i < p->nBoxIns ? p->Objs[y].Arrival : (int)pPars->MapDelayTarget;
+        if ( p->Objs[x].Arrival <= limit )
+        {
+            Vec_IntWriteEntry(p->Outputs, i, x);
+            changes += x != y;
+        }
+        area += Nf3_ConeArea(p, Vec_IntEntry(p->Outputs, i), 1);
+    }
+    // Move additional outputs to the fast cover only if the remaining
+    // shared gates make this cheaper than their original implementation.
+    Vec_IntForEachEntryTwo(p->Outputs, bOut, x, y, i) if ( x != y )
+    {
+        word gain = Nf3_ConeArea(p, x, 0);
+        word cost = Nf3_ConeArea(p, y, 1);
+        if ( cost < gain )
+        {
+            Vec_IntWriteEntry(p->Outputs, i, y);
+            area -= gain - cost;
+            changes--;
+        }
+        else
+        {
+            Nf3_ConeArea(p, y, 0);
+            Nf3_ConeArea(p, x, 1);
+        }
+    }
+    if ( changes && (double)area/SCL_NUM < pPars->MapAreaF )
+    {
+        delay = Nf3_BoxTiming(p);
+        if ( delay >= 0 && delay <= pPars->MapDelayTarget )
+        {
+            pRes = Nf3_Export(p, pPars);
+            pPars->MapDelay = delay;
+        }
+    }
+    Vec_IntFree(aOut); Vec_IntFree(bOut);
+    Vec_IntFree(p->Stack); Vec_IntFree(p->Outputs);
+    ABC_FREE(p->Objs);
+done:
+    Nf3_Free(a); Nf3_Free(b);
+    return pRes;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Retries a missed target with the standard delay cover.]
+
+  Description [NF2 can relax an infeasible first-round target. If the
+  resulting physical cover still misses, try the original topology with
+  the classic cut set. The first mapping now owns the timing interface.
+  Keep it intact until the replacement has been checked.]
+
+***********************************************************************/
+static Gia_Man_t * Nf3_RetryDelay( Gia_Man_t * pGia, Gia_Man_t * pFirst, Jf_Par_t * pPars, int nRecover, int fV4 )
+{
+    Gia_Man_t * pCopy, * pAlt, * pRec;
+    Jf_Par_t Trial;
+    int Target = (int)pPars->MapDelayTarget;
+    if ( !pFirst || Target <= 0 || pPars->fAreaOnly || pPars->MapDelay <= Target ||
+         pPars->nLutSize != 6 || !nRecover || Gia_ManHasChoices(pGia) || pGia->fGiaSimple ||
+         Gia_ManMuxNum(pGia) || Gia_ManXorNum(pGia) || Gia_ManBufNum(pGia) ||
+         Gia_ManRegNum(pGia) || !Gia_ManIsNormalized(pGia) || Scl_ConIsRunning() ||
+         pFirst->vInArrs || pFirst->vOutReqs || pFirst->vCiArrs || pFirst->vCoReqs ||
+         Gia_ManCiNum(pGia) != Gia_ManCiNum(pFirst) || Gia_ManCoNum(pGia) != Gia_ManCoNum(pFirst) )
+        return pFirst;
+    if ( pPars->fVerbose )
+        Abc_Print(1,"&nf%d: retrying classic cuts after delay %.3f exceeds target %.3f.\n",
+                  fV4 ? 4 : 3, (double)pPars->MapDelay/SCL_NUM, (double)Target/SCL_NUM);
+    pCopy = Gia_ManDup(pGia);
+    Gie_ManDupMetadata(pCopy, pFirst);
+    Nf_ManSetDefaultPars(&Trial);
+    pAlt = Nf_ManPerformMappingTimed(pCopy, &Trial, 0);
+    if ( pAlt != pCopy ) Gia_ManStop(pCopy);
+    if ( !pAlt ) return pFirst;
+    Trial.MapDelayTarget = Target;
+    pRec = Nf3_ManRecoverInt(pAlt, &Trial, nRecover, 0, fV4 || Gia_ManBoxNum(pAlt));
+    if ( pRec != pAlt ) Gia_ManStop(pAlt);
+    if ( Gia_ManBoxNum(pRec) && Trial.MapDelay <= Target )
+    {
+        Gia_Man_t * pMixed = Nf3_PatchOutputs(pFirst, pRec, &Trial);
+        if ( pMixed ) { Gia_ManStop(pRec); pRec = pMixed; }
+    }
+    if ( Trial.MapDelay >= pPars->MapDelay )
+    {
+        Gia_ManStop(pRec);
+        return pFirst;
+    }
+    pPars->MapDelay = Trial.MapDelay;
+    pPars->MapAreaF = Trial.MapAreaF;
+    pPars->Area = Trial.Area;
+    pPars->Edge = Trial.Edge;
+    if ( pFirst != pGia ) Gia_ManStop(pFirst);
+    return pRec;
 }
 
 /**Function*************************************************************
@@ -1477,10 +1846,93 @@ Gia_Man_t * Nf3_ManPerformMapping( Gia_Man_t * pGia, Jf_Par_t * pPars, int fSynt
     if ( pWork != pGia && pWork != pNew ) Gia_ManStop( pWork );
     if ( pNew && nRecover > 0 )
     {
-        pWork = Nf3_ManRecoverTimed(pNew, pPars, nRecover, 0);
+        // Use the same product regrouping and TIM traversal as &nf4 for
+        // boxed covers. The initial match and the plain-AIG path stay in v3.
+        pWork = Nf3_ManRecoverInt(pNew, pPars, nRecover, 0, Gia_ManBoxNum(pNew) > 0);
         if ( pNew != pGia && pNew != pWork ) Gia_ManStop(pNew);
         pNew = pWork;
     }
+    // Preserve the original plain-AIG schedule. On XAIGs a relaxed
+    // first pass used to make the requested timing target ineffective.
+    if ( pNew && Gia_ManBoxNum(pNew) )
+        pNew = Nf3_RetryDelay(pGia, pNew, pPars, nRecover, 0);
+    if ( pNew && !pPars->fAreaOnly && pPars->MapDelayTarget > 0 && pPars->MapDelay > pPars->MapDelayTarget )
+        Abc_Print(0, "&nf3: achieved delay %.3f exceeds requested %.3f.\n",
+                  (double)pPars->MapDelay/SCL_NUM, (double)pPars->MapDelayTarget/SCL_NUM);
+    return pNew;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Exports a topologically ordered single-output cell cover.]
+
+  Description [Export an already topologically ordered cover of physical single-output
+  cells through exactly the same GIA representation as regular recovery.
+  IDs 0 and 1 are constants, followed by the CIs and then gates in order.
+  Each gate is encoded as the library index followed by its pin drivers.]
+
+***********************************************************************/
+Gia_Man_t * Nf4_ManExport( Gia_Man_t * Gia, Jf_Par_t * Pars, Mio_Cell2_t * Cells,
+                          int nGates, Vec_Int_t * Gates, Vec_Int_t * Outputs )
+{
+    Nf3_Man_t Man = {0};
+    Gia_Man_t * q;
+    int i, k, Id, nInputs = Gia_ManCiNum(Gia);
+    Man.Gia = Gia;
+    Man.Cells = Cells;
+    Man.nObjs = nInputs + nGates + 2;
+    Man.Objs = ABC_CALLOC(Nf3_Obj_t, Man.nObjs);
+    Man.Inputs = Vec_IntAlloc(nInputs);
+    Man.Outputs = Outputs;
+    for ( i = 0; i < nInputs; i++ )
+    {
+        Man.Objs[i+2].Gate = NF3_CI;
+        Vec_IntPush(Man.Inputs, i+2);
+    }
+    for ( i = 0, Id = nInputs+2; Id < Man.nObjs; Id++ )
+    {
+        Nf3_Obj_t * Obj = Man.Objs + Id;
+        Obj->Gate = Vec_IntEntry(Gates, i++);
+        Obj->nFans = Cells[Obj->Gate].nFanins;
+        for ( k = 0; k < Obj->nFans; k++ )
+        {
+            Obj->Fans[k] = Vec_IntEntry(Gates, i++);
+            assert(Obj->Fans[k] >= 0 && Obj->Fans[k] < Id);
+        }
+        Obj->Refs = 1;
+        Obj->Arrival = Nf3_Delay(&Man, Obj->Gate, Obj->Fans, Obj->nFans);
+    }
+    assert(i == Vec_IntSize(Gates));
+    q = Nf3_Export(&Man, Pars);
+    Vec_IntFree(Man.Inputs);
+    ABC_FREE(Man.Objs);
+    return q;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps and recovers a cell cover under the requested delay bound.]
+
+  Description [Keep the requested delay independent of the working required times.]
+
+***********************************************************************/
+Gia_Man_t * Nf4_ManMapCuts( Gia_Man_t * pGia, Jf_Par_t * pPars, int nRecover )
+{
+    Gia_Man_t * pNew;
+    int Target;
+    if ( !pGia || !pPars ) return NULL;
+    Target = (int)pPars->MapDelayTarget;
+    pNew = Nf4_ManMatch(pGia, pPars);
+    if ( pNew && nRecover )
+    {
+        Gia_Man_t * q = Nf3_ManRecoverInt(pNew, pPars, nRecover, 0, 1);
+        if ( pNew != pGia && pNew != q ) Gia_ManStop(pNew);
+        pNew = q;
+    }
+    pNew = Nf3_RetryDelay(pGia, pNew, pPars, nRecover, 1);
+    if ( pNew && Target > 0 && !pPars->fAreaOnly && pPars->MapDelay > Target )
+        Abc_Print(0, "&nf4: achieved delay %.3f exceeds requested %.3f.\n",
+            (double)pPars->MapDelay / SCL_NUM, (double)Target / SCL_NUM);
     return pNew;
 }
 

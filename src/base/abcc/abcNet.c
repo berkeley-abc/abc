@@ -19,7 +19,6 @@
 #include "abcc.h"
 #include "base/main/mainInt.h"
 #include "aig/gia/giaAig.h"
-#include "aig/gia/giaEdit.h"
 #include "bool/kit/kit.h"
 #include <limits.h>
 
@@ -70,6 +69,8 @@ static int Abc_CommandUnpermute              ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9MuxPos             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9MuxStr             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9MuxDec             ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9MulBox             ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9MuxPrep            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Rex2Gia            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Strash             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Topand             ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -148,6 +149,8 @@ void Abc_InitNet( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&muxpos",       Abc_CommandAbc9MuxPos,       0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&muxstr",       Abc_CommandAbc9MuxStr,       0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&muxdec",       Abc_CommandAbc9MuxDec,       0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&mulbox",       Abc_CommandAbc9MulBox,       0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&muxprep",      Abc_CommandAbc9MuxPrep,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&rex2gia",      Abc_CommandAbc9Rex2Gia,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&st",           Abc_CommandAbc9Strash,       0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&topand",       Abc_CommandAbc9Topand,       0 );
@@ -3312,13 +3315,118 @@ usage:
 
 /**Function*************************************************************
 
-  Synopsis    []
+  Synopsis    [Extracts multiplier white boxes for mapping.]
 
-  Description []
+***********************************************************************/
+int Abc_CommandAbc9MulBox( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * pNew;
+    int c, fVerbose = 0;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "vh")) != EOF )
+        if ( c == 'v' ) fVerbose ^= 1;
+        else goto usage;
+    if ( globalUtilOptind + 1 != argc ) goto usage;
+    if ( !pAbc->pGia )
+    {
+        Abc_Print( -1, "&mulbox: There is no AIG.\n" );
+        return 1;
+    }
+    pNew = Gia_ManMulBox( pAbc->pGia, argv[globalUtilOptind], fVerbose );
+    if ( !pNew ) return 1;
+    if ( pNew != pAbc->pGia )
+        Abc_FrameUpdateGia( pAbc, pNew );
+    return 0;
+usage:
+    Abc_Print( -2, "usage: &mulbox [-vh] <boxlib>\n" );
+    Abc_Print( -2, "\t           extracts multiplier and register white boxes from an unmapped AIG\n" );
+    Abc_Print( -2, "\t-v       : toggle printing product widths and counts [default = no]\n" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
+    Abc_Print( -2, "\t<boxlib> : output file for the unit-delay box library\n" );
+    return 1;
+}
 
-  SideEffects []
+/**Function*************************************************************
 
-  SeeAlso     []
+  Synopsis    [Prepares decoded and priority MUXes before mapping.]
+
+***********************************************************************/
+int Abc_CommandAbc9MuxPrep( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * pNew;
+    int c, nVars = 20, nWidth = 8, nGain = 2, fDecOnly = 0, fPriOnly = 0, fVerbose = 0;
+    int Mask = GIA_PREP_ALL, Compare = 0;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "KWGdpwtcrlvh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'K':
+        case 'W':
+        case 'G':
+        {
+            const char * pArg;
+            char * pEnd;
+            long Value;
+            if ( globalUtilOptind >= argc ) goto usage;
+            pArg = argv[globalUtilOptind++];
+            Value = strtol( pArg, &pEnd, 10 );
+            if ( pEnd == pArg || *pEnd || Value < 0 || Value >= INT_MAX ) goto usage;
+            if ( c == 'K' ) nVars = (int)Value;
+            if ( c == 'W' ) nWidth = (int)Value;
+            if ( c == 'G' ) nGain = (int)Value;
+            break;
+        }
+        case 'd': fDecOnly = 1; break;
+        case 'p': fPriOnly = 1; break;
+        case 'w': Mask ^= GIA_PREP_WINDOWS; break;
+        case 't': Mask ^= GIA_PREP_CHAINS; break;
+        case 'c': Mask ^= GIA_PREP_COMPARE; break;
+        case 'r': if ( Compare < 0 ) goto usage; Compare = 1; break;
+        case 'l': if ( Compare > 0 ) goto usage; Compare = -1; break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if ( globalUtilOptind != argc || (fDecOnly && fPriOnly) ||
+         nVars < 1 || nVars > 20 || nWidth < 1 || nGain > 100 ) goto usage;
+    if ( !pAbc->pGia )
+    {
+        Abc_Print( -1, "&muxprep: There is no AIG.\n" );
+        return 1;
+    }
+    if ( (fDecOnly || fPriOnly) && (Mask != GIA_PREP_ALL || Compare) ) goto usage;
+    if ( Compare && !(Mask & GIA_PREP_COMPARE) ) goto usage;
+    pNew = Gia_ManMuxPrep( pAbc->pGia, nVars, nWidth, nGain, !fPriOnly, !fDecOnly, Mask, Compare, fVerbose );
+    if ( !pNew )
+    {
+        Abc_Print( -1, "&muxprep: Expected an unmapped normalized AIG or XAIG without choices, buffers or native XOR/MUX nodes.\n" );
+        return 1;
+    }
+    if ( pNew != pAbc->pGia )
+        Abc_FrameUpdateGia( pAbc, pNew );
+    return 0;
+usage:
+    Abc_Print( -2, "usage: &muxprep [-KWG <num>] [-d | -p | -wtc] [-r | -l] [-vh]\n" );
+    Abc_Print( -2, "\t           prepares MUX trees and comparisons without increasing AIG depth\n" );
+    Abc_Print( -2, "\t-K <num> : maximum number of address variables (1 to 20) [default = 20]\n" );
+    Abc_Print( -2, "\t-W <num> : minimum number of lanes sharing priority controls [default = 8]\n" );
+    Abc_Print( -2, "\t-G <num> : minimum AND reduction for decoding in percent (0 to 100) [default = 2]\n" );
+    Abc_Print( -2, "\t-d       : try decoded MUX trees only\n" );
+    Abc_Print( -2, "\t-p       : try priority chains only\n" );
+    Abc_Print( -2, "\t-w       : toggle sharing data windows with up to 10 controls [default = yes]\n" );
+    Abc_Print( -2, "\t-t       : toggle the additional priority-chain pass [default = yes]\n" );
+    Abc_Print( -2, "\t-c       : toggle comparison rewriting [default = yes]\n" );
+    Abc_Print( -2, "\t-r       : try only ripple comparisons\n" );
+    Abc_Print( -2, "\t-l       : try only balanced comparisons\n" );
+    Abc_Print( -2, "\t-v       : toggle printing transformation statistics [default = no]\n" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Performs MUX decomposition.]
 
 ***********************************************************************/
 int Abc_CommandAbc9MuxDec( Abc_Frame_t * pAbc, int argc, char ** argv )
@@ -3536,7 +3644,29 @@ int Abc_CommandAbc9Strash( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_FrameUpdateGia( pAbc, pTemp );
         return 0;
     }
-    if ( fStrMuxes )
+    // Explicit collapse also applies to mapped XAIGs. Ordinary LUT unmapping
+    // alone would leave the box terminals as extra primary inputs and outputs.
+    if ( fCollapse && pAbc->pGia->pAigExtra )
+    {
+        if ( Gia_ManBufNum(pAbc->pGia) )
+        {
+            Abc_Print( -1, "&st -c: Cannot collapse an AIG with buffers.\n" );
+            return 1;
+        }
+        if ( Gia_ManIsSeqWithBoxes(pAbc->pGia) )
+        {
+            Gia_Man_t * pUnshuffled = Gia_ManDupUnshuffleInputs( pAbc->pGia );
+            Gia_ManTransferTiming( pUnshuffled, pAbc->pGia );
+            pTemp = Gia_ManDupCollapse( pUnshuffled, pUnshuffled->pAigExtra, NULL, Gia_ManRegBoxNum(pUnshuffled) > 0 );
+            Gia_ManTransferTiming( pAbc->pGia, pUnshuffled );
+            Gia_ManStop( pUnshuffled );
+        }
+        else
+            pTemp = Gia_ManDupCollapse( pAbc->pGia, pAbc->pGia->pAigExtra, NULL, Gia_ManRegBoxNum(pAbc->pGia) > 0 );
+        if ( !Abc_FrameReadFlag("silentmode") )
+            printf( "Collapsed AIG with boxes and logic of the boxes.\n" );
+    }
+    else if ( fStrMuxes )
     {
         if ( Gia_ManHasMapping(pAbc->pGia) )
             Abc_Print( 0, "Restructing the current AIG destroys the LUT mapping.\n" );
@@ -3572,22 +3702,6 @@ int Abc_CommandAbc9Strash( Abc_Frame_t * pAbc, int argc, char ** argv )
         pTemp = Gia_ManDupMuxes( pAbc->pGia, Limit );
         if ( !Abc_FrameReadFlag("silentmode") )
             printf( "Generated AND/XOR/MUX graph.\n" );
-    }
-    else if ( fCollapse && pAbc->pGia->pAigExtra )
-    {
-        assert( !Gia_ManBufNum(pAbc->pGia) );
-        if ( Gia_ManIsSeqWithBoxes(pAbc->pGia) || Gia_ManRegBoxNum(pAbc->pGia) )
-        {
-            Gia_Man_t * pUnshuffled = Gia_ManDupUnshuffleInputs( pAbc->pGia );
-            Gia_ManTransferTiming( pUnshuffled, pAbc->pGia );
-            pTemp = Gia_ManDupCollapse( pUnshuffled, pUnshuffled->pAigExtra, NULL, Gia_ManRegBoxNum(pUnshuffled) > 0 );
-            Gia_ManTransferTiming( pAbc->pGia, pUnshuffled );
-            Gia_ManStop( pUnshuffled );
-        }
-        else
-            pTemp = Gia_ManDupCollapse( pAbc->pGia, pAbc->pGia->pAigExtra, NULL, 0 );
-        if ( !Abc_FrameReadFlag("silentmode") )
-            printf( "Collapsed AIG with boxes and logic of the boxes.\n" );
     }
     else if ( pAbc->pGia->pMuxes )
     {

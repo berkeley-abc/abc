@@ -69,6 +69,9 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaMulFind.c \
     src/aig/gia/giaMulFind3.c \
     src/aig/gia/giaMuxes.c \
+    src/aig/gia/giaMap4.cpp \
+    src/aig/gia/giaMulBox.cpp \
+    src/aig/gia/giaMuxPrep.cpp \
     src/aig/gia/giaNf.c \
     src/aig/gia/giaNf2.c \
     src/aig/gia/giaNf2Lib.c \

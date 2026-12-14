@@ -88,6 +88,8 @@ struct Gie_Man_t_
 
 extern void Gie_MemoryHint( void * pData, size_t nBytes );
 extern int Gie_ObjectLimit( void );
+extern float Gie_ManLutBoxTimes( Gia_Man_t * p, float Target, float * pArrivals, float * pLimits );
+extern float Gie_ManLutBoxDelay( Gia_Man_t * p );
 extern Vec_Int_t * Gie_BoxCiLevels( Gia_Man_t * pGia );
 extern void Gie_ManStart( Gie_Man_t * p, Gia_Man_t * pGia, int fKeepLevel, int HashMode, Vec_Int_t * vCiLevels );
 extern void Gie_ManStop( Gie_Man_t * p );
@@ -95,6 +97,15 @@ extern Gia_Man_t * Gie_ManExport( Gie_Man_t * p, Gia_Man_t * pOld );
 extern Gia_Man_t * Gia_ManDc3CheckTimed( Gia_Man_t * pGia, int fKeepLevel, Gie_CheckFunc_t pCheck, void * pData, abctime Deadline );
 extern void Gie_ManDupMetadata( Gia_Man_t * pNew, Gia_Man_t * pOld );
 extern unsigned * Gie_Neighborhoods( Gie_Man_t * p, int nObjs, int Rounds );
+
+// Internal interfaces between the arithmetic covers and the cut mappers.
+// IF4_MAP_REGION selects explicit timing constraints on a temporary region.
+enum { IF4_MAP_REGION = 2 };
+extern Gia_Man_t * If4_ManMapCuts( Gia_Man_t * pGia, If3_Par_t * pPars );
+extern Gia_Man_t * If4_ManRemap( Gia_Man_t * pBest, If3_Par_t * pPars, float CutTarget, int nAnds );
+extern Gia_Man_t * Nf4_ManMapCuts( Gia_Man_t * pGia, Jf_Par_t * pPars, int nRecover );
+extern Gia_Man_t * Nf4_ManExport( Gia_Man_t * pGia, Jf_Par_t * pPars, struct Mio_Cell2_t_ * pCells,
+                                  int nGates, Vec_Int_t * vGates, Vec_Int_t * vOutputs );
 
 static inline unsigned Gie_MixColor( unsigned a )
 {

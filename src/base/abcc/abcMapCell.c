@@ -52,6 +52,7 @@ static int Abc_CommandAbc9Force              ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Embed              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Nf2                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Nf3                ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9Nf4                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Nf                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Scmap              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Simap              ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -88,6 +89,7 @@ void Abc_InitMapCell( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&embed",        Abc_CommandAbc9Embed,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&nf2",          Abc_CommandAbc9Nf2,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&nf3",          Abc_CommandAbc9Nf3,          0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&nf4",          Abc_CommandAbc9Nf4,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&nf",           Abc_CommandAbc9Nf,           0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&scmap",        Abc_CommandAbc9Scmap,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&simap",        Abc_CommandAbc9Simap,        0 );
@@ -1988,7 +1990,7 @@ usage:
 
 /**Function*************************************************************
 
-  Synopsis    [Runs standard-cell mapping with structural area recovery.]
+  Synopsis    [Parses the options and runs the selected standard-cell mapper.]
 
   Description []
 
@@ -1997,17 +1999,25 @@ usage:
   SeeAlso     []
 
 ***********************************************************************/
-int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Abc_CommandAbc9Nf3Int( Abc_Frame_t * pAbc, int argc, char ** argv, int fV4 )
 {
     Jf_Par_t Pars, * pPars = &Pars;
     Gia_Man_t * pNew;
     char * pEnd;
     long Value;
     double Delay;
+    int fArithmetic = 1;
     int c, fSynthesis = 1, nRecover = 1;
     Nf3_ManSetDefaultPars( pPars );
+    if ( fV4 )
+    {
+        nRecover = 2;
+        pPars->nCutNum = 48;
+        pPars->nRounds = 3;
+        pPars->nRoundsEla = 2;
+    }
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "KCFARDasvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fV4 ? "KCFARDabpvh" : "KCFARDasvh")) != EOF )
     {
         switch ( c )
         {
@@ -2039,9 +2049,11 @@ int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
             Delay = strtod( argv[globalUtilOptind], &pEnd );
             if ( pEnd == argv[globalUtilOptind] || *pEnd || !(Delay >= 1.0/SCL_NUM && Delay < (double)SCL_INFINITY/SCL_NUM) ) goto usage;
             globalUtilOptind++;
-            pPars->MapDelayTarget = (int)(Delay * SCL_NUM);
+            pPars->MapDelayTarget = (int)(Delay * SCL_NUM + 1.e-6);
             break;
+        case 'b': fArithmetic ^= 1; break;
         case 'a': pPars->fAreaOnly ^= 1; break;
+        case 'p': pPars->fPinPerm ^= 1; break;
         case 's': fSynthesis ^= 1; break;
         case 'v': pPars->fVerbose ^= 1; break;
         default: goto usage;
@@ -2058,15 +2070,33 @@ int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Current library is not available.\n" );
         return 1;
     }
-    pNew = Nf3_ManPerformMapping( pAbc->pGia, pPars, fSynthesis, nRecover );
+    pNew = fV4 ? Nf4_ManPerformMapping( pAbc->pGia, pPars, nRecover, fArithmetic ) :
+                 Nf3_ManPerformMapping( pAbc->pGia, pPars, fSynthesis, nRecover );
     if ( pNew == NULL )
     {
-        Abc_Print( -1, "Abc_CommandAbc9Nf3(): standard-cell mapping has failed.\n" );
+        Abc_Print( -1, "&nf%d: standard-cell mapping has failed.\n", fV4 ? 4 : 3 );
         return 1;
     }
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
+    if ( fV4 )
+    {
+        Abc_Print( -2, "usage: &nf4 [-KCFAR <num>] [-D float] [-abpvh]\n" );
+        Abc_Print( -2, "\t           maps single-output cells with repeated input pins for K >= 5\n" );
+        Abc_Print( -2, "\t-K <num> : maximum cut size (2 to 6) [default = 6]\n" );
+        Abc_Print( -2, "\t-C <num> : maximum retained cuts (2 to 127) [default = 48]\n" );
+        Abc_Print( -2, "\t-F <num> : number of delay and area flow rounds (at least 1) [default = 3]\n" );
+        Abc_Print( -2, "\t-A <num> : number of exact area recovery rounds [default = 2]\n" );
+        Abc_Print( -2, "\t-R <num> : cell recovery rounds (2 or more allow two-cell decompositions) [default = 2]\n" );
+        Abc_Print( -2, "\t-D float : mapping delay constraint [default = best found]\n" );
+        Abc_Print( -2, "\t-a       : toggle area-only mapping [default = no]\n" );
+        Abc_Print( -2, "\t-b       : toggle arithmetic matching at K = 6 [default = yes]\n" );
+        Abc_Print( -2, "\t-p       : toggle matching pin permutations [default = no]\n" );
+        Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
+        Abc_Print( -2, "\t-h       : print the command usage\n" );
+        return 1;
+    }
     Abc_Print( -2, "usage: &nf3 [-KCFAR num] [-D float] [-asvh]\n" );
     Abc_Print( -2, "\t           performs standard-cell mapping with structural area recovery\n" );
     Abc_Print( -2, "\t-K num   : the maximum cut size (2 <= num <= 6) [default = %d]\n", pPars->nLutSize );
@@ -2080,6 +2110,26 @@ usage:
     Abc_Print( -2, "\t-v       : toggles printing verbose information [default = %s]\n", pPars->fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-h       : print the command usage\n" );
     return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs standard-cell mapping with structural area recovery.]
+
+***********************************************************************/
+int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9Nf3Int( pAbc, argc, argv, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs functional cut mapping to single-output cells.]
+
+***********************************************************************/
+int Abc_CommandAbc9Nf4( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9Nf3Int( pAbc, argc, argv, 1 );
 }
 
 /**Function*************************************************************

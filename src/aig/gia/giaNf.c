@@ -2913,6 +2913,69 @@ void Gia_ManCellMappingVerify( Gia_Man_t * p )
 
 /**Function*************************************************************
 
+  Synopsis    [Orders live physical cell literals between box interfaces.]
+
+  Description [A simplified AIG can omit a driver still needed at a cell
+  pin. Follow the validated pin lists, including opposite-phase inverters,
+  and mark each available literal with 2. Constants are always available.]
+
+***********************************************************************/
+static Vec_Int_t * Gia_ManCellOrderWithBoxes( Gia_Man_t * g, Tim_Man_t * tim, unsigned char * live )
+{
+    Vec_Int_t * order = Vec_IntAlloc( Gia_ManObjNum(g) );
+    Vec_Int_t * stack = Vec_IntAlloc( 128 );
+    int b, ci = 0, co = 0, lit, fan, k, last, nBoxes = Tim_ManBoxNum(tim);
+    for ( b = 0; b <= nBoxes; b++ )
+    {
+        last = b ? ci + Tim_ManBoxOutputNum(tim,b-1) : Tim_ManPiNum(tim);
+        for ( ; ci < last; ci++ )
+        {
+            lit = Gia_ManCiLit(g,ci);
+            live[lit] = 2;
+            Vec_IntPush(order,lit);
+        }
+        last = b < nBoxes ? co + Tim_ManBoxInputNum(tim,b) : Gia_ManCoNum(g);
+        for ( ; co < last; co++ )
+        {
+            Gia_Obj_t * obj = Gia_ManCo(g,co);
+            Vec_IntPush(stack,Gia_ObjFaninLit0p(g,obj));
+            while ( Vec_IntSize(stack) )
+            {
+                lit = Vec_IntPop(stack);
+                if ( lit < 2 || live[lit] == 2 ) continue;
+                // A CI that is still unavailable depends on a later box.
+                if ( !Gia_ObjIsCell(g,lit) )
+                {
+                    Vec_IntFree(stack);
+                    Vec_IntFree(order);
+                    return NULL;
+                }
+                if ( Gia_ObjIsCellInv(g,lit) )
+                    fan = lit ^ 1;
+                else
+                {
+                    int pin;
+                    fan = 0;
+                    Gia_CellForEachFanin(g,lit,pin,k)
+                        if ( pin >= 2 && live[pin] != 2 ) { fan = pin; break; }
+                }
+                if ( fan >= 2 && live[fan] != 2 )
+                {
+                    Vec_IntPushTwo(stack,lit,fan);
+                    continue;
+                }
+                live[lit] = 2;
+                Vec_IntPush(order,lit);
+            }
+            Vec_IntPush(order,Gia_Obj2Lit(g,obj));
+        }
+    }
+    Vec_IntFree(stack);
+    return order;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Counts live cells and propagates pin delays through the cover.]
 
   Description [Collect the actual output cones. Forward timing uses the same fixed pin
@@ -2923,7 +2986,9 @@ void Gia_ManCellMappingVerify( Gia_Man_t * p )
 int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGates,
                                const Gia_CellPinSwaps_t * pSwaps, double * pArea, int * pDelay, int * pCells )
 {
-    int * arrival, * counts, n, id, lit, pass, i, k, fan, size, gate, off;
+    int * arrival, * counts, n, id, lit, pass, i, k, fan, size, gate, off, pos;
+    Vec_Int_t * order = NULL;
+    Tim_Man_t * tim = NULL;
     unsigned char * live;
     Gia_Obj_t * obj;
     int ok = 0;
@@ -2962,10 +3027,38 @@ int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGat
             }
         }
     }
-    for ( id = 1; id < n; ++id )
-        for ( pass = 0; pass < 2; ++pass )
+    // The serialized XAIG groups all the CIs together. Walk the cover
+    // in box order so each box sees its input arrivals before producing
+    // its outputs. Box internals do not contribute to the live cell count.
+    if ( Gia_ManBoxNum(g) && !Gia_ManRegNum(g) )
+    {
+        tim = (Tim_Man_t *)g->pManTime;
+        order = Gia_ManCellOrderWithBoxes(g,tim,live);
+        if ( !order ) goto done;
+        Tim_ManIncrementTravId(tim);
+    }
+    for ( pos = order ? 0 : 1; pos < (order ? Vec_IntSize(order) : n); ++pos )
+    {
+        id = pos;
+        if ( order )
         {
-            lit = 2*id + (pass ^ Gia_ObjIsCellInv(g, 2*id));
+            lit = Vec_IntEntry(order,pos);
+            id = Abc_Lit2Var(lit);
+            obj = Gia_ManObj(g,id);
+            if ( Gia_ObjIsCo(obj) )
+            {
+                Tim_ManSetCoArrival(tim,Gia_ObjCioId(obj),arrival[Gia_ObjFaninLit0p(g,obj)]);
+                continue;
+            }
+            if ( Gia_ObjIsCi(obj) && !Abc_LitIsCompl(lit) )
+            {
+                arrival[lit] = (int)Tim_ManGetCiArrival(tim,Gia_ObjCioId(obj));
+                continue;
+            }
+        }
+        for ( pass = 0; pass < (order ? 1 : 2); ++pass )
+        {
+            if ( !order ) lit = 2*id + (pass ^ Gia_ObjIsCellInv(g, 2*id));
             if ( !live[lit] || !Gia_ObjIsCell(g, lit) ) continue;
             if ( Gia_ObjIsCellInv(g, lit) )
             {
@@ -2988,6 +3081,7 @@ int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGat
             }
             ++counts[gate]; ++(*pCells);
         }
+    }
     // A nonzero-area tie cell is shared by all users of its constant.
     for ( i = 0; i < 2; ++i )
         if ( live[i] && Mio_GateReadArea((Mio_Gate_t *)pLib[i].pMioGate) > 0 )
@@ -2995,9 +3089,11 @@ int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGat
     for ( i = 0; i < nGates; ++i )
         *pArea += counts[i] * Mio_GateReadArea((Mio_Gate_t *)pLib[i].pMioGate);
     Gia_ManForEachCo(g, obj, i)
-        *pDelay = Abc_MaxInt(*pDelay, arrival[Gia_ObjFaninLit0p(g, obj)]);
+        if ( !tim || i >= Gia_ManCoNum(g)-Tim_ManPoNum(tim) )
+            *pDelay = Abc_MaxInt(*pDelay, arrival[Gia_ObjFaninLit0p(g, obj)]);
     ok = 1;
 done:
+    Vec_IntFreeP(&order);
     ABC_FREE(live); ABC_FREE(arrival); ABC_FREE(counts);
     return ok;
 }
