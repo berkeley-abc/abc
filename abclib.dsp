@@ -338,6 +338,10 @@ SOURCE=.\src\base\abci\abcCut.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\abci\abcDaomap.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\abci\abcDar.c
 # End Source File
 # Begin Source File

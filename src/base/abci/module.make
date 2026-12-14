@@ -8,6 +8,7 @@ SRC +=    src/base/abci/abcAttach.c \
     src/base/abci/abcCascade.c \
     src/base/abci/abcCollapse.c \
     src/base/abci/abcCut.c \
+    src/base/abci/abcDaomap.c \
     src/base/abci/abcDar.c \
     src/base/abci/abcDebug.c \
     src/base/abci/abcDec.c \
