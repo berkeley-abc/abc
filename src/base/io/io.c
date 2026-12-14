@@ -353,15 +353,18 @@ int IoCommandReadAiger( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Abc_Ntk_t * pNtk;
     char * pFileName;
-    int fCheck;
+    int fCheck, fBadOnly = 0;
     int c;
 
     fCheck = 1;
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "ch" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "bch" ) ) != EOF )
     {
         switch ( c )
         {
+            case 'b':
+                fBadOnly ^= 1;
+                break;
             case 'c':
                 fCheck ^= 1;
                 break;
@@ -376,7 +379,7 @@ int IoCommandReadAiger( Abc_Frame_t * pAbc, int argc, char ** argv )
     // get the input file name
     pFileName = argv[globalUtilOptind];
     // read the file using the corresponding file reader
-    pNtk = Io_Read( pFileName, IO_FILE_AIGER, fCheck, 0 );
+    pNtk = fBadOnly ? Io_ReadAigerWithOptions( pFileName, fCheck, 1 ) : Io_Read( pFileName, IO_FILE_AIGER, fCheck, 0 );
     if ( pNtk == NULL )
         return 1;
     // replace the current network
@@ -385,8 +388,9 @@ int IoCommandReadAiger( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    fprintf( pAbc->Err, "usage: read_aiger [-ch] <file>\n" );
+    fprintf( pAbc->Err, "usage: read_aiger [-bch] <file>\n" );
     fprintf( pAbc->Err, "\t         reads the network in the AIGER format (http://fmv.jku.at/aiger)\n" );
+    fprintf( pAbc->Err, "\t-b     : skip ordinary outputs when bad-state properties are present [default = %s]\n", fBadOnly? "yes":"no" );
     fprintf( pAbc->Err, "\t-c     : toggle network check after reading [default = %s]\n", fCheck? "yes":"no" );
     fprintf( pAbc->Err, "\t-h     : prints the command summary\n" );
     fprintf( pAbc->Err, "\tfile   : the name of a file to read\n" );

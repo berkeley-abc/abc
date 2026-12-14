@@ -488,12 +488,16 @@ int Abc_CommandAbc9Read( Abc_Frame_t * pAbc, int argc, char ** argv )
     int fGiaSimple = 0;
     int fSkipStrash = 0;
     int fNewReader = 0;
+    int fBadOnly = 0;
     int fDetectXors = 0;
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "csxmnlpvh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "bcsxmnlpvh" ) ) != EOF )
     {
         switch ( c )
         {
+        case 'b':
+            fBadOnly ^= 1;
+            break;
         case 'c':
             fGiaSimple ^= 1;
             break;
@@ -522,6 +526,8 @@ int Abc_CommandAbc9Read( Abc_Frame_t * pAbc, int argc, char ** argv )
             goto usage;
         }
     }
+    if ( fBadOnly && (fNewReader || fMiniAig || fMiniAig2 || fMiniLut) )
+        goto usage;
     pArgvNew = argv + globalUtilOptind;
     nArgcNew = argc - globalUtilOptind;
     if ( nArgcNew != 1 )
@@ -559,7 +565,7 @@ int Abc_CommandAbc9Read( Abc_Frame_t * pAbc, int argc, char ** argv )
     else
     {
         // Strashing can merge the private products of serialized XORs.
-        pAig = Gia_AigerRead( FileName, fGiaSimple, fSkipStrash || fDetectXors, 0 );
+        pAig = Gia_AigerReadWithOptions( FileName, fGiaSimple, fSkipStrash || fDetectXors, 0, fBadOnly );
         if ( pAig && fDetectXors )
         {
             Gia_Man_t * pTemp;
@@ -573,8 +579,9 @@ int Abc_CommandAbc9Read( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: &r [-csxmnlvh] <file>\n" );
+    Abc_Print( -2, "usage: &r [-bcsxmnlvh] <file>\n" );
     Abc_Print( -2, "\t         reads the current AIG from the AIGER file\n" );
+    Abc_Print( -2, "\t-b     : skip ordinary outputs when bad-state properties are present [default = %s]\n", fBadOnly? "yes": "no" );
     Abc_Print( -2, "\t-c     : toggles reading simple AIG [default = %s]\n", fGiaSimple? "yes": "no" );
     Abc_Print( -2, "\t-s     : toggles structural hashing while reading [default = %s]\n", !fSkipStrash? "yes": "no" );
     Abc_Print( -2, "\t-x     : recover native XORs from consecutive private AND triples (skip strashing) [default = %s]\n", fDetectXors? "yes": "no" );
