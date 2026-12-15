@@ -1204,7 +1204,12 @@ struct ModuleImporter
             if (const auto* conversion = value_expression.as_if<ConversionExpression>())
                 return self(self, conversion->operand());
             if (const auto* member = value_expression.as_if<MemberAccessExpression>())
-                return member->member.as_if<ValueSymbol>();
+            {
+                // Field symbols are shared by every struct instance and array element, so a packed field
+                // cannot be identified by its symbol; its selects are ordinary packed range selects.
+                const auto* field = member->member.as_if<ValueSymbol>();
+                return field && field->getType().isIntegral() ? nullptr : field;
+            }
             return referenced_value(value_expression);
         };
         const ValueSymbol* value = select ? selected_base(selected_base, select->value()) : nullptr;
