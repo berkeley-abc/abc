@@ -46,6 +46,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -176,6 +177,103 @@ static unsigned normalize_bare_parameter_overrides(std::string_view source, std:
     }
     if (count) normalized.append(source.substr(copied));
     return count;
+}
+
+struct dotf_contents
+{
+    std::vector<std::string> files, incdirs, defines;
+};
+
+static bool read_dotf(const std::string& path, dotf_contents& out, std::unordered_set<std::string>& seen)
+{
+    if (!seen.insert(path).second)
+        return true;
+    std::ifstream in(path);
+    if (!in)
+    {
+        std::fprintf(stderr, "sn-slang: cannot read file list '%s'\n", path.c_str());
+        return false;
+    }
+    auto split_plus = [](const std::string& text, std::vector<std::string>& dest) {
+        size_t pos = 0;
+        while (pos <= text.size())
+        {
+            size_t next = text.find('+', pos);
+            if (next == std::string::npos)
+                next = text.size();
+            if (next > pos)
+                dest.emplace_back(text.substr(pos, next - pos));
+            pos = next + 1;
+        }
+    };
+    std::string line;
+    bool include_next = false;
+    while (std::getline(in, line))
+    {
+        if (auto comment = line.find("//"); comment != std::string::npos)
+            line.erase(comment);
+        size_t pos = 0;
+        while (pos < line.size())
+        {
+            while (pos < line.size() && std::isspace((unsigned char)line[pos]))
+                pos++;
+            size_t end = pos;
+            while (end < line.size() && !std::isspace((unsigned char)line[end]))
+                end++;
+            if (end == pos)
+                break;
+            std::string token = line.substr(pos, end - pos);
+            pos = end;
+            if (include_next)
+            {
+                include_next = false;
+                if (!read_dotf(token, out, seen))
+                    return false;
+            }
+            else if (token == "-f" || token == "-F" || token == "-file")
+                include_next = true;
+            else if (token.rfind("+incdir+", 0) == 0)
+                split_plus(token.substr(8), out.incdirs);
+            else if (token.rfind("+define+", 0) == 0)
+                split_plus(token.substr(8), out.defines);
+            else if (token[0] == '+')
+                continue;
+            else if (token[0] == '-')
+            {
+                std::fprintf(stderr, "sn-slang: unsupported option '%s' in file list '%s'\n", token.c_str(),
+                             path.c_str());
+                return false;
+            }
+            else
+                out.files.push_back(token);
+        }
+    }
+    return true;
+}
+
+static bool add_library_unit(driver::Driver& driver, const char* spec)
+{
+    const char* equals = spec ? std::strchr(spec, '=') : nullptr;
+    if (!equals || equals == spec || !equals[1])
+    {
+        std::fprintf(stderr, "sn-slang: library unit must be name=file.f\n");
+        return false;
+    }
+    std::string name(spec, equals);
+    dotf_contents contents;
+    std::unordered_set<std::string> seen;
+    if (!read_dotf(equals + 1, contents, seen))
+        return false;
+    // The same file may be listed twice; the first occurrence decides the order.
+    std::unordered_set<std::string> unique;
+    std::vector<std::string> files;
+    for (auto& file : contents.files)
+        if (unique.insert(file).second)
+            files.push_back(file);
+    if (files.empty())
+        return true;
+    driver.sourceLoader.addSeparateUnit(files, contents.incdirs, contents.defines, name, {});
+    return true;
 }
 
 static void add_source_with_legacy_parameter_compat(driver::Driver& driver, const char* path)
@@ -11091,7 +11189,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int include_directory_count = 0, const char* const* include_directories = nullptr,
                                    int library_source_count = 0, const char* const* library_sources = nullptr,
                                    const char* port_layout_file = nullptr, bool preserve_state = false,
-                                   bool systemverilog_all = false)
+                                   int library_map_count = 0, const char* const* library_maps = nullptr,
+                                   bool systemverilog_all = false,
+                                   int library_unit_count = 0, const char* const* library_units = nullptr)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -11202,6 +11302,20 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         }
         driver.options.defines.emplace_back(defines[i]);
     }
+    for (int i = 0; i < library_map_count; i++)
+    {
+        if (!library_maps || !library_maps[i] || !*library_maps[i])
+        {
+            std::fprintf(stderr, "sn-slang: library map path cannot be empty\n");
+            return nullptr;
+        }
+        driver.sourceLoader.addLibraryMaps(library_maps[i], {}, driver.createParseOptionBag());
+    }
+    for (int i = 0; i < library_unit_count; i++)
+    {
+        if (!add_library_unit(driver, library_units ? library_units[i] : nullptr))
+            return nullptr;
+    }
     for (int i = 0; i < file_count; i++)
     {
         if (!file_paths[i])
@@ -11214,9 +11328,14 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     if (!driver.processOptions() || !driver.parseAllSources())
         return nullptr;
 
+    std::vector<std::string> unit_names;
+    for (int i = 0; i < library_unit_count; i++)
+        if (library_units && library_units[i] && std::strchr(library_units[i], '='))
+            unit_names.emplace_back(library_units[i], std::strchr(library_units[i], '='));
     sn_library_t* parsed_library = nullptr;
     if (!libraries.empty() &&
-        !sn_slang_liberty::add_interfaces(driver, libraries, top_module, liberty_cache_dir, parsed_library))
+        !sn_slang_liberty::add_interfaces(driver, libraries, top_module, liberty_cache_dir, parsed_library,
+                                          unit_names))
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
@@ -11499,7 +11618,9 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->liberty_count, options->liberty_files, options->unknown_module_policy,
                           options->liberty_cache_dir, options->include_directory_count, options->include_directories,
                           options->library_source_count, options->library_sources, options->port_layout_file,
-                          options->preserve_state, options->systemverilog_all);
+                          options->preserve_state, options->library_map_count, options->library_maps,
+                          options->systemverilog_all, options->library_unit_count,
+                          options->library_units);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

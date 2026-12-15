@@ -105,7 +105,8 @@ inline sn_lib_t* load_library(const char* path, const char* cache_dir)
 }
 
 inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*>& paths, const char* top,
-                           const char* cache_dir, sn_library_t*& library)
+                           const char* cache_dir, sn_library_t*& library,
+                           const std::vector<std::string>& library_names = {})
 {
     if (!top || !*top)
         return error("an explicit -M top is required with -L");
@@ -221,6 +222,15 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
         auto tree = syntax::SyntaxTree::fromText(source, driver.sourceManager, "<Liberty interfaces>");
         tree->isLibraryUnit = true;
         driver.syntaxTrees.push_back(std::move(tree));
+        // A config `liblist` only searches the named libraries, so each one also gets the interfaces.
+        for (const auto& name : library_names)
+        {
+            auto* lib = driver.sourceLoader.getOrAddLibrary(name);
+            auto lib_tree = syntax::SyntaxTree::fromText(source, driver.sourceManager, "<Liberty interfaces>", "",
+                                                         {}, lib);
+            lib_tree->isLibraryUnit = true;
+            driver.syntaxTrees.push_back(std::move(lib_tree));
+        }
     }
     library = owner.release();
     return true;
