@@ -342,10 +342,13 @@ struct ModuleImporter
 
     struct SelectedValue
     {
+        // A declared second dimension can contain negative indices, including -1.
+        static constexpr int64_t whole = INT64_MIN;
         const ValueSymbol* symbol;
         int64_t index;
-        int64_t bit = -1;
+        int64_t bit = whole;
 
+        bool has_bit() const { return bit != whole; }
         bool operator==(const SelectedValue&) const = default;
     };
 
@@ -1203,8 +1206,10 @@ struct ModuleImporter
         auto selected_base = [&](auto&& self, const Expression& value_expression) -> const ValueSymbol* {
             if (const auto* conversion = value_expression.as_if<ConversionExpression>())
                 return self(self, conversion->operand());
-            if (const auto* member = value_expression.as_if<MemberAccessExpression>())
-                return member->member.as_if<ValueSymbol>();
+            // A field symbol has no storage of its own. Let the general lvalue
+            // path keep both the enclosing variable and the field offset.
+            if (value_expression.as_if<MemberAccessExpression>())
+                return nullptr;
             return referenced_value(value_expression);
         };
         const ValueSymbol* value = select ? selected_base(selected_base, select->value()) : nullptr;
@@ -1229,7 +1234,7 @@ struct ModuleImporter
 
     uint32_t selected_width(const SelectedValue& selected) const
     {
-        if (selected.bit >= 0)
+        if (selected.has_bit())
         {
             const Type* first = selected.symbol->getType().getArrayElementType();
             const Type* second = first ? first->getArrayElementType() : nullptr;
@@ -1252,7 +1257,7 @@ struct ModuleImporter
 
     bool selected_is_signed(const SelectedValue& selected) const
     {
-        if (selected.bit >= 0)
+        if (selected.has_bit())
         {
             const Type* first = selected.symbol->getType().getArrayElementType();
             const Type* second = first ? first->getArrayElementType() : nullptr;
@@ -1266,34 +1271,33 @@ struct ModuleImporter
     {
         std::string name(selected.symbol->name);
         name += "_" + std::to_string(selected.index);
-        if (selected.bit >= 0)
+        if (selected.has_bit())
             name += "_" + std::to_string(selected.bit);
         return name;
     }
 
+    bool has_direct_selected_driver(const SelectedValue& selected) const
+    {
+        return selected_values.contains(selected) || selected_assignments.contains(selected) ||
+               (active_procedural_values && active_procedural_values->selected_values.contains(selected));
+    }
+
     bool has_selected_driver(const SelectedValue& selected) const
     {
-        auto has_direct_driver = [&](const SelectedValue& value) {
-            return selected_values.contains(value) || selected_assignments.contains(value) ||
-                   (active_procedural_values && active_procedural_values->selected_values.contains(value));
-        };
-        if (has_direct_driver(selected))
+        if (has_direct_selected_driver(selected))
             return true;
-        if (selected.bit >= 0)
+        if (selected.has_bit())
             return false;
         const Type* element_type = selected.symbol->getType().getArrayElementType();
-        if (!element_type)
+        if (!element_type || !element_type->hasFixedRange())
             return false;
         ConstantRange range = element_type->getFixedRange();
-        uint32_t bits = width(*element_type);
-        for (uint32_t offset = 0; offset < bits; offset++)
+        for (uint32_t offset = 0; offset < range.width(); offset++)
         {
-            int64_t bit_index = range.isDescending() ? int64_t(range.right) + offset
-                                                     : int64_t(range.right) - offset;
-            if (!has_direct_driver(SelectedValue{selected.symbol, selected.index, bit_index}))
+            if (!has_direct_selected_driver({selected.symbol, selected.index, selected_bit_index(range, offset)}))
                 return false;
         }
-        return bits != 0;
+        return range.width() != 0;
     }
 
     std::optional<MemoryElement> memory_element(const Expression& expression) const
@@ -1363,10 +1367,12 @@ struct ModuleImporter
 
     static bool index_is_representable(int64_t index, uint32_t bits, bool is_signed)
     {
+        if (!bits)
+            return false;
+        if (!is_signed)
+            return index >= 0 && (bits >= 63 || uint64_t(index) < (uint64_t(1) << bits));
         if (bits >= 64)
             return true;
-        if (!is_signed)
-            return index >= 0 && uint64_t(index) < (uint64_t(1) << bits);
         int64_t limit = int64_t(1) << (bits - 1);
         return index >= -limit && index < limit;
     }
@@ -1624,6 +1630,19 @@ struct ModuleImporter
         return sn_module_add_const(module, bits, sn_obj_is_signed(module, object), words.data(), nullptr);
     }
 
+    // Read the typed value after procedural evaluation, including any truncation
+    // or sign conversion. A signal or a value carrying X/Z remains dynamic.
+    std::optional<SVInt> known_integer(sn_obj_id_t object) const
+    {
+        sn_obj_type_t type = sn_obj_type(module, object);
+        uint32_t bits = sn_obj_width(module, object);
+        if ((type != SN_CONST0 && type != SN_CONST1 && type != SN_CONST) || !bits || bits > 64 ||
+            constant_valid_masks.contains(object))
+            return std::nullopt;
+        uint64_t value = sn_const_word(module, object, 0) | (uint64_t(sn_const_word(module, object, 1)) << 32);
+        return SVInt(bits, value, sn_obj_is_signed(module, object));
+    }
+
     std::optional<int64_t> procedural_constant_integer(const Expression& expression,
                                                        const ProceduralValues& environment)
     {
@@ -1675,18 +1694,8 @@ struct ModuleImporter
         auto found = symbol ? environment.values.find(symbol) : environment.values.end();
         if (found == environment.values.end())
             return std::nullopt;
-        sn_obj_id_t object = materialize_constant_slice(found->second);
-        sn_obj_type_t type = sn_obj_type(module, object);
-        uint32_t bits = sn_obj_width(module, object);
-        if ((type != SN_CONST0 && type != SN_CONST1 && type != SN_CONST) || !bits || bits > 64)
-            return std::nullopt;
-        uint64_t value = 0;
-        for (uint32_t bit = 0; bit < bits; bit++)
-            if (sn_const_bit(module, object, bit))
-                value |= uint64_t(1) << bit;
-        if (sn_obj_is_signed(module, object) && bits < 64 && (value & (uint64_t(1) << (bits - 1))))
-            value |= UINT64_MAX << bits;
-        return int64_t(value);
+        auto value = known_integer(materialize_constant_slice(found->second));
+        return value ? value->as<int64_t>() : std::nullopt;
     }
 
     sn_obj_id_t normalize_condition(sn_obj_id_t condition)
@@ -1890,6 +1899,36 @@ struct ModuleImporter
         // Preserve the interpretation without changing a shared driver's attributes.
         return sn_obj_is_signed(module, result) == is_signed ? result
             : sn_module_add_operator(module, SN_POS, total_width, is_signed, 1, &result, nullptr);
+    }
+
+    // A packed word may have continuous drivers for some fields and separate
+    // procedural drivers for the others. Include both before padding any gaps.
+    sn_obj_id_t materialize_partial_word(const ValueSymbol& symbol, std::vector<PartialDriver> drivers)
+    {
+        const Type& type = symbol.getType();
+        uint32_t bits = width(type);
+        if (type.isIntegral())
+        {
+            const Type* element = type.getArrayElementType();
+            uint32_t stride = element ? width(*element) : 1;
+            ConstantRange range = type.getFixedRange();
+            for (uint32_t i = 0; i < range.width(); ++i)
+            {
+                SelectedValue selected{&symbol, selected_bit_index(range, i)};
+                if (!selected_assignments.contains(selected) &&
+                    !combinational_selected_placeholders.contains(selected) &&
+                    !sequential_selected_registers.contains(selected))
+                    continue;
+                sn_obj_id_t value = lower_selected(selected);
+                if (value == SN_INVALID_ID || !add_partial_driver(drivers, bits, i * stride, stride, value))
+                {
+                    std::fprintf(stderr, "sn-slang: overlapping or invalid selected driver for '%.*s'\n",
+                                 int(symbol.name.size()), symbol.name.data());
+                    return SN_INVALID_ID;
+                }
+            }
+        }
+        return materialize_partial_drivers(bits, type.isSigned(), drivers);
     }
 
     static const ValueSymbol* interface_member_value(const Symbol* connection,
@@ -2418,6 +2457,15 @@ struct ModuleImporter
             bool target_signed = conversion->type->isSigned();
             if (operand_bits == bits && operand_signed == target_signed)
                 return operand;
+            if (active_procedural_values && bits <= 64)
+            {
+                if (auto known = known_integer(operand))
+                {
+                    if (conversion->conversionKind == ConversionKind::Propagated)
+                        known->setSigned(target_signed);
+                    return lower_integer(known->resize(bits), *conversion->type);
+                }
+            }
             sn_obj_id_t fanin = operand;
             // An explicit cast or an assignment-style conversion extends by the operand's own
             // signedness, and the target signedness only applies to the widened value, so
@@ -2808,6 +2856,21 @@ struct ModuleImporter
             uint32_t bits = width(*binary->type);
             if (fanins[0] == SN_INVALID_ID || fanins[1] == SN_INVALID_ID || !bits)
                 return SN_INVALID_ID;
+            // Keep a procedural index constant across assignments, compound operators
+            // and function calls. Slang has already determined the expression width.
+            if (active_procedural_values && bits <= 64 && (type == SN_ADD || type == SN_SUB || type == SN_MUL))
+            {
+                auto left = known_integer(fanins[0]);
+                auto right = known_integer(fanins[1]);
+                if (left && right)
+                {
+                    bool sign = left->isSigned() && right->isSigned();
+                    left->setSigned(sign);
+                    right->setSigned(sign);
+                    SVInt a = left->resize(bits), b = right->resize(bits);
+                    return lower_integer(type == SN_ADD ? a + b : type == SN_SUB ? a - b : a * b, *binary->type);
+                }
+            }
             if (binary->op == BinaryOperator::Equality || binary->op == BinaryOperator::Inequality ||
                 binary->op == BinaryOperator::CaseEquality || binary->op == BinaryOperator::CaseInequality ||
                 binary->op == BinaryOperator::WildcardEquality || binary->op == BinaryOperator::WildcardInequality)
@@ -3418,19 +3481,22 @@ struct ModuleImporter
                 if (!lower_structured_range(*root, root_offset, bits))
                     return SN_INVALID_ID;
                 auto cached = values.find(root);
-                if (cached != values.end() && uint64_t(root_offset) + bits <= sn_obj_width(module, cached->second))
+                if (!active_procedural_values && cached != values.end() &&
+                    uint64_t(root_offset) + bits <= sn_obj_width(module, cached->second))
                     return sn_module_add_slice(module, cached->second, int32_t(root_offset + bits - 1),
                                                int32_t(root_offset), nullptr);
                 auto partial = partial_value_drivers.find(root);
-                if (partial != partial_value_drivers.end())
+                if (partial != partial_value_drivers.end() &&
+                    !(active_procedural_values && active_procedural_values->values.contains(root)))
                 {
-                    sn_obj_id_t packed = materialize_partial_drivers(width(root->getType()),
-                                                                     root->getType().isSigned(),
-                                                                     partial->second);
+                    sn_obj_id_t packed = materialize_partial_word(*root, partial->second);
+                    if (packed == SN_INVALID_ID)
+                        return SN_INVALID_ID;
                     // Cache the packed view. A later partial driver invalidates this entry in
                     // bind_analyzed_lvalue(), so repeated field reads share the aggregate without hiding a
                     // subsequently discovered field assignment.
-                    values.insert_or_assign(root, packed);
+                    if (!active_procedural_values)
+                        values.insert_or_assign(root, packed);
                     if (uint64_t(root_offset) + bits <= sn_obj_width(module, packed))
                         return sn_module_add_slice(module, packed, int32_t(root_offset + bits - 1),
                                                    int32_t(root_offset), nullptr);
@@ -3599,6 +3665,12 @@ struct ModuleImporter
             auto procedural_it = active_procedural_values->values.find(&symbol);
             if (procedural_it != active_procedural_values->values.end())
                 return procedural_it->second;
+            // A read view cached before this block can predate its blocking writes.
+            if (auto it = partial_value_drivers.find(&symbol);
+                it != partial_value_drivers.end() && !primitive_value_drivers.contains(&symbol) &&
+                values.contains(&symbol) && !combinational_placeholders.contains(&symbol) &&
+                !continuous_loops.contains(&symbol))
+                return materialize_partial_word(symbol, it->second);
         }
         auto value_it = values.find(&symbol);
         if (value_it != values.end())
@@ -3658,36 +3730,14 @@ struct ModuleImporter
         auto partial_it = partial_value_drivers.find(&symbol);
         if (assignment_it == assignments.end() && partial_it != partial_value_drivers.end())
         {
-            uint32_t bits = width(symbol.getType());
-            // Instance outputs use partial drivers, while simple continuous element assignments are collected
-            // separately. Include both before caching the aggregate, or neighboring assigned bits disappear.
-            auto drivers = partial_it->second;
-            const Type& type = symbol.getType();
-            if (type.isIntegral() && type.hasFixedRange())
-            {
-                const Type* element_type = type.getArrayElementType();
-                uint32_t element_bits = element_type ? width(*element_type) : 1;
-                ConstantRange range = type.getFixedRange();
-                for (const SelectedValue& selected : selected_assignment_order)
-                {
-                    if (selected.symbol != &symbol || selected.bit >= 0 || selected.index < INT32_MIN ||
-                        selected.index > INT32_MAX || !range.containsPoint(int32_t(selected.index)))
-                        continue;
-                    uint32_t offset = uint32_t(range.translateIndex(int32_t(selected.index))) * element_bits;
-                    sn_obj_id_t driver = lower_selected(selected);
-                    if (driver == SN_INVALID_ID || !add_partial_driver(drivers, bits, offset, element_bits, driver))
-                    {
-                        std::fprintf(stderr, "sn-slang: overlapping or invalid selected driver for '%.*s'\n",
-                                     int(symbol.name.size()), symbol.name.data());
-                        return SN_INVALID_ID;
-                    }
-                }
-            }
-            sn_obj_id_t result = materialize_partial_drivers(bits, symbol.getType().isSigned(), drivers);
+            sn_obj_id_t result = materialize_partial_word(symbol, partial_it->second);
+            if (result == SN_INVALID_ID)
+                return SN_INVALID_ID;
             result = merge_primitive_drivers(symbol, result);
             if (result == SN_INVALID_ID)
                 return SN_INVALID_ID;
-            values.emplace(&symbol, result);
+            if (!active_procedural_values)
+                values.emplace(&symbol, result);
             return result;
         }
         if (assignment_it == assignments.end() && primitive_value_drivers.contains(&symbol))
@@ -3751,10 +3801,8 @@ struct ModuleImporter
                     int64_t element_index = range.isDescending() ? int64_t(range.right) + i
                                                                   : int64_t(range.right) - i;
                     SelectedValue selected{&symbol, element_index};
-                    bool has_procedural_value = active_procedural_values &&
-                                                active_procedural_values->selected_values.contains(selected);
-                    if (!has_procedural_value && !selected_values.contains(selected) &&
-                        !selected_assignments.contains(selected))
+                    // Separate assignments to all bits of a word also drive that word.
+                    if (!has_selected_driver(selected))
                         break;
                     sn_obj_id_t element = lower_selected(selected);
                     if (element == SN_INVALID_ID)
@@ -3766,7 +3814,9 @@ struct ModuleImporter
                     sn_obj_id_t result =
                         element_count == 1 ? elements[0]
                                            : sn_module_add_concat(module, element_count, elements.data(), nullptr);
-                    values.emplace(&symbol, result);
+                    // Blocking writes may replace a piece before the next read.
+                    if (!active_procedural_values)
+                        values.emplace(&symbol, result);
                     return result;
                 }
             }
@@ -3881,7 +3931,7 @@ struct ModuleImporter
             uint32_t first_width = width(*first_type);
             uint64_t offset = uint64_t(outer_range.translateIndex(int32_t(selected.index))) * first_width;
             uint32_t bits = first_width;
-            if (selected.bit >= 0)
+            if (selected.has_bit())
             {
                 const Type* second_type = first_type->isUnpackedArray() ? first_type->getArrayElementType() : nullptr;
                 if (!first_type->hasFixedRange() || selected.bit < INT32_MIN || selected.bit > INT32_MAX)
@@ -3931,20 +3981,18 @@ struct ModuleImporter
                 return result;
             }
             const Type* element_type =
-                selected.bit < 0 ? selected.symbol->getType().getArrayElementType() : nullptr;
+                !selected.has_bit() ? selected.symbol->getType().getArrayElementType() : nullptr;
             uint32_t bits = element_type ? width(*element_type) : 0;
             if (element_type && bits && element_type->hasFixedRange())
             {
                 ConstantRange range = element_type->getFixedRange();
-                uint32_t element_count = element_type->isUnpackedArray() ? uint32_t(range.width()) : bits;
+                uint32_t element_count = uint32_t(range.width());
                 std::vector<sn_obj_id_t> elements;
                 elements.reserve(element_count);
                 for (uint32_t offset = 0; offset < element_count; offset++)
                 {
-                    int64_t bit_index = range.isDescending() ? int64_t(range.right) + offset
-                                                              : int64_t(range.right) - offset;
-                    SelectedValue selected_bit{selected.symbol, selected.index, bit_index};
-                    if (!selected_values.contains(selected_bit) && !selected_assignments.contains(selected_bit))
+                    SelectedValue selected_bit{selected.symbol, selected.index, selected_bit_index(range, offset)};
+                    if (!has_direct_selected_driver(selected_bit))
                         break;
                     sn_obj_id_t bit = lower_selected(selected_bit);
                     if (bit == SN_INVALID_ID)
@@ -3956,7 +4004,8 @@ struct ModuleImporter
                     sn_obj_id_t result = element_count == 1
                                              ? elements[0]
                                              : sn_module_add_concat(module, element_count, elements.data(), nullptr);
-                    selected_values.emplace(selected, result);
+                    if (!active_procedural_values)
+                        selected_values.emplace(selected, result);
                     return result;
                 }
             }
@@ -5689,23 +5738,18 @@ struct ModuleImporter
             }
             if (uint64_t(target_offset) + target_width > total_width)
                 return false;
-            if (!variable->symbol->getType().hasFixedRange())
+            // Offsets are in bits. A selected target names a complete array element,
+            // even when the assignment only touches one field of that element.
+            const Type& type = variable->symbol->getType();
+            const Type* element = type.getArrayElementType();
+            uint32_t stride = element ? width(*element) : 1;
+            if (!stride || !target_width)
+                return false;
+            uint32_t last = (target_offset + target_width - 1) / stride;
+            for (uint32_t physical = target_offset / stride; physical <= last; physical++)
             {
-                // Structs have a well-defined bitstream layout but no scalar index range. Use physical bit
-                // positions as selected targets so disjoint fields can be updated by separate generated processes.
-                for (uint32_t physical = target_offset; physical < target_offset + target_width; physical++)
-                {
-                    SelectedValue selected{variable->symbol, physical};
-                    if (selected_seen.emplace(selected).second)
-                        selected_targets.push_back(selected);
-                }
-                return true;
-            }
-            ConstantRange range = variable->symbol->getType().getFixedRange();
-            for (uint32_t physical = target_offset; physical < target_offset + target_width; physical++)
-            {
-                int64_t index = range.isDescending() ? int64_t(range.right) + physical
-                                                     : int64_t(range.right) - physical;
+                // Structs without a declared range use physical bit positions.
+                int64_t index = type.hasFixedRange() ? selected_bit_index(type.getFixedRange(), physical) : physical;
                 SelectedValue selected{variable->symbol, index};
                 if (selected_seen.emplace(selected).second)
                     selected_targets.push_back(selected);
@@ -5791,36 +5835,10 @@ struct ModuleImporter
                                       std::unordered_set<SelectedValue, SelectedValueHash>& selected_seen,
                                       uint64_t offset = 0, uint32_t span = 0)
     {
-        if (const auto* variable = std::get_if<sn_lvalue_t::variable_t>(&lvalue.descriptor))
-        {
-            if (is_automatic_value(*variable->symbol))
-                return true;
-            uint32_t total_width = width(variable->symbol->getType());
-            if (!span)
-                span = lvalue.width;
-            if (offset + span > total_width)
-                return false;
-            if (!offset && span == total_width)
-            {
-                if (seen.emplace(variable->symbol).second)
-                    targets.push_back(variable->symbol);
-                return true;
-            }
-            for (uint32_t physical = uint32_t(offset); physical < offset + span; physical++)
-            {
-                int64_t index = physical;
-                if (variable->symbol->getType().hasFixedRange())
-                {
-                    ConstantRange range = variable->symbol->getType().getFixedRange();
-                    index = range.isDescending() ? int64_t(range.right) + physical
-                                                 : int64_t(range.right) - physical;
-                }
-                SelectedValue selected{variable->symbol, index};
-                if (selected_seen.emplace(selected).second)
-                    selected_targets.push_back(selected);
-            }
-            return true;
-        }
+        if (std::holds_alternative<sn_lvalue_t::variable_t>(lvalue.descriptor))
+            return offset <= UINT32_MAX &&
+                   collect_analyzed_procedural_lvalue(lvalue, targets, selected_targets, seen, selected_seen,
+                                                      uint32_t(offset), span);
         if (const auto* element = std::get_if<sn_lvalue_t::array_element_t>(&lvalue.descriptor))
         {
             const Type& type = element->symbol->getType();
@@ -6535,12 +6553,12 @@ struct ModuleImporter
             SelectedValue whole{target.symbol, target.index};
             if (undriven_values.erase(target.symbol))
                 values.erase(target.symbol);
-            if (target.bit >= 0 && undriven_selected_values.erase(whole))
+            if (target.has_bit() && undriven_selected_values.erase(whole))
                 selected_values.erase(whole);
             if (held && (values.contains(target.symbol) || partial_selected_drivers.contains(target) ||
                          assignments.contains(target.symbol) || selected_assignments.contains(target) ||
                          (selected_values.contains(target) && !undriven_selected_values.contains(target)) ||
-                         (target.bit >= 0 && selected_values.contains(whole))))
+                         (target.has_bit() && selected_values.contains(whole))))
                 continue;
             if (undriven_selected_values.erase(target))
                 selected_values.erase(target);
@@ -6568,6 +6586,41 @@ struct ModuleImporter
             selected_values.emplace(target, pair.out);
         }
         return true;
+    }
+
+    // A clocked write to one field should not create hold registers for
+    // sibling fields. Instance outputs are bound already. Continuous drivers
+    // are still descriptors until all the register outputs are available.
+    std::vector<bool> externally_driven_elements(const ValueSymbol& symbol)
+    {
+        const Type& type = symbol.getType();
+        const Type* element = type.getArrayElementType();
+        uint32_t stride = element ? width(*element) : 1;
+        std::vector<bool> driven;
+        auto cover = [&](uint32_t offset, uint32_t count) {
+            uint64_t end = uint64_t(offset) + count;
+            if (!stride || end > uint64_t(type.getFixedRange().width()) * stride)
+                return;
+            if (driven.empty())
+                driven.resize(type.getFixedRange().width());
+            uint32_t first = offset / stride + (offset % stride != 0);
+            for (uint32_t i = first; i < end / stride; ++i)
+                driven[i] = true;
+        };
+        if (auto it = partial_value_drivers.find(&symbol); it != partial_value_drivers.end())
+            for (const auto& driver : it->second)
+                cover(driver.offset, driver.width);
+        if (auto it = structured_drivers.find(&symbol); it != structured_drivers.end())
+            for (const auto* assignment : it->second)
+            {
+                std::string error;
+                auto lhs = analyze_lvalue(assignment->left(), error);
+                const ValueSymbol* root = nullptr;
+                uint32_t offset = 0;
+                if (lhs && static_lvalue_span(*lhs, root, offset) && root == &symbol)
+                    cover(offset, lhs->width);
+            }
+        return driven;
     }
 
     bool prepare_sequential_blocks()
@@ -6647,8 +6700,8 @@ struct ModuleImporter
                               if (seen.contains(target.symbol))
                                   return true;
                               SelectedValue whole = target;
-                              whole.bit = -1;
-                              return target.bit >= 0 && selected_seen.contains(whole);
+                              whole.bit = SelectedValue::whole;
+                              return target.has_bit() && selected_seen.contains(whole);
                           });
             if (!add_sequential_targets(sequential.targets, sequential.selected_targets, flags, false,
                                         pending.back().registers))
@@ -6661,7 +6714,7 @@ struct ModuleImporter
         std::unordered_set<SelectedValue, SelectedValueHash> split_elements;
         auto mark_part = [&](const SelectedValue& part) {
             split_symbols.insert(part.symbol);
-            if (part.bit >= 0)
+            if (part.has_bit())
                 split_elements.insert({part.symbol, part.index});
         };
         for (const auto& entry : selected_values)
@@ -6696,9 +6749,12 @@ struct ModuleImporter
                     return false;
                 constant_dead_values.erase(target);
                 ConstantRange range = target->getType().getFixedRange();
+                const auto driven = externally_driven_elements(*target);
                 for (uint32_t n = 0; n < range.width(); ++n)
                 {
                     SelectedValue part{target, int64_t(range.lower()) + n};
+                    if (!driven.empty() && driven[range.translateIndex(int32_t(part.index))])
+                        continue;
                     if ((!selected_values.contains(part) || undriven_selected_values.contains(part)) &&
                         !selected_assignments.contains(part))
                         state.held_parts.push_back(part);
@@ -6818,8 +6874,8 @@ struct ModuleImporter
                 if (seen.contains(target.symbol))
                     return true;
                 SelectedValue whole = target;
-                whole.bit = -1;
-                return target.bit >= 0 && selected_seen.contains(whole);
+                whole.bit = SelectedValue::whole;
+                return target.has_bit() && selected_seen.contains(whole);
             });
             // always_comb describes sensitivity and intent; it does not assign
             // omitted branches or unselected bits. Preserve their hold behavior
@@ -6978,6 +7034,33 @@ struct ModuleImporter
         return sn_module_add_operator(module, SN_BIT_OR, total_width, false, 2, merged_fanins, nullptr);
     }
 
+    sn_obj_id_t lower_increment(const UnaryExpression& expr, bool decrement, ProceduralValues& environment)
+    {
+        sn_obj_id_t old = lower_expression(expr.operand());
+        uint32_t bits = width(*expr.operand().type);
+        if (old == SN_INVALID_ID || !bits)
+            return SN_INVALID_ID;
+        sn_obj_id_t updated;
+        if (auto known = known_integer(old); known && known->getBitWidth() == bits)
+        {
+            // SVInt wraps at the declared width, including for narrow counters.
+            if (decrement)
+                --*known;
+            else
+                ++*known;
+            updated = lower_integer(*known, *expr.operand().type);
+        }
+        else
+        {
+            sn_obj_id_t fanins[] = {old, index_constant(bits, 1)};
+            updated = sn_module_add_operator(module, decrement ? SN_SUB : SN_ADD, bits,
+                                              expr.operand().type->isSigned(), 2, fanins, nullptr);
+        }
+        if (updated == SN_INVALID_ID || !assign_procedural_lvalue(expr.operand(), updated, environment))
+            return SN_INVALID_ID;
+        return expr.op == UnaryOperator::Postincrement || expr.op == UnaryOperator::Postdecrement ? old : updated;
+    }
+
     bool assign_dynamic_procedural_lvalue(const sn_lvalue_t& lvalue, sn_obj_id_t value,
                                           ProceduralValues& environment)
     {
@@ -6994,6 +7077,44 @@ struct ModuleImporter
             std::vector<std::pair<sn_obj_id_t, int64_t>> conditions;
         };
         std::vector<Target> targets;
+        // A nested write can enumerate the same subscript for many outer
+        // choices. Evaluate each expression once, including side effects.
+        std::unordered_map<const Expression*, sn_obj_id_t> selectors;
+        // A constant selector covers its element unconditionally. For a dynamic
+        // selector compare only with representable indices. Truncating an index
+        // to build an equality would alias distinct elements of the array.
+        auto for_indices = [&](const Expression& expr, ConstantRange range, const auto& conditions, auto visit) {
+            auto [it, inserted] = selectors.try_emplace(&expr, SN_INVALID_ID);
+            if (inserted)
+            {
+                const auto* unary = expr.as_if<UnaryExpression>();
+                bool decrement = false;
+                it->second = unary && increment_or_decrement(unary->op, decrement)
+                                 ? lower_increment(*unary, decrement, environment)
+                                 : lower_expression(expr);
+            }
+            sn_obj_id_t selector = it->second;
+            if (selector == SN_INVALID_ID)
+                return false;
+            if (auto known = known_integer(selector))
+            {
+                known->setSigned(expr.type->isSigned());
+                if (!known->isSigned() && known->getActiveBits() > 31)
+                    return true;
+                auto index = known->as<int32_t>();
+                return !index || !range.containsPoint(*index) || visit(*index, conditions);
+            }
+            for (int64_t index = range.lower(); index <= range.upper(); index++)
+            {
+                if (!index_is_representable(index, sn_obj_width(module, selector), expr.type->isSigned()))
+                    continue;
+                auto next = conditions;
+                next.emplace_back(selector, index);
+                if (!visit(int32_t(index), std::move(next)))
+                    return false;
+            }
+            return true;
+        };
         auto enumerate = [&](auto&& self, const sn_lvalue_t& current, uint64_t offset,
                              std::vector<std::pair<sn_obj_id_t, int64_t>> conditions) -> bool {
             if (const auto* variable = std::get_if<sn_lvalue_t::variable_t>(&current.descriptor))
@@ -7020,17 +7141,7 @@ struct ModuleImporter
                 };
                 if (element->constant_index)
                     return add(*element->constant_index, std::move(conditions));
-                sn_obj_id_t selector = lower_expression(*element->selector);
-                if (selector == SN_INVALID_ID)
-                    return false;
-                for (int64_t index = range.lower(); index <= range.upper(); index++)
-                {
-                    auto next = conditions;
-                    next.emplace_back(selector, index);
-                    if (!add(index, std::move(next)))
-                        return false;
-                }
-                return true;
+                return for_indices(*element->selector, range, conditions, add);
             }
             if (const auto* select = std::get_if<sn_lvalue_t::select_t>(&current.descriptor))
             {
@@ -7043,57 +7154,46 @@ struct ModuleImporter
                         select->selection_kind == RangeSelectionKind::Simple)
                         return false;
                 }
-                sn_obj_id_t selector = lower_expression(*select->selector);
-                if (selector == SN_INVALID_ID)
-                    return false;
                 ConstantRange range = select->input_type->getFixedRange();
                 const Type* input_element = select->input_type->getArrayElementType();
                 uint32_t stride = input_element ? width(*input_element) : 1;
                 if (!stride)
                     return false;
-                for (int64_t index = range.lower(); index <= range.upper(); index++)
-                {
-                    ConstantRange selected{int32_t(index), int32_t(index)};
+                auto add = [&](int32_t index, auto next) {
+                    ConstantRange selected{index, index};
                     if (!select->element)
                     {
                         int64_t selection_width = select->constant_right.value_or(current.width);
                         if (selection_width <= 0 || selection_width > INT32_MAX ||
                             select->selection_kind == RangeSelectionKind::Simple)
-                            continue;
+                            return false;
                         auto indexed = ConstantRange::getIndexedRange(
-                            int32_t(index), int32_t(selection_width), range.isDescending(),
+                            index, int32_t(selection_width), range.isDescending(),
                             select->selection_kind == RangeSelectionKind::IndexedUp);
                         if (!indexed)
-                            continue;
+                            return true;
                         selected = *indexed;
                     }
                     if (!range.containsPoint(selected.left) || !range.containsPoint(selected.right))
-                        continue;
+                        return true;
                     int32_t ordinal = range.translateIndex(selected.right);
                     if (ordinal < 0)
-                        continue;
+                        return false;
                     uint64_t next_offset = offset + uint64_t(ordinal) * stride;
-                    if (next_offset > UINT32_MAX)
-                        return false;
-                    auto next = conditions;
-                    next.emplace_back(selector, index);
-                    if (!self(self, *select->inner, next_offset, std::move(next)))
-                        return false;
-                }
-                return true;
+                    return next_offset <= UINT32_MAX && self(self, *select->inner, next_offset, std::move(next));
+                };
+                return for_indices(*select->selector, range, conditions, add);
             }
             if (const auto* member = std::get_if<sn_lvalue_t::member_t>(&current.descriptor))
                 return self(self, *member->inner, offset + member->bit_offset, std::move(conditions));
             return false;
         };
 
-        bool enumerated = enumerate(enumerate, lvalue, 0, {});
-        if (!enumerated || targets.empty())
+        // An out-of-range write is a successful no-op.
+        if (!enumerate(enumerate, lvalue, 0, {}))
         {
-            std::fprintf(stderr,
-                         "sn-slang: unsupported dynamic procedural lvalue (descriptor=%zu, enumerated=%s, "
-                         "targets=%zu)\n",
-                         lvalue.descriptor.index(), enumerated ? "yes" : "no", targets.size());
+            std::fprintf(stderr, "sn-slang: unsupported dynamic procedural lvalue (descriptor=%zu)\n",
+                         lvalue.descriptor.index());
             return false;
         }
 
@@ -7544,7 +7644,7 @@ struct ModuleImporter
                 return false;
             int32_t ordinal = range.translateIndex(int32_t(*index));
             uint64_t offset = uint64_t(ordinal) * bits;
-            selected_bit->bit = -1;
+            selected_bit->bit = SelectedValue::whole;
             bool whole_element_target = environment.selected_values.contains(*selected_bit) ||
                                         sequential_selected_registers.contains(*selected_bit) ||
                                         combinational_selected_placeholders.contains(*selected_bit);
@@ -7591,6 +7691,9 @@ struct ModuleImporter
                 ConstantRange range = named->symbol.getType().getFixedRange();
                 for (int64_t index = range.lower(); index <= range.upper(); index++)
                 {
+                    if (!index_is_representable(index, sn_obj_width(module, selector),
+                                                element->selector().type->isSigned()))
+                        continue;
                     SelectedValue selected{&named->symbol, index};
                     auto current_it = environment.selected_values.find(selected);
                     sn_obj_id_t current = current_it == environment.selected_values.end() ? SN_INVALID_ID
@@ -7889,9 +7992,14 @@ struct ModuleImporter
             range && named_element(range->value()) &&
             !environment.values.contains(named_element(range->value())->symbol))
             return assign_procedural_lvalue_legacy(expression, value, environment);
-        if (const auto* range = expression.as_if<RangeSelectExpression>();
-            range && range->value().as_if<NamedValueExpression>())
-            return assign_procedural_lvalue_legacy(expression, value, environment);
+        if (const auto* range = expression.as_if<RangeSelectExpression>())
+        {
+            // A dynamic part select can have individual bit targets. Only a
+            // whole-word target can use the variable-shift implementation.
+            const auto* named = range->value().as_if<NamedValueExpression>();
+            if (named && (constant_integer(range->left()) || environment.values.contains(&named->symbol)))
+                return assign_procedural_lvalue_legacy(expression, value, environment);
+        }
         std::string error;
         auto lvalue = analyze_lvalue(expression, error, true);
         if (lvalue && !lvalue->is_static && !analyzed_lvalue_has_memory(*lvalue))
@@ -8367,18 +8475,9 @@ struct ModuleImporter
             if (unary && increment_or_decrement(unary->op, decrement))
             {
                 active_procedural_values = &environment;
-                sn_obj_id_t old_value = lower_expression(unary->operand());
+                sn_obj_id_t result = lower_increment(*unary, decrement, environment);
                 active_procedural_values = nullptr;
-                uint32_t bits = width(*unary->operand().type);
-                if (old_value == SN_INVALID_ID || !bits)
-                    return false;
-                std::vector<uint32_t> words(sn_const_word_count(bits));
-                words[0] = 1;
-                sn_obj_id_t one = sn_module_add_const(module, bits, false, words.data(), nullptr);
-                sn_obj_id_t fanins[2] = {old_value, one};
-                sn_obj_id_t updated = sn_module_add_operator(module, decrement ? SN_SUB : SN_ADD, bits,
-                                                              unary->operand().type->isSigned(), 2, fanins, nullptr);
-                return assign_procedural_lvalue(unary->operand(), updated, environment);
+                return result != SN_INVALID_ID;
             }
             if (call && !call->isSystemCall())
             {
@@ -9370,7 +9469,8 @@ struct ModuleImporter
             auto connect_value = [&](sn_obj_id_t placeholder, sn_obj_id_t value, uint32_t bits,
                                      bool is_signed, bool fully_assigned,
                                      const std::vector<PartialDriver>* external_drivers,
-                                     const ValueSymbol& target, int64_t index = 0, int64_t bit = -1) -> bool {
+                                     const ValueSymbol& target, int64_t index = 0,
+                                     int64_t bit = SelectedValue::whole) -> bool {
                 // Cache placeholder reachability within the combinational cone.
                 std::vector<uint8_t> dependency(module->obj_types.size);
                 auto depends_on = [&](auto&& self, sn_obj_id_t object) -> bool {
@@ -9798,9 +9898,9 @@ struct ModuleImporter
                     offset = uint64_t(selected.index) * element_bits;
                 }
                 uint32_t bits = sn_obj_width(module, pair.out);
-                if (selected.bit >= 0)
+                if (selected.has_bit())
                 {
-                    if (!element || !element->hasFixedRange() || selected.bit > INT32_MAX)
+                    if (!element || !element->hasFixedRange() || selected.bit < INT32_MIN || selected.bit > INT32_MAX)
                         return false;
                     ConstantRange range = element->getFixedRange();
                     if (!range.containsPoint(int32_t(selected.bit)))
@@ -10137,6 +10237,21 @@ struct ModuleImporter
                 continue;
             if (lower_selected(selected) == SN_INVALID_ID)
                 return false;
+        }
+        // A structured assignment can read a sibling field before its bit
+        // drivers are bound. Close that temporary LOOP with the final word,
+        // just as for a whole-object continuous assignment.
+        std::vector<std::pair<sn_obj_id_t, const ValueSymbol*>> pending;
+        for (const auto& [symbol, loop] : continuous_loops)
+            if (sn_obj_fanin(module, loop.in, 0) == SN_INVALID_ID && structured_drivers.contains(symbol))
+                pending.emplace_back(loop.in, symbol);
+        std::sort(pending.begin(), pending.end());
+        for (const auto& [input, symbol] : pending)
+        {
+            sn_obj_id_t word = lower_value(*symbol);
+            if (word == SN_INVALID_ID || word == continuous_loops.at(symbol).out)
+                return false;
+            sn_obj_connect(module, input, 0, word);
         }
         return true;
     }

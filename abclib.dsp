@@ -1254,6 +1254,10 @@ SOURCE=.\src\base\sn\snBlast.h
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snBlast2.h
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snBoundary.h
 # End Source File
 # Begin Source File

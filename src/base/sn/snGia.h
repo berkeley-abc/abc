@@ -47,6 +47,10 @@ Gia_Man_t * Sn_DesignExtractGia( const sn_design_t * pDesign, sn_module_id_t Top
 
 Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
     const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult );
+// Context-aware extraction. Both pResult and pReport are optional.
+Gia_Man_t * Sn_DesignToGia2( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
+    sn_blast2_stats_t * pReport );
 void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign, sn_module_id_t Top,
     const sn_blast_boundary_t * pBoundary, int fOmitLoops, int * pNonCanonical, int * pDuplicates );
 

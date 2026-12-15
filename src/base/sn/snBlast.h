@@ -58,6 +58,9 @@ static inline bool sn_blast_mode_has_transition(sn_blast_mode_t mode)
     return mode == SN_BLAST_SEQ || mode == SN_BLAST_TRANSITION;
 }
 
+typedef struct sn_blast_ctx_t sn_blast_ctx_t;
+typedef int* (*sn_blast_special_eval_fn)(sn_blast_ctx_t* ctx, sn_obj_id_t object);
+
 typedef struct sn_blast_options_t
 {
     sn_blast_mul_mode_t mul_mode;
@@ -97,12 +100,19 @@ typedef struct sn_blast_options_t
     // gates supply every output; seeded boundaries report each output object.
     void (*observe_object)(void*, const sn_module_t*, sn_obj_id_t, Mini_Aig_t*, const int*, uint32_t);
     void* observe_context;
+    // Optional operator implementation. NULL results use the original lowering.
+    // The common driver owns ordering, caching, occurrence frames and boundaries.
+    sn_blast_special_eval_fn lower_operator;
+    void* lower_context;
+    // @blast2 only. Permit a compact but potentially deeper GF(256) ROM implementation.
+    bool field_rom;
 } sn_blast_options_t;
 
 static inline sn_blast_options_t sn_blast_default_options(void)
 {
     sn_blast_options_t options = {SN_BLAST_MUL_BAUGH_WOOLEY, false, true, true, true, true, true, false, true,
-                                  SN_BLAST_COMB, false, false, false, false, false, NULL, NULL, NULL, NULL, NULL};
+                                  SN_BLAST_COMB, false, false, false, false, false, NULL, NULL, NULL, NULL, NULL,
+                                  NULL, NULL, false};
     return options;
 }
 
@@ -151,9 +161,6 @@ static inline sn_module_id_t sn_design_find_reachable_latch(const sn_design_t* d
         *returned_latch = SN_INVALID_ID;
     return SN_INVALID_ID;
 }
-
-typedef struct sn_blast_ctx_t sn_blast_ctx_t;
-typedef int* (*sn_blast_special_eval_fn)(sn_blast_ctx_t* ctx, sn_obj_id_t object);
 
 struct sn_blast_ctx_t
 {
@@ -1354,21 +1361,14 @@ static inline int* sn_blast_gate_expression(sn_blast_ctx_t* ctx, sn_obj_id_t obj
     return result;
 }
 
-static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object)
+/**Function*************************************************************
+
+  Synopsis    [Computes one object's literals using the original bit-blasting rules.]
+
+***********************************************************************/
+static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t object)
 {
     const sn_module_t* m = ctx->module;
-    assert(object < m->obj_types.size);
-    if (ctx->bits[object])
-        return ctx->bits[object];
-    if (ctx->state[object] && ctx->failed) {
-        if (!*ctx->failed) fprintf(stderr, "SN blast: combinational cycle at '%s' (object %u).\n",
-                                  sn_obj_name_id(ctx->module, object) != SN_INVALID_ID ?
-                                      sn_obj_name(ctx->module, object) : "unnamed", object);
-        *ctx->failed = true;
-        return ctx->cycle_bits;
-    }
-    assert(ctx->state[object] == 0);
-    ctx->state[object] = 1;
     sn_obj_type_t type = sn_obj_type(m, object);
     uint32_t width = sn_obj_width(m, object);
     int* result = NULL;
@@ -1665,6 +1665,35 @@ static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object)
     }
     else
         assert(false);
+    return result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks for cycles, evaluates an object once and caches its literals.]
+
+***********************************************************************/
+static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object)
+{
+    const sn_module_t* m = ctx->module;
+    assert(object < m->obj_types.size);
+    if (ctx->bits[object])
+        return ctx->bits[object];
+    if (ctx->state[object] && ctx->failed) {
+        if (!*ctx->failed) fprintf(stderr, "SN blast: combinational cycle at '%s' (object %u).\n",
+                                  sn_obj_name_id(ctx->module, object) != SN_INVALID_ID ?
+                                      sn_obj_name(ctx->module, object) : "unnamed", object);
+        *ctx->failed = true;
+        return ctx->cycle_bits;
+    }
+    assert(ctx->state[object] == 0);
+    ctx->state[object] = 1;
+    sn_obj_type_t type = sn_obj_type(m, object);
+    uint32_t width = sn_obj_width(m, object);
+    int* result = ctx->options.lower_operator && sn_obj_type_is_operator(type)
+                      ? ctx->options.lower_operator(ctx, object) : NULL;
+    if (!result)
+        result = sn_blast_lower_default(ctx, object);
     assert(result);
     ctx->bits[object] = result;
     ctx->state[object] = 2;
@@ -1722,6 +1751,12 @@ typedef struct sn_blast_hier_stats_t
     uint64_t abstraction_input_bits;
     uint64_t abstraction_output_bits;
 } sn_blast_hier_stats_t;
+
+typedef struct sn_blast2_stats_t
+{
+    uint64_t operators, trials, changes;
+    int reference_depth, final_depth;
+} sn_blast2_stats_t;
 
 typedef enum sn_blast_boundary_kind_t
 {

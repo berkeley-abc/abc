@@ -18,25 +18,34 @@
 
 ***********************************************************************/
 #include "snGia.h"
+#include "snBlast2.h"
 #include "snStitch.h"
 #include "misc/util/utilNam.h"
 ABC_NAMESPACE_IMPL_START
 
 extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, int fGiaSimple );
 
-Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
-    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
+/**Function*************************************************************
+
+  Synopsis    [Blasts a module and imports the resulting MiniAIG into a GIA.]
+
+***********************************************************************/
+static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
+    int fContext, sn_blast2_stats_t * pReport )
 {
     Sn_GiaResult_t Result = {{0}};
     Gia_Man_t * pGia;
     Mini_Aig_t * pMini;
     abctime Start;
     if ( pResult ) memset(pResult, 0, sizeof(*pResult));
+    if ( pReport ) memset(pReport, 0, sizeof(*pReport));
     if ( !pDesign || Top >= pDesign->modules.size || !pOptions || !pBoundary ||
          pBoundary->occurrences.size || pBoundary->cis.size || pBoundary->cos.size )
         return NULL;
     Start = Abc_Clock();
-    pMini = sn_design_blast_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary);
+    pMini = fContext ? sn_design_blast2_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary, pReport)
+                     : sn_design_blast_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary);
     Result.BlastTime = Abc_Clock() - Start;
     if ( !pMini ) return NULL;
     Result.MiniAnds = Mini_AigAndNum(pMini);
@@ -46,6 +55,29 @@ Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
     Mini_AigStop(pMini);
     if ( pResult ) *pResult = Result;
     return pGia;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Extracts a GIA using the original bit-blasting rules.]
+
+***********************************************************************/
+Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
+{
+    return Sn_DesignToGiaImpl(pDesign, Top, pOptions, pBoundary, pResult, 0, NULL);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Extracts a GIA using arrival times and per-bit timing budgets.]
+
+***********************************************************************/
+Gia_Man_t * Sn_DesignToGia2( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
+    sn_blast2_stats_t * pReport )
+{
+    return Sn_DesignToGiaImpl(pDesign, Top, pOptions, pBoundary, pResult, 1, pReport);
 }
 
 void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,

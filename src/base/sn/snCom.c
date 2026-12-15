@@ -1135,6 +1135,7 @@ void Sn_Init( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "New word level", "@map_srl", Sn_CommandMapSrl, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@opt_mux", Sn_CommandOptMux, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@blast", Sn_CommandBlast, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@blast2", Sn_CommandBlast, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@stitch", Sn_CommandStitch, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@put", Sn_CommandPut, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@read_lib", Sn_CommandReadLib, 0 );
@@ -2367,8 +2368,15 @@ done:
     return Status;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Extracts an AIG using ordinary or context-aware bit-blasting.]
+
+***********************************************************************/
 static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
+    int fContext = !strcmp(argv[0], "@blast2");
+    sn_blast2_stats_t Report;
     Sn_Man_t * p;
     Gia_Man_t * pGia;
     Sn_GiaResult_t Result;
@@ -2395,11 +2403,12 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         fflush( stdout );
     Options.mode = SN_BLAST_SEQ;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "MABIVRENaqzuctdbrpfvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfvh")) != EOF )
     {
         if ( strchr("cdbrpf", c) ) fOrdinaryOptions = 1;
         switch ( c )
         {
+        case 's': Options.field_rom = !Options.field_rom; break;
         case 'V': fVerification = 1; break;
         case 'A':
         case 'B':
@@ -2430,7 +2439,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             pConstraints = argv[globalUtilOptind++];
             break;
         case 'M':
-            if ( globalUtilOptind >= argc )
+            if ( fContext && pModuleName )
+                goto usage;
+            if ( globalUtilOptind >= argc || (fContext && argv[globalUtilOptind][0] == '-') )
             {
                 Abc_Print( -1, "Command line switch \"-M\" should be followed by a module name.\n" );
                 goto usage;
@@ -2438,9 +2449,13 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             pModuleName = argv[globalUtilOptind++];
             break;
         case 'c':
+            if ( fContext && Options.mode == SN_BLAST_TRANSITION )
+                goto usage;
             Options.mode = SN_BLAST_COMB;
             break;
         case 't':
+            if ( fContext && Options.mode == SN_BLAST_COMB )
+                goto usage;
             Options.mode = SN_BLAST_TRANSITION;
             break;
         case 'b':
@@ -2499,9 +2514,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( sn_module_is_blackbox(sn_design_get_module_const(p->pDesign, BlastModule)) )
     {
-        Abc_Print( -1, "Cannot @blast: selected module \"%s\" is an opaque black box; "
+        Abc_Print( -1, "Cannot %s: selected module \"%s\" is an opaque black box; "
                        "blast its enclosing design to expose the black-box boundary.\n",
-                   sn_name_get(&p->pDesign->names,
+                   argv[0], sn_name_get(&p->pDesign->names,
                                sn_design_get_module_const(p->pDesign, BlastModule)->name) );
         return 1;
     }
@@ -2509,7 +2524,8 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         return Sn_CommandClockBlast(pAbc, p, BlastModule, fStateActions || Options.mode == SN_BLAST_TRANSITION,
                                    fZero, fMacros, fNamedStates, fStateActions, ResetMode, fVerbose, pConstraints);
     sn_blast_boundary_init(&Boundary);
-    pGia = Sn_DesignToGia(p->pDesign, BlastModule, &Options, &Boundary, &Result);
+    pGia = fContext ? Sn_DesignToGia2(p->pDesign, BlastModule, &Options, &Boundary, &Result, &Report)
+                    : Sn_DesignToGia(p->pDesign, BlastModule, &Options, &Boundary, &Result);
     if ( pGia == NULL )
     {
         sn_blast_boundary_destroy(&Boundary);
@@ -2547,20 +2563,38 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
                    (unsigned long long)Stats.primary_input_bits, (unsigned long long)Stats.primary_output_bits,
                    (unsigned long long)Stats.flop_bits, (unsigned long long)Stats.memory_count,
                    (unsigned long long)Stats.multiplier_count );
-        Abc_Print( 1, "@blast phases: MiniAIG = %.2f s (%d ANDs)  GIA import = %.2f s (%d ANDs)  names = %.2f s.\n",
-                   (double)clkBlast / CLOCKS_PER_SEC, nMiniAnds, (double)clkImport / CLOCKS_PER_SEC,
+        if ( fContext )
+            Abc_Print( 1, "@blast2: %llu operators, %llu trials, %llu alternatives selected. MiniAIG levels %d -> %d.\n",
+                       (unsigned long long)Report.operators, (unsigned long long)Report.trials,
+                       (unsigned long long)Report.changes, Report.reference_depth, Report.final_depth );
+        Abc_Print( 1, "%s phases: MiniAIG = %.2f s (%d ANDs)  GIA import = %.2f s (%d ANDs)  names = %.2f s.\n",
+                   argv[0], (double)clkBlast / CLOCKS_PER_SEC, nMiniAnds, (double)clkImport / CLOCKS_PER_SEC,
                    Gia_ManAndNum(Abc_FrameReadGia(pAbc)), (double)clkNames / CLOCKS_PER_SEC );
         if ( nNonCanonical || nDuplicates )
-            Abc_Print( 1, "@blast names: %d boundary bit(s) have non-canonical names and %d received a #n suffix; "
+            Abc_Print( 1, "%s names: %d boundary bit(s) have non-canonical names and %d received a #n suffix; "
                           "name-based matching of these bits across @put is unreliable.\n",
-                       nNonCanonical, nDuplicates );
+                       argv[0], nNonCanonical, nDuplicates );
     }
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
     Vec_PtrFreeP(&Cuts.vModules);
     Vec_PtrFreeP(&Cuts.vInstances);
+    if ( fContext )
+    {
+        Abc_Print( -2, "usage: @blast2 [-M <str>] [-c | -t] [-pfsvh]\n" );
+        Abc_Print( -2, "\t           selects AIG structures per operator using arrival times and slack\n" );
+        Abc_Print( -2, "\t-M <str> : select the module for extraction and @put [default = top]\n" );
+        Abc_Print( -2, "\t-c       : use a combinational boundary [default = sequential]\n" );
+        Abc_Print( -2, "\t-t       : derive the sampled transition relation with free state inputs\n" );
+        Abc_Print( -2, "\t-p       : expand recognized primitive instances\n" );
+        Abc_Print( -2, "\t-f       : keep sequential library cells opaque\n" );
+        Abc_Print( -2, "\t-s       : toggle GF(256) trials for 8x8 ROMs (may increase depth) [default = no]\n" );
+        Abc_Print( -2, "\t-v       : toggle reporting trials, depth and runtime [default = no]\n" );
+        Abc_Print( -2, "\t-h       : print the command usage\n" );
+        return 1;
+    }
+    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
     Abc_Print( -2, "\t         derives a flat AIG directly from the hierarchical SN design\n" );
     Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfv]\n" );
     Abc_Print( -2, "       positional CEC: @blast [-M module] [-V] [-B module]... [-I top/path]... [-A mem|mul]...\n" );
