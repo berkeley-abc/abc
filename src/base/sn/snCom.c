@@ -2690,7 +2690,11 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         uint32_t Reuse = SN_LIB_NONE;
         int Binary = sn_lib_is_binary_file(argv[Arg]);
         pModel = sn_lib_load_any(argv[Arg]);
-        if ( !sn_lib_ok(pModel) ) goto failed;
+        if ( !sn_lib_ok(pModel) )
+        {
+            Abc_Print(-1, "@read_lib: cannot load %s.\n", argv[Arg]);
+            goto failed;
+        }
         // Binary SN models contain functions, not an ABC SCL representation.
         // Reuse the recorded source only after checking its entire byte identity;
         // a same-named corner or a changed file is never a timing substitute.
@@ -2723,9 +2727,17 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             Reuse = pBundle ? pBundle->model_count : 0;
             pAddition = sn_library_create(pModel);
             pModel = NULL; // create consumes the model on success or failure
-            if ( !pAddition ) goto failed;
+            if ( !pAddition )
+            {
+                Abc_Print(-1, "@read_lib: cannot create an SN library from %s.\n", argv[Arg]);
+                goto failed;
+            }
             if ( !pBundle ) pBundle = pAddition;
-            else if ( !sn_library_append(pBundle, pAddition) ) goto failed;
+            else if ( !sn_library_append(pBundle, pAddition) )
+            {
+                Abc_Print(-1, "@read_lib: cannot append %s to the library bundle (duplicate cell names across libraries?).\n", argv[Arg]);
+                goto failed;
+            }
             pAddition = NULL;
         }
         pTargets[Arg - globalUtilOptind] = Reuse;
@@ -2733,7 +2745,11 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     // Prepare all three ABC representations before changing any global handle.
     // This is the preparation part of Abc_SclInstallGenlib, split from its
     // non-transactional global installation so a failure cannot corrupt SN.
-    if ( !sn_library_compile(pBundle) ) goto failed;
+    if ( !sn_library_compile(pBundle) )
+    {
+        Abc_Print(-1, "@read_lib: SN library function compilation failed.\n");
+        goto failed;
+    }
     // Keep unsupported cells in SN for preservation, but do not let the SCL
     // converter offer them as targets which the checked binder cannot consume.
     DontUse.dont_use_list = ABC_ALLOC(char *, pBundle->cell_count);
@@ -2791,7 +2807,11 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             goto failed;
         }
         SC_Lib * pNext = Abc_SclReadLiberty(pTextPaths[Arg - globalUtilOptind], 0, 0, DontUse, !fMulti);
-        if ( !pNext ) goto failed;
+        if ( !pNext )
+        {
+            Abc_Print(-1, "@read_lib: SCL reader failed on %s.\n", argv[Arg]);
+            goto failed;
+        }
         if ( !pScl ) pScl = pNext;
         else
         {
@@ -2811,13 +2831,20 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             pMerged = Abc_SclMergeLibraries(pScl, pNext, 0);
             Abc_SclLibFree(pNext);
-            if ( !pMerged ) goto failed;
+            if ( !pMerged )
+            {
+                Abc_Print(-1, "@read_lib: cannot merge %s into the target library.\n", argv[Arg]);
+                goto failed;
+            }
             Abc_SclLibFree(pScl);
             pScl = pMerged;
         }
     }
     if ( !pScl || Abc_SclLibClassNum(pScl) < 3 )
+    {
+        Abc_Print(-1, "@read_lib: the target library has too few cell classes (%d).\n", pScl ? Abc_SclLibClassNum(pScl) : 0);
         goto failed;
+    }
     // The stock genlib text adapter uses 200-byte formatting buffers. Refuse
     // unrepresentable targets before entering it (including Release builds).
     {
@@ -2843,7 +2870,10 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         Vec_StrFree(pText2);
     }
     if ( !pMio || !pAmap || !(pBindings = Sn_MioBindingsStart(pBundle, pMio)) )
+    {
+        Abc_Print(-1, "@read_lib: genlib/binding preparation failed (mio=%d amap=%d).\n", pMio != NULL, pAmap != NULL);
         goto failed;
+    }
     Sn_MioBindingsFree(pBindings);
     if ( Abc_FrameReadLibSuper() )
         Map_SuperLibFree((Map_SuperLib_t *)Abc_FrameReadLibSuper());

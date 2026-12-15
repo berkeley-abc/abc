@@ -620,7 +620,9 @@ static inline void sn_check_special_objects(sn_check_ctx_t* ctx, const sn_module
         {
             uint32_t source_width = sn_vec_at(uint32_t, &module->width_signed, value) >> 1;
             SN_CHECK(ctx, module, object, left < source_width,
-                     "slice left index %lld is outside source width %u", (long long)left, source_width);
+                     "slice left index %lld is outside source width %u (source object %u, type %d, name \"%s\")",
+                     (long long)left, source_width, (unsigned)value, (int)sn_obj_type(module, value),
+                     sn_obj_name_id(module, value) != SN_INVALID_ID ? sn_obj_name(module, value) : "");
             SN_CHECK(ctx, module, object, right >= 0 && right < source_width,
                      "slice right index %lld is outside source width %u", (long long)right, source_width);
         }
@@ -1478,7 +1480,7 @@ static inline bool sn_design_check_output(const sn_design_t* design, FILE* out, 
         SN_CHECK(&ctx, NULL, SN_INVALID_ID, name != NULL, "name %zu has a null string", i);
         if (name)
             SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name),
-                     "name %zu cannot be emitted losslessly as a Verilog identifier", i);
+                     "name %zu (\"%s\") cannot be emitted losslessly as a Verilog identifier", i, name);
     }
     uint8_t* name_seen = design->names.names.size ? (uint8_t*)calloc(design->names.names.size, 1) : NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design->names.names.size == 0 || name_seen != NULL,
