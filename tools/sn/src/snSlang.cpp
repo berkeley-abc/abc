@@ -11090,7 +11090,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    const char* liberty_cache_dir = nullptr,
                                    int include_directory_count = 0, const char* const* include_directories = nullptr,
                                    int library_source_count = 0, const char* const* library_sources = nullptr,
-                                   const char* port_layout_file = nullptr, bool preserve_state = false)
+                                   const char* port_layout_file = nullptr, bool preserve_state = false,
+                                   bool systemverilog_all = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -11177,7 +11178,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     // Some synthesis-oriented RTL uses this spelling around unavailable simulation-only includes, so filtering
     // must happen before parsing and elaboration.
     driver.options.translateOffOptions.emplace_back("pragma,translate_off,translate_on");
-    driver.options.keywordMapping.emplace_back("...*.v", parsing::KeywordVersion::v1364_2005);
+    if (!systemverilog_all)
+        driver.options.keywordMapping.emplace_back("...*.v", parsing::KeywordVersion::v1364_2005);
     // Legacy parameterized functions often contain out-of-range references in case branches that are unreachable
     // for a particular specialization. Commercial Verilog tools traditionally accept this synthesis idiom.
     driver.options.warningOptions.emplace_back("no-index-oob");
@@ -11497,7 +11499,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->liberty_count, options->liberty_files, options->unknown_module_policy,
                           options->liberty_cache_dir, options->include_directory_count, options->include_directories,
                           options->library_source_count, options->library_sources, options->port_layout_file,
-                          options->preserve_state);
+                          options->preserve_state, options->systemverilog_all);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

@@ -81,6 +81,8 @@ typedef struct sn_slang_options_t
     const char* port_layout_file;
     // Keep constant and unobservable elaborated state through topological reconstruction for positional CEC.
     bool preserve_state;
+    // Parse every source (including *.v) as SystemVerilog instead of Verilog-2005.
+    bool systemverilog_all;
 } sn_slang_options_t;
 
 // Parse, elaborate, and import SystemVerilog source files into a new SN design.
