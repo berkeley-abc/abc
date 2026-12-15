@@ -4741,6 +4741,10 @@ struct ModuleImporter
 
         ModuleImporter& importer;
         std::unordered_set<const ValueSymbol*> candidates;
+        // Arrays written only through constant indices (typically one register per generate entry) are plain
+        // registers, not memories; separate per-field or per-reset-branch writers cannot share word-level ports.
+        std::unordered_set<const ValueSymbol*> constant_written;
+        std::unordered_set<const ValueSymbol*> dynamic_written;
         bool write_allowed = false;
 
         explicit MemoryEligibility(ModuleImporter& importer) :
@@ -4807,7 +4811,12 @@ struct ModuleImporter
                     lvalue = &element->value();
                     selected_element = true;
                     if (selected_element && ValueExpressionBase::isKind(lvalue->kind))
+                    {
+                        const ValueSymbol& written = lvalue->as<ValueExpressionBase>().symbol;
+                        (importer.constant_integer(element->selector()) ? constant_written : dynamic_written)
+                            .insert(&written);
                         return;
+                    }
                     continue;
                 }
                 if (const auto* member = lvalue->as_if<MemberAccessExpression>())
@@ -4937,6 +4946,12 @@ struct ModuleImporter
     {
         MemoryEligibility eligibility(*this);
         body->visit(eligibility);
+        for (const ValueSymbol* symbol : eligibility.constant_written)
+        {
+            const Type* element_type = symbol->getType().getArrayElementType();
+            if (!eligibility.dynamic_written.contains(symbol) && element_type && !element_type->isUnpackedArray())
+                eligibility.candidates.erase(symbol);
+        }
         for (const ValueSymbol* symbol : memory_symbols)
         {
             if (!eligibility.candidates.contains(symbol))
