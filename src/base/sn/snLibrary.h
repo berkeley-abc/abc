@@ -425,6 +425,9 @@ static inline bool sn_library_ff_boundary(const sn_library_t* library, uint32_t 
     for (uint32_t i = 0; i < library->cells[cell].output_count; i++)
         if (model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)].three_state != SN_LIB_NONE)
             return false;
+    // Cells without any functional model (for example synchronizer cells in pseudo libraries) stay opaque too.
+    if (library->compiled && library->functions && !sn_expr_check(&library->functions[cell]))
+        return true;
     return sn_library_ff(library, cell) != NULL;
 }
 
