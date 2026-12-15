@@ -9404,9 +9404,7 @@ struct ModuleImporter
                         sn_obj_connect(module, placeholder, 0, value);
                     return true;
                 }
-                if (external_drivers && !external_drivers->empty())
-                {
-                    sn_obj_id_t replacement = materialize_partial_drivers(bits, is_signed, *external_drivers);
+                auto substitute_placeholder = [&](sn_obj_id_t replacement, sn_obj_id_t root) -> sn_obj_id_t {
                     std::unordered_map<sn_obj_id_t, sn_obj_id_t> replacements;
                     replacements.emplace(placeholder, replacement);
                     auto substitute = [&](auto&& self, sn_obj_id_t object) -> sn_obj_id_t {
@@ -9441,7 +9439,12 @@ struct ModuleImporter
                         replacements.emplace(object, result);
                         return result;
                     };
-                    value = substitute(substitute, value);
+                    return substitute(substitute, root);
+                };
+                if (external_drivers && !external_drivers->empty())
+                {
+                    sn_obj_id_t replacement = materialize_partial_drivers(bits, is_signed, *external_drivers);
+                    value = substitute_placeholder(replacement, value);
                     if (value == SN_INVALID_ID)
                     {
                         std::fprintf(stderr, "sn-slang: cannot resolve the base of a procedural value\n");
@@ -9568,8 +9571,20 @@ struct ModuleImporter
                 auto [data, enable] = separate_hold(separate_hold, value, false);
                 if (data == SN_INVALID_ID)
                 {
-                    std::fprintf(stderr, "sn-slang: inferred latch does not have a simple enable condition\n");
-                    return false;
+                    // Bits left unassigned on some paths cannot be expressed as a simple latch enable. SN is
+                    // two-state, so (like undriven signals) such held bits are concretized to zero.
+                    std::vector<uint32_t> zero_fill(sn_const_word_count(bits));
+                    sn_obj_id_t zero_old = sn_module_add_const(module, bits, is_signed, zero_fill.data(), nullptr);
+                    sn_obj_id_t concrete = substitute_placeholder(zero_old, value);
+                    if (concrete == SN_INVALID_ID)
+                    {
+                        std::fprintf(stderr, "sn-slang: inferred latch does not have a simple enable condition\n");
+                        return false;
+                    }
+                    sn_obj_connect(module, latch.in, 0, zero_data);
+                    sn_reg_set_fanin(module, latch.out, SN_REG_ENABLE, zero_enable);
+                    sn_obj_connect(module, placeholder, 0, concrete);
+                    return true;
                 }
                 sn_obj_connect(module, placeholder, 0, latch.out);
                 sn_obj_connect(module, latch.in, 0, data);
