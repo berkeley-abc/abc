@@ -2640,7 +2640,72 @@ static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Libr
     return p;
 }
 
+static int Sn_CommandReadLibArgs( Abc_Frame_t * pAbc, int argc, char ** argv );
+
+// Wraps the checked reader with "-f list.txt": one Liberty path per line ('#' comments allowed). ABC command lines
+// are limited to 32 KB, which a few hundred absolute library paths exceed.
 static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    const char * pList = NULL;
+    int c, fMulti = 0, nNew = 0, nCap, Status;
+    char ** pNew;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "mhf:")) != EOF )
+        if ( c == 'm' ) fMulti ^= 1;
+        else if ( c == 'f' ) pList = globalUtilOptarg;
+        else goto usage;
+    if ( !pList )
+        return Sn_CommandReadLibArgs( pAbc, argc, argv );
+    nCap = 4 + argc;
+    pNew = ABC_CALLOC( char *, nCap );
+    pNew[nNew++] = Abc_UtilStrsav( argv[0] );
+    if ( fMulti )
+        pNew[nNew++] = Abc_UtilStrsav( "-m" );
+    {
+        FILE * pFile = fopen( pList, "r" );
+        char Line[ABC_MAX_STR];
+        if ( !pFile )
+        {
+            Abc_Print( -1, "Cannot open the library list %s.\n", pList );
+            for ( int i = 0; i < nNew; ++i ) ABC_FREE( pNew[i] );
+            ABC_FREE( pNew );
+            return 1;
+        }
+        while ( fgets( Line, sizeof(Line), pFile ) )
+        {
+            char * pBeg = Line, * pEnd = Line + strlen(Line);
+            while ( *pBeg == ' ' || *pBeg == '\t' ) ++pBeg;
+            while ( pEnd > pBeg && (pEnd[-1] == '\n' || pEnd[-1] == '\r' || pEnd[-1] == ' ' || pEnd[-1] == '\t') ) --pEnd;
+            *pEnd = 0;
+            if ( !*pBeg || *pBeg == '#' )
+                continue;
+            if ( nNew == nCap )
+            {
+                nCap *= 2;
+                pNew = ABC_REALLOC( char *, pNew, nCap );
+            }
+            pNew[nNew++] = Abc_UtilStrsav( pBeg );
+        }
+        fclose( pFile );
+    }
+    if ( nNew + (argc - globalUtilOptind) > nCap )
+    {
+        nCap = nNew + (argc - globalUtilOptind);
+        pNew = ABC_REALLOC( char *, pNew, nCap );
+    }
+    for ( int i = globalUtilOptind; i < argc; ++i )
+        pNew[nNew++] = Abc_UtilStrsav( argv[i] );
+    Status = Sn_CommandReadLibArgs( pAbc, nNew, pNew );
+    for ( int i = 0; i < nNew; ++i ) ABC_FREE( pNew[i] );
+    ABC_FREE( pNew );
+    return Status;
+usage:
+    Abc_Print( -2, "usage: @read_lib [-m] [-f list.txt] <file.lib|file.snlib> [file.lib|file.snlib ...]\n" );
+    Abc_Print( -2, "\t-f reads additional library paths from a text file, one per line\n" );
+    return 1;
+}
+
+static int Sn_CommandReadLibArgs( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     extern Vec_Str_t * Abc_SclProduceGenlibStrSimple( SC_Lib * p );
     Sn_Man_t * p;
