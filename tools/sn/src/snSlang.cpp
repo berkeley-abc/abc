@@ -5956,7 +5956,8 @@ struct ModuleImporter
                 const Type* first = selected->symbol->getType().getArrayElementType();
                 const Type* scalar = first ? first->getArrayElementType() : nullptr;
                 uint32_t bits = width(*range->type);
-                if (!left || !right || !first || !first->hasFixedRange() || (scalar && width(*scalar) != 1))
+                if (!left || !right || !first || !first->hasFixedRange() ||
+                    (scalar && width(*scalar) != 1 && !first->isIntegral()))
                 {
                     if (selected_seen.emplace(*selected).second)
                         selected_targets.push_back(*selected);
@@ -5965,7 +5966,10 @@ struct ModuleImporter
                 auto selected_range = selected_index_range(*range, *left, *right);
                 if (!selected_range)
                     return false;
-                for (uint32_t offset = 0; offset < bits; offset++)
+                uint32_t scalar_bits = scalar ? width(*scalar) : 1;
+                if (!scalar_bits || bits % scalar_bits)
+                    return false;
+                for (uint32_t offset = 0; offset < bits / scalar_bits; offset++)
                 {
                     int64_t index = selected_bit_index(*selected_range, offset);
                     SelectedValue bit{selected->symbol, selected->index, index};
@@ -7174,9 +7178,10 @@ struct ModuleImporter
                                                      : int64_t(range.right) - physical;
                     }
                     SelectedValue selected{target.symbol, index};
-                    if (!environment.selected_values.contains(selected) &&
-                        !sequential_selected_registers.contains(selected) &&
-                        !combinational_selected_placeholders.contains(selected))
+                    if ((!environment.selected_values.contains(selected) &&
+                         !sequential_selected_registers.contains(selected) &&
+                         !combinational_selected_placeholders.contains(selected)) ||
+                        selected_width(selected) != 1)
                     {
                         bit_targets.clear();
                         break;
@@ -7283,9 +7288,10 @@ struct ModuleImporter
                                                      : int64_t(range.right) - physical;
                     }
                     SelectedValue target{variable->symbol, index};
-                    if (!environment.selected_values.contains(target) &&
-                        !sequential_selected_registers.contains(target) &&
-                        !combinational_selected_placeholders.contains(target))
+                    if ((!environment.selected_values.contains(target) &&
+                         !sequential_selected_registers.contains(target) &&
+                         !combinational_selected_placeholders.contains(target)) ||
+                        selected_width(target) != 1)
                     {
                         bit_targets.clear();
                         break;
@@ -7693,15 +7699,18 @@ struct ModuleImporter
                 bool whole_element_target = environment.selected_values.contains(*selected) ||
                                             sequential_selected_registers.contains(*selected) ||
                                             combinational_selected_placeholders.contains(*selected);
-                if (!whole_element_target && scalar_width == 1)
+                if (!whole_element_target && scalar_width && (scalar_width == 1 || element_type->isIntegral()) &&
+                    bits % scalar_width == 0)
                 {
-                    for (uint32_t bit = 0; bit < bits; bit++)
+                    for (uint32_t bit = 0; bit < bits / scalar_width; bit++)
                     {
                         int64_t index = selected_bit_index(*selected_range, bit);
                         SelectedValue target{selected->symbol, selected->index, index};
-                        sn_obj_id_t slice = sn_module_add_slice(module, value, int32_t(bit), int32_t(bit), nullptr);
+                        int32_t low = int32_t(bit * scalar_width);
+                        sn_obj_id_t slice = sn_module_add_slice(module, value, low + int32_t(scalar_width) - 1, low,
+                                                                nullptr);
                         environment.selected_values[target] = slice;
-                        if (!mark_procedural_assigned(environment, target, 0, 1))
+                        if (!mark_procedural_assigned(environment, target, 0, scalar_width))
                             return false;
                     }
                     return true;
@@ -7837,13 +7846,19 @@ struct ModuleImporter
                     sn_module_add_operator(module, SN_BIT_OR, whole_bits, false, 2, merged_fanins, nullptr);
                 return mark_procedural_assigned(environment, &named->symbol, uint32_t(bit_offset), bits);
             }
-            for (uint32_t offset = 0; offset < bits; offset++)
+            const Type* range_element_type = named->symbol.getType().getArrayElementType();
+            uint32_t range_element_width = range_element_type ? width(*range_element_type) : 1;
+            if (!range_element_width || bits % range_element_width)
+                return false;
+            for (uint32_t offset = 0; offset < bits / range_element_width; offset++)
             {
                 int64_t index = selected_bit_index(*selected_range, offset);
                 SelectedValue selected{&named->symbol, index};
-                sn_obj_id_t bit = sn_module_add_slice(module, value, int32_t(offset), int32_t(offset), nullptr);
+                int32_t low = int32_t(offset * range_element_width);
+                sn_obj_id_t bit = sn_module_add_slice(module, value, low + int32_t(range_element_width) - 1, low,
+                                                      nullptr);
                 environment.selected_values[selected] = bit;
-                if (!mark_procedural_assigned(environment, selected, 0, 1))
+                if (!mark_procedural_assigned(environment, selected, 0, range_element_width))
                     return false;
             }
             return true;
