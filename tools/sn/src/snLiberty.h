@@ -158,8 +158,6 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
             return error("cell parameters are unsupported: " + name);
         for (auto* instance : inst->instances)
         {
-            if (instance->decl && !instance->decl->dimensions.empty())
-                return error("cell instance arrays are unsupported: " + name);
             for (auto* conn : instance->connections)
                 if (conn->kind != syntax::SyntaxKind::NamedPortConnection)
                     return error("only named cell connections are supported: " + name);
