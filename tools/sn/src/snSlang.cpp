@@ -514,6 +514,7 @@ struct ModuleImporter
     std::unordered_set<const ValueSymbol*> memory_candidates;
     std::unordered_map<const ValueSymbol*, std::string> memory_hints;
     std::unordered_map<const ValueSymbol*, Memory> memories;
+    std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
     std::vector<SequentialBlock> sequential_blocks;
     std::unordered_map<const ValueSymbol*, sn_obj_pair_t> sequential_registers;
     std::unordered_map<SelectedValue, sn_obj_pair_t, SelectedValueHash> sequential_selected_registers;
@@ -9889,6 +9890,7 @@ struct ModuleImporter
                              static_cast<long long>(target.index));
             std::fprintf(stderr, "\n");
         };
+        std::map<std::pair<sn_obj_id_t, bool>, std::vector<ProceduralValues::MemoryWrite>> deferred_memory_writes;
         for (const SequentialBlock& sequential : sequential_blocks)
         {
             const Statement* normal_statement = sequential.synchronous_body;
@@ -10052,10 +10054,68 @@ struct ModuleImporter
                 sn_obj_id_t next = next_values.selected_values.at(target);
                 sn_obj_connect(module, pair.in, 0, next);
             }
-            std::vector<ProceduralValues::MemoryWrite> writes = next_values.memory_writes;
+            // Memory writes from every block on the same clock are folded together: separate always_ff blocks
+            // commonly update different fields of one memory word.
+            auto& deferred = deferred_memory_writes[{sequential.clock, (sequential.flags & SN_REG_CLOCK_NEGEDGE) != 0}];
+            deferred.insert(deferred.end(), next_values.memory_writes.begin(), next_values.memory_writes.end());
+        }
+        for (auto& [clock_key, writes] : deferred_memory_writes)
+        {
+            struct
+            {
+                sn_obj_id_t clock;
+                uint32_t flags;
+            } sequential{clock_key.first, clock_key.second ? uint32_t(SN_REG_CLOCK_NEGEDGE) : 0u};
             // SN memory ports write complete words. Preserve source-order, masked-write semantics by folding an
             // earlier word into the unmodified bits of a later partial write when their enabled addresses collide,
             // then disabling the superseded earlier port for that address.
+            // Unmasked writes to the same constant word (for example a synchronous reset branch and an enabled
+            // data branch of one register element) merge into one port; the later write takes priority.
+            auto same_constant_address = [&](sn_obj_id_t a, sn_obj_id_t b) {
+                if (a == b)
+                    return true;
+                auto is_const = [&](sn_obj_id_t o) {
+                    sn_obj_type_t t = sn_obj_type(module, o);
+                    return t == SN_CONST || t == SN_CONST0 || t == SN_CONST1;
+                };
+                if (!is_const(a) || !is_const(b) || sn_obj_width(module, a) != sn_obj_width(module, b) ||
+                    sn_obj_is_signed(module, a) != sn_obj_is_signed(module, b))
+                    return false;
+                for (uint32_t k = 0; k < sn_const_word_count(sn_obj_width(module, a)); k++)
+                    if (sn_const_word(module, a, k) != sn_const_word(module, b, k))
+                        return false;
+                return true;
+            };
+            for (size_t i = 0; i < writes.size(); i++)
+                for (size_t j = i + 1; j < writes.size();)
+                {
+                    if (writes[i].memory != writes[j].memory ||
+                        !same_constant_address(writes[i].address, writes[j].address) ||
+                        sn_obj_width(module, writes[i].data) != sn_obj_width(module, writes[j].data))
+                    {
+                        j++;
+                        continue;
+                    }
+                    sn_obj_id_t later = writes[j].data;
+                    if (writes[j].mask != SN_INVALID_ID)
+                    {
+                        uint32_t bits = sn_obj_width(module, later);
+                        sn_obj_id_t inverse =
+                            sn_module_add_operator(module, SN_BIT_NOT, bits, false, 1, &writes[j].mask, nullptr);
+                        sn_obj_id_t kept[2] = {writes[i].data, inverse};
+                        sn_obj_id_t taken[2] = {writes[j].data, writes[j].mask};
+                        sn_obj_id_t parts[2] = {
+                            sn_module_add_operator(module, SN_BIT_AND, bits, false, 2, taken, nullptr),
+                            sn_module_add_operator(module, SN_BIT_AND, bits, false, 2, kept, nullptr)};
+                        sn_obj_id_t combined = sn_module_add_operator(module, SN_BIT_OR, bits, false, 2, parts, nullptr);
+                        later = sn_module_add_mux(module, writes[i].enable, combined, later, nullptr);
+                    }
+                    writes[i].data = sn_module_add_mux(module, writes[j].enable, later, writes[i].data, nullptr);
+                    writes[i].mask = SN_INVALID_ID;
+                    sn_obj_id_t enable_fanins[2] = {writes[i].enable, writes[j].enable};
+                    writes[i].enable = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, enable_fanins, nullptr);
+                    writes.erase(writes.begin() + j);
+                }
             for (size_t i = 0; i < writes.size(); i++)
                 for (size_t j = i + 1; j < writes.size(); j++)
                 {
@@ -10097,8 +10157,14 @@ struct ModuleImporter
             {
                 if (sequential.flags & SN_REG_CLOCK_NEGEDGE)
                 {
-                    sn_obj_id_t inverted_clock =
-                        sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &sequential.clock, nullptr);
+                    auto cached = inverted_clocks.find(sequential.clock);
+                    if (cached == inverted_clocks.end())
+                        cached = inverted_clocks
+                                     .emplace(sequential.clock,
+                                              sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1,
+                                                                     &sequential.clock, nullptr))
+                                     .first;
+                    sn_obj_id_t inverted_clock = cached->second;
                     const Memory& memory = memories.at(write.memory);
                     sn_module_add_mem_write(module, memory.pair.in, inverted_clock, write.enable, write.data,
                                             write.address, nullptr);
