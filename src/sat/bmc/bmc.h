@@ -183,6 +183,7 @@ struct Bmc_AndPar_t_
     int(*pFuncProgress)(void *, int, unsigned); // progress/termination callback
     void *      pProgress;      // progress callback data
     void (*pFuncOnFrameDone)(int, int, int); // callback on each frame status (frame, po, statuss)
+    struct Bmc_Shared_t_ * pShared; // optional proved prefix for the ordered portfolio worker
 };
   
 typedef struct Bmc_BCorePar_t_ Bmc_BCorePar_t;

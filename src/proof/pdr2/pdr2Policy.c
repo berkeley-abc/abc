@@ -564,13 +564,22 @@ static int Pdr2_PolicyEnabled( const char * pName )
 
   SideEffects []
 
-  SeeAlso     [Pdr2_ManBurstGia]
+  SeeAlso     [Pdr2_ManBurstGia Pdr2_ManBurstBmc]
+
+***********************************************************************/
+static inline int Pdr2_PolicyBurstShape( int nPis, int nRegs, int nAnds )
+{
+    return nRegs >= 64 && .75*nRegs <= nPis && nPis <= 2*nRegs && nAnds <= 24*nRegs;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Applies the size limits of the PDR simulation stage.]
 
 ***********************************************************************/
 static int Pdr2_PolicyUseBurst( int nPis, int nRegs, int nAnds )
 {
-    return nRegs >= 64 && nRegs <= 16384 && .75*nRegs <= nPis && nPis <= 2*nRegs &&
-           nAnds <= 150000 && nAnds <= 24*nRegs;
+    return nRegs <= 16384 && nAnds <= 150000 && Pdr2_PolicyBurstShape(nPis, nRegs, nAnds);
 }
 
 /**Function*************************************************************
@@ -1648,7 +1657,7 @@ static inline void Pdr2_PolicyEvaluate( Vec_Int_t * vNodes, word * pValues )
   SeeAlso     [Pdr2_ManBurstGia]
 
 ***********************************************************************/
-static int Pdr2_PolicyBurst( Gia_Man_t * p, Pdr2_Par_t * pPars )
+static int Pdr2_PolicyBurst( Gia_Man_t * p, Pdr2_Par_t * pPars, int nBurstFrames )
 {
     int nPis = Gia_ManPiNum(p), nRegs = Gia_ManRegNum(p), nFrames, fPulse;
     int i, k, f, Lit, Term, Pass, Bit, nCtrl = 0, Bad = Gia_ObjFaninLit0p(p, Gia_ManPo(p, 0));
@@ -1665,7 +1674,7 @@ static int Pdr2_PolicyBurst( Gia_Man_t * p, Pdr2_Par_t * pPars )
     // With a few control clauses, try marking one data word at
     // the end of a burst, then reverse the controls.
     fPulse = Vec_IntSize(vPairs) <= 8;
-    nFrames = fPulse ? 257 : 64;
+    nFrames = fPulse ? 257 : nBurstFrames;
     vCheck = Vec_IntAlloc(256);
     vFull = Vec_IntAlloc(3 * Gia_ManAndNum(p));
     pMark = ABC_CALLOC(char, Gia_ManObjNum(p));
@@ -1723,6 +1732,13 @@ static int Pdr2_PolicyBurst( Gia_Man_t * p, Pdr2_Par_t * pPars )
             word Value = 0;
             if ( f && fPulse )
                 Value = pControl[i] ? pControl[i] ^ Reverse : Pulse ? Pdr2_SeedRandom(&Rand) & Pulse : 0;
+            else if ( f > 33 && f <= nFrames/2 + 1 && pControl[i] )
+            {
+                // Keep one half of the traces on the original 64-frame
+                // schedule while the other half continues the long burst.
+                word Mask = ABC_CONST(0xffffffff);
+                Value = (Pdr2_SeedRandom(&Rand) & Mask) | (pControl[i] & ~Mask);
+            }
             else if ( f )
                 Value = f <= nFrames/2 + 1 && pControl[i] ? pControl[i] : Pdr2_SeedRandom(&Rand);
             Lit = Gia_Obj2Lit(p, pObj);
@@ -1810,12 +1826,38 @@ int Pdr2_ManBurstGia( Gia_Man_t * p, Pdr2_Par_t * pPars )
     Start = Abc_Clock();
     Stop = Start + CLOCKS_PER_SEC;
     if ( Child.timePolicyStop <= 0 || Stop < Child.timePolicyStop ) Child.timePolicyStop = Stop;
-    Result = Pdr2_PolicyBurst(p, &Child);
+    Result = Pdr2_PolicyBurst(p, &Child, 64);
     if ( pPars->fVerbose && !pPars->fSilent )
         Abc_Print(1, "POLICY_STAGE_DONE control-simulation seconds=%.3f result=%d\n",
                   (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC, Result);
     if ( Result == 0 ) pPars->iFrame = p->pCexSeq->iFrame;
     return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Tries longer control bursts before the jumping BMC search.]
+
+  Description [Allow one second per 250,000 objects within the worker's
+  deadline. The short pulse patterns keep their original schedule.]
+
+  SideEffects [Stores a replayed counterexample on success.]
+
+  SeeAlso     [Pdr2_ManBurstGia]
+
+***********************************************************************/
+int Pdr2_ManBurstBmc( Gia_Man_t * p, abctime TimeStop, int (*pFuncStop)(int) )
+{
+    Pdr2_Par_t Pars;
+    int nObjs = Gia_ManObjNum(p);
+    if ( Gia_ManPoNum(p) != 1 || p->nConstrs || nObjs > 1000000 ||
+         !Pdr2_PolicyBurstShape(Gia_ManPiNum(p), Gia_ManRegNum(p), Gia_ManAndNum(p)) )
+        return -1;
+    memset( &Pars, 0, sizeof(Pars) );
+    Pars.pFuncStop = pFuncStop;
+    Pars.timePolicyStop = Abc_Clock() + (abctime)((nObjs + 249999) / 250000) * CLOCKS_PER_SEC;
+    if ( TimeStop > 0 && TimeStop < Pars.timePolicyStop ) Pars.timePolicyStop = TimeStop;
+    return Pdr2_PolicyBurst( p, &Pars, 512 );
 }
 
 /**Function*************************************************************

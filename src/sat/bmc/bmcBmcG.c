@@ -41,6 +41,7 @@ struct Bmcg_Man_t_
     Gia_Man_t *       pFrames;             // unfolded AIG (pFrames->vCopies point to pClean)
     Gia_Man_t *       pClean;              // incremental AIG (pClean->Value point to pFrames)
     Vec_Ptr_t         vGia2Fr;             // copies of GIA in each timeframe
+    int               nMapSize;            // objects indexed in each frame
     Vec_Int_t         vFr2Sat;             // mapping of objects in pFrames into SAT variables
     Vec_Int_t         vCiMap;              // maps CIs of pFrames into CIs/frames of GIA
     Vec_Int_t         vPending;            // explicit traversal stack for CaDiCaL
@@ -52,6 +53,7 @@ struct Bmcg_Man_t_
     int               nOldFrPos;           // number of primary output
     int               nMemoryLimit;        // portfolio memory budget in MiB
     unsigned          nMemoryPolls;        // amortize solver accounting
+    int               fFastMapping;        // large unrolling or long constant prefix
     int               fStopNow;            // signal when it is time to stop
     int (*pFuncStop)(void *);              // optional per-instance cancellation
     void *            pStopData;
@@ -82,7 +84,7 @@ static int Bmcg_ManOverBudget( Bmcg_Man_t * p, int nExtraFrames )
     double Bytes;
     if ( Gia_ManObjNum(p->pFrames) >= (1 << 27) ) return 1;
     if ( !p->nMemoryLimit ) return 0;
-    Bytes = 4.0 * (Vec_PtrSize(&p->vGia2Fr) + nExtraFrames) * Gia_ManObjNum(p->pGia);
+    Bytes = 4.0 * (Vec_PtrSize(&p->vGia2Fr) + nExtraFrames) * p->nMapSize;
     Bytes += 64.0 * p->pFrames->nObjsAlloc + 192.0 * p->nSatVars;
     Bytes += sizeof(int) * (double)p->vPending.nCap;
     Bytes += 64.0 * ccadical_live_clauses(p->pCadical);
@@ -135,6 +137,7 @@ static Bmcg_Man_t * Bmcg_ManStart( Gia_Man_t * pGia, Bmc_AndPar_t * pPars, int f
     assert( fCadical || Gia_ManRegNum(pGia) > 0 );
     p->pPars   = pPars;
     p->pGia    = pGia;
+    p->nMapSize = Gia_ManObjNum(pGia);
     p->pFrames = Gia_ManStart( 3*Gia_ManObjNum(pGia) );  Gia_ManHashStart(p->pFrames);
     p->pClean  = NULL;
 //    Vec_PtrFill( &p->vGia2Fr, Gia_ManCountTents(pGia)+1, NULL );
@@ -394,7 +397,7 @@ Gia_Man_t * Bmcg_ManUnfold( Bmcg_Man_t * p, int f, int nFramesAdd )
             return NULL;
         }
         // unfold this timeframe
-        Vec_PtrPush( &p->vGia2Fr, ABC_FALLOC(int, Gia_ManObjNum(p->pGia)) );
+        Vec_PtrPush( &p->vGia2Fr, ABC_FALLOC(int, p->nMapSize) );
         assert( Vec_PtrSize(&p->vGia2Fr) == f+k+1 );
         pCopies = Bmcg_ManCopies( p, f+k );
         //memset( pCopies, 0xFF, sizeof(int)*Gia_ManObjNum(p->pGia) );  
@@ -405,7 +408,7 @@ Gia_Man_t * Bmcg_ManUnfold( Bmcg_Man_t * p, int f, int nFramesAdd )
             iLitFrame = p->pCadical ? Bmcg_ManUnfoldIter(p, Root, f+k) : Bmcg_ManUnfold_rec(p, Root, f+k);
             if ( iLitFrame < 0 ) return NULL;
             iLitFrame = Abc_LitNotCond( iLitFrame, Gia_ObjFaninC0(pObj) );
-            pCopies[Gia_ObjId(p->pGia, pObj)] = Gia_ManAppendCo( p->pFrames, iLitFrame );
+            Gia_ManAppendCo( p->pFrames, iLitFrame );
             fTrivial &= (iLitFrame == 0);
         }
     }
@@ -454,6 +457,18 @@ Cnf_Dat_t * Bmcg_ManAddNewCnf( Bmcg_Man_t * p, int f, int nFramesAdd )
         Pars.fGenCnf = Pars.fCnfObjIds = Pars.fCnfOnly = 1;
         Pars.fCoarsen = Pars.fAddOrCla = 0;
         Pars.nLutSize = 8;
+        // A wide first cone can make mapping expensive even on a small model.
+        if ( p->pCadical && f && p->nSatVars == 1 && Gia_ManAndNum(pNew) >= 65536 )
+            p->fFastMapping = 1;
+        if ( p->fFastMapping && f && Gia_ManAndNum(pNew) >= 2048 &&
+             ccadical_conflicts(p->pCadical) < p->nSatVars )
+        {
+            // Use single-word cuts for large incremental cones. Return to
+            // full mapping effort when conflicts outnumber SAT variables.
+            Pars.nLutSize = 6;
+            Pars.nCutNum = 4;
+            Pars.nRounds = 1;
+        }
         pMapped = Mf_ManPerformMappingWithStop( pNew, &Pars, Bmcg_ManCancelled, p );
         Gia_ManStopP( &pMapped );
         pCnf = (Cnf_Dat_t *)pNew->pData;
@@ -638,10 +653,19 @@ static int Bmcg_ManPerformOneInt( Gia_Man_t * pGia, Bmc_AndPar_t * pPars,
     int fCanStop = pFuncStop != NULL || (fCadical && pPars->nTimeOut);
     int fComb = fCadical && !Gia_ManRegNum(pGia);
     int Limit = fComb ? 1 : pPars->nFramesMax, Batch = pPars->nFramesAdd;
+    Bmc_Shared_t * pShared = fCadical && pFuncStop ? pPars->pShared : NULL;
     int nSafe = 0;
     p->pFuncStop = pFuncStop;
     p->pStopData = pStopData;
     p->nMemoryLimit = nMemoryLimit;
+    // Only drivers are looked up during unfolding. Outputs are accessed
+    // through the unrolled graph, so omit trailing COs from every map.
+    if ( fCadical && pFuncStop )
+    {
+        p->fFastMapping = Gia_ManObjNum(pGia) >= (1 << 18);
+        while ( p->nMapSize > 1 && Gia_ObjIsCo(Gia_ManObj(pGia, p->nMapSize - 1)) )
+            p->nMapSize--;
+    }
     if ( fCadical && pPars->nTimeOut )
         p->Deadline = clkStart + (abctime)pPars->nTimeOut * CLOCKS_PER_SEC;
     if ( fCadical && fCanStop )
@@ -654,6 +678,13 @@ static int Bmcg_ManPerformOneInt( Gia_Man_t * pGia, Bmc_AndPar_t * pPars,
         if ( pPars->pFuncProgress && pPars->pFuncProgress( pPars->pProgress, 0, 0 ) )
             break;
         if ( fCadical && Limit ) Batch = Abc_MinInt( Batch, Limit - f );
+        // Preserve the original CNF on shallow SAT-bound searches. A long
+        // constant prefix tends to expose a large cone all at once.
+        if ( fCadical && pFuncStop && f )
+        {
+            if ( f >= 8 && p->nSatVars == 1 ) p->fFastMapping = 1;
+            p->pFrames->fAddStrash = p->fFastMapping && p->nSatVars == 1;
+        }
         Cnf_Dat_t * pCnf = Bmcg_ManAddNewCnf( p, f, Batch );
         if ( fCanStop && Bmcg_ManCancelled(p) ) { Cnf_DataFree(pCnf); break; }
         if ( pCnf == NULL )
@@ -664,6 +695,7 @@ static int Bmcg_ManPerformOneInt( Gia_Man_t * pGia, Bmc_AndPar_t * pPars,
                     Bmcg_ManPrintFrame( p, f+k, nClauses, -1, clkStart );
                 nSafe += Batch;
                 pPars->iFrame = nSafe - 1;
+                if ( pShared ) pShared->pFuncFrames( pShared->pData, nSafe );
             }
             else
                 Bmcg_ManPrintFrame( p, f, nClauses, -1, clkStart );
@@ -680,6 +712,9 @@ static int Bmcg_ManPerformOneInt( Gia_Man_t * pGia, Bmc_AndPar_t * pPars,
         assert( Gia_ManPoNum(p->pFrames) == (f + Batch) * Gia_ManPoNum(pGia) );
         for ( k = 0; k < Batch; k++ )
         {
+            // Keep the transition clauses for later queries. Only the
+            // property checks can be skipped using a certified prefix.
+            int fKnown = pShared && pShared->pFuncFrames(pShared->pData, 0) > f+k;
             if ( pPars->pFuncProgress && pPars->pFuncProgress( pPars->pProgress, 0, 0 ) )
                 break;
             for ( i = 0; i < Gia_ManPoNum(pGia); i++ )
@@ -692,7 +727,9 @@ static int Bmcg_ManPerformOneInt( Gia_Man_t * pGia, Bmc_AndPar_t * pPars,
                     break;
                 if ( pPars->nTimeOut && (Abc_Clock() - clkStart)/CLOCKS_PER_SEC >= pPars->nTimeOut )
                     break;
-                if ( fCadical )
+                if ( fKnown )
+                    status = -1;
+                else if ( fCadical )
                 {
                     if ( pPars->nConfLimit ) ccadical_limit( p->pCadical, "conflicts", pPars->nConfLimit );
                     ccadical_assume( p->pCadical, lit_print(iLit) );
@@ -716,6 +753,7 @@ static int Bmcg_ManPerformOneInt( Gia_Man_t * pGia, Bmc_AndPar_t * pPars,
                     {
                         Bmcg_ManPrintFrame( p, f+k, nClauses, -1, clkStart );
                         if ( fCadical ) pPars->iFrame = nSafe++;
+                        if ( pShared && !fKnown ) pShared->pFuncFrames( pShared->pData, nSafe );
                     }
                     if( pPars->pFuncOnFrameDone)
                         pPars->pFuncOnFrameDone(f+k, i, 0);
@@ -867,7 +905,8 @@ int Bmcg_ManPerformCadical( Gia_Man_t * pGia, Bmc_AndPar_t * pPars )
 int Bmcg_ManPerformPortfolio( Gia_Man_t * pGia, Bmc_AndPar_t * pPars, int nMemoryLimit,
     int (*pFuncStop)(void *), void * pData )
 {
-    if ( !pFuncStop || pFuncStop(pData) || Gia_ManObjNum(pGia) >= (1 << 26) ||
+    if ( !pFuncStop || pFuncStop(pData) || (pPars->pShared && !pPars->pShared->pFuncFrames) ||
+         Gia_ManObjNum(pGia) >= (1 << 26) ||
          (nMemoryLimit && 192.0 * Gia_ManObjNum(pGia) >= (double)nMemoryLimit * (1 << 20)) ) return -1;
     pPars->nProcs = 1;
     pPars->iFrame = -1;

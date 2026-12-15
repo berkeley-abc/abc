@@ -1417,20 +1417,16 @@ int Bmc_GiaPerformWindow( Gia_Man_t * pGia, Bmc_GiaPar_t * pPars, int nGroup )
         {
             if ( Bmc3G_Stop(p) || !Bmc3G_MapStart(p) ) goto finish;
         }
-        if ( FirstGap < 0 && pPars->pShared && pPars->pShared->pFuncFrames(pPars->pShared->pData, 0) > Frame )
-        {
-            pPars->nFramesShared++;
-            pPars->timeUnroll += Abc_Clock() - clk;
-            goto frame_done;
-        }
+        // Propagate reset constants even on shared frames for the ternary cycle check.
         if ( !pPars->nQueries ) Bmc3G_PropagateConstants(p, Frame);
-        if ( nGroup == 1 && Frame == 16 && pPars->fTernaryPrefix && !pPars->nQueries && !pPars->pShared &&
+        if ( nGroup == 1 && Frame == 16 && pPars->fTernaryPrefix && !pPars->nQueries &&
              !p->fStopped && Gia_ManRegNum(p->pGia) )
         {
             int nRegs = Gia_ManRegNum(p->pGia);
             int Bound = nRegs < 30 ? 1 << nRegs : INT_MAX - 1;
             int Limit = pPars->nFramesMax ? Abc_MinInt(pPars->nFramesMax, Bound) : Bound;
             int fProved = Bmc3G_EventPrefix( p, Frame, Limit );
+            if ( pPars->pShared ) pPars->pShared->pFuncFrames( pPars->pShared->pData, pPars->nFramesDone );
             if ( fProved || p->fStopped || pPars->nFramesDone >= Limit )
             {
                 if ( fProved || (nRegs < 30 && pPars->nFramesDone == Bound) ) Result = 1;
@@ -1440,6 +1436,12 @@ int Bmc_GiaPerformWindow( Gia_Man_t * pGia, Bmc_GiaPar_t * pPars, int nGroup )
         }
         if ( Frame < pPars->nFramesDone )
         {
+            pPars->timeUnroll += Abc_Clock() - clk;
+            goto frame_done;
+        }
+        if ( FirstGap < 0 && pPars->pShared && pPars->pShared->pFuncFrames(pPars->pShared->pData, 0) > Frame )
+        {
+            pPars->nFramesShared++;
             pPars->timeUnroll += Abc_Clock() - clk;
             goto frame_done;
         }
@@ -1563,7 +1565,7 @@ int Bmc_GiaPerformWindow( Gia_Man_t * pGia, Bmc_GiaPar_t * pPars, int nGroup )
 frame_done:
         Bmc3G_RecordFrames( p, Frame, nGroup == 1 ? 1 : Vec_IntSize(p->vRoots) );
         if ( Frame == 5 && pPars->nFramesDone == 6 && pPars->fWindowProof && !pPars->nConfLimit &&
-             !pPars->pShared && Gia_ManPoNum(pGia) > 1 && Gia_ManRegNum(pGia) && Gia_ManObjNum(pGia) < 240000 &&
+             Gia_ManPoNum(pGia) > 1 && Gia_ManRegNum(pGia) && Gia_ManObjNum(pGia) < 240000 &&
              (!pPars->nFramesMax || pPars->nFramesMax > 6) && Bmc3G_WindowProof(p, 6) )
         {
             Result = 1;

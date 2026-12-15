@@ -172,6 +172,8 @@ extern int                Pdr2_FrameReadCube( const Pdr2_Frame_t * pFrame, int i
 // On success vCube contains the generalized cube and pfClosed reports convergence.
 extern int                Pdr2_FrameBlockCube( const Pdr2_Frame_t * pFrame, int iLevel, Vec_Int_t * vCube,
                               int nConfLimit, abctime TimeStop, int * pfClosed );
+// pdr2Policy.c
+extern int                Pdr2_ManBurstBmc( struct Gia_Man_t_ * p, abctime TimeStop, int (*pFuncStop)(int) );
 
 ABC_NAMESPACE_HEADER_END
 
