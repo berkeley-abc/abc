@@ -489,9 +489,39 @@ static inline sn_liberty_t* sn_liberty_parse_text(const char* name, const char* 
     return lib;
 }
 
+// Opens a Liberty text file; "*.gz" files are decompressed on the fly through gzip.
+static inline FILE* sn_text_open(const char* path, bool* piped)
+{
+    size_t n = strlen(path);
+    *piped = n > 3 && strcmp(path + n - 3, ".gz") == 0;
+    if (!*piped)
+        return fopen(path, "rb");
+    char* cmd = (char*)malloc(2 * n + 32);
+    if (!cmd)
+        return NULL;
+    char* o = cmd + sprintf(cmd, "gzip -dc -- '");
+    for (const char* c = path; *c; ++c)
+    {
+        if (*c == '\'')
+            o += sprintf(o, "'\\''");
+        else
+            *o++ = *c;
+    }
+    strcpy(o, "' 2>/dev/null");
+    FILE* in = popen(cmd, "r");
+    free(cmd);
+    return in;
+}
+
+static inline int sn_text_close(FILE* in, bool piped)
+{
+    return piped ? pclose(in) : fclose(in);
+}
+
 static inline sn_liberty_t* sn_liberty_read_file(const char* path)
 {
-    FILE* in = fopen(path, "rb");
+    bool piped = false;
+    FILE* in = sn_text_open(path, &piped);
     if (!in)
     {
         sn_liberty_t* lib = sn_liberty_parse_text(path, "", 0);
@@ -517,7 +547,8 @@ static inline sn_liberty_t* sn_liberty_read_file(const char* path)
         text = grown;
     }
     bool read_error = ferror(in) != 0;
-    fclose(in);
+    if (sn_text_close(in, piped) != 0 && piped)
+        read_error = true;
     if (!text)
         return NULL;
     sn_liberty_t* lib = read_error ? sn_liberty_parse_text(path, "", 0) : sn_liberty_parse_text(path, text, size);
@@ -4323,7 +4354,8 @@ static inline bool sn_lib_binary_identity(FILE* in, uint64_t* source_size, uint6
 // bytes, so the two agree.
 static inline bool sn_lib_source_identity(const char* path, uint64_t* source_size, uint64_t* source_hash)
 {
-    FILE* in = fopen(path, "rb");
+    bool piped = false;
+    FILE* in = sn_text_open(path, &piped);
     if (!in)
         return false;
     size_t cap = 1u << 20, size = 0;
@@ -4340,7 +4372,8 @@ static inline bool sn_lib_source_identity(const char* path, uint64_t* source_siz
         data = grown;
     }
     bool ok = data && !ferror(in);
-    fclose(in);
+    if (sn_text_close(in, piped) != 0 && piped)
+        ok = false;
     if (ok)
     {
         *source_size = size;
