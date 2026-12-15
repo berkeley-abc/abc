@@ -10235,7 +10235,12 @@ struct ModuleImporter
             std::string path = inst.getHierarchicalPath();
             std::string prefix = body->getHierarchicalPath() + ".";
             if (path.starts_with(prefix))
+            {
                 name = path.substr(prefix.size());
+                // Slang re-escapes irregular instance names as "\\name "; SN names must not carry the escape.
+                name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return c == '\\' || c == ' '; }),
+                           name.end());
+            }
         }
         sn_obj_id_t object = cell != SN_LIB_NONE ?
             sn_module_add_library_gate(module, cell, inputs.data(), name.c_str(), nullptr) :
