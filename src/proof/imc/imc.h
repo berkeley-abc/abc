@@ -82,6 +82,8 @@ extern void Imc_ManSetDefaultParams( Imc_Par_t * p );
 extern int  Imc_ManCheckParams( Imc_Par_t * p );
 extern int  Imc_ManPerform( Gia_Man_t * pGia, Imc_Par_t * pPars );
 extern int  Imc_ManPerform2( Gia_Man_t * pGia, Imc_Par_t * pPars );
+extern int  Imc_ManPerform2WithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
+    abctime TimeLimit, int (*pFuncStop)(void *), void * pStopData );
 extern int  Imc_ManPerformWithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
     int (*pFuncStop)(void *), void * pStopData );
 // Bounded concrete witness search only: mode bit 1 selects structured

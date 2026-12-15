@@ -27,7 +27,7 @@ extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, in
 Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
     const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
 {
-    Sn_GiaResult_t Result = {0};
+    Sn_GiaResult_t Result = {{0}};
     Gia_Man_t * pGia;
     Mini_Aig_t * pMini;
     abctime Start;

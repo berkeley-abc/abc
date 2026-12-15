@@ -18,7 +18,10 @@
 #include "pdr2Int.h"
 #include "aig/gia/giaAig.h"
 #include "proof/ssw/ssw.h"
+#include "proof/imc/imc.h"
 #include "sat/bmc/bmc.h"
+#include "sat/bsat/satSolver.h"
+#include "misc/vec/vecHsh.h"
 
 ABC_NAMESPACE_IMPL_START
 
@@ -237,6 +240,63 @@ static Pdr2_PolicyStage_t * Pdr2_PolicyAdd( Pdr2_Policy_t * p, const char * pNam
     s->pName = pName; s->nSeconds = Seconds; s->pFlags = pFlags ? pFlags : "-g -B 0";
     Pdr2_PolicyOption(s, "PDR2_COMPACT", 1);
     return s;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Chooses a preliminary check for the beginning of the schedule.]
+
+  Description [Try a bounded forward search before reverse PDR or BMC
+  when the next stage would use the same forward search anyway.
+  When a broad property narrows after two steps, give ordinary
+  PDR a small propagation allowance before paying for interpolation.
+  Otherwise look for a reset certificate if a latch records failure.]
+
+  SideEffects [Updates the stage list.]
+
+  SeeAlso     [Pdr2_PolicyBuild]
+
+***********************************************************************/
+static void Pdr2_PolicyPrecheck( Pdr2_Policy_t * p, Aig_Man_t * pAig, int * pFeatures )
+{
+    Aig_Obj_t * pObj, * pBad = Aig_ObjChild0(Aig_ManCo(pAig, 0));
+    Pdr2_PolicyStage_t First, * s;
+    int i;
+    // Try the next forward strategy briefly. Keep both original stages
+    // so an inconclusive probe does not take away the full forward run.
+    if ( p->nStages >= 2 && p->nStages < 32 &&
+         ((!strcmp(p->Stages[0].pName, "reverse") && !strcmp(p->Stages[1].pName, "ordinary")) ||
+          (!strcmp(p->Stages[0].pName, "bounded-witness") && !strcmp(p->Stages[1].pName, "input-search"))) )
+    {
+        int fInputs = !strcmp(p->Stages[1].pName, "input-search");
+        First = p->Stages[1];
+        First.pName = fInputs ? "input-search-probe" : "ordinary-probe";
+        First.nSeconds = fInputs ? p->Stages[0].nSeconds : 2;
+        memmove(p->Stages + 1, p->Stages, p->nStages * sizeof(First));
+        p->Stages[0] = First;
+        p->nStages++;
+        return;
+    }
+    if ( p->nStages != 1 || strcmp(p->Stages[0].pName, "ordinary") ||
+         Aig_ManRegNum(pAig) > 8192 || Aig_ManObjNumMax(pAig) > 150000 ) return;
+    if ( pFeatures[3] > pFeatures[1]/2 && pFeatures[9] <= 2 && pFeatures[10] <= 4 )
+    {
+        Pdr2_PolicyAdd(p, "interpolation", 32, NULL)->pCommand = "imc";
+        *Pdr2_PolicyAdd(p, "ordinary", 900, NULL) = p->Stages[0];
+        p->Stages[0].pName = "ordinary-probe";
+        p->Stages[0].nSeconds = 2;
+        return;
+    }
+    Saig_ManForEachLi( pAig, pObj, i )
+        if ( Aig_ObjChild0(pObj) == pBad ) break;
+    if ( i == Aig_ManRegNum(pAig) ) return;
+    s = Pdr2_PolicyAdd(p, "reset-certificate", 8, NULL);
+    s->pCommand = "tail";
+    Pdr2_PolicyOption(s, "PDR2_TAIL_DEPTH", 4);
+    Pdr2_PolicyOption(s, "PDR2_TAIL_GUARD_ONLY", 1);
+    First = p->Stages[1];
+    p->Stages[1] = p->Stages[0];
+    p->Stages[0] = First;
 }
 
 /**Function*************************************************************
@@ -498,13 +558,33 @@ static int Pdr2_PolicyEnabled( const char * pName )
 
 /**Function*************************************************************
 
+  Synopsis    [Selects sparse circuits with similar input and register counts.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Pdr2_ManBurstGia]
+
+***********************************************************************/
+static int Pdr2_PolicyUseBurst( int nPis, int nRegs, int nAnds )
+{
+    return nRegs >= 64 && nRegs <= 16384 && .75*nRegs <= nPis && nPis <= 2*nRegs &&
+           nAnds <= 150000 && nAnds <= 24*nRegs;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Selects sequential verification stages from structural measurements.]
 
   Description []
 
+  SideEffects [Fills in the policy stages.]
+
+  SeeAlso     [Pdr2_ManSolvePolicy]
+
 ***********************************************************************/
-// Select verification stages from structural measurements of the input circuit.
-static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned )
+static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, int fAmpdr )
 {
     double nPis = 0, nRegs = 0, nConeRegs = 0, nTerms0 = 0, nTerms2 = 0;
     double nAnds = 0, nWidth0 = 0, nWidth2 = 0;
@@ -607,11 +687,34 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned )
     if ( pFeatures == NULL ) goto ordinary;
     if ( fTuned )
     {
+        // Try concrete control bursts before unrolling a dense data path.
+        if ( fAmpdr && Pdr2_PolicyUseBurst(nPis, nRegs, nAnds) && 3 <= nTerms0 && nTerms0 <= 64 )
+            Pdr2_PolicyAdd(p, "control-simulation", 1, NULL)->pCommand = "burst";
+        // Interpolation is useful for a wide input interface and either a
+        // small control cone or a property spanning most of the state.
+        // Allow more time for a chain of cheap images on the small cone.
+        // The conflict and query limits apply in both cases.
+        if ( fAmpdr && nPis > 1.5*nRegs &&
+             ((nAnds > 100*nRegs && nConeRegs < .1*nRegs) ||
+              (nRegs >= 1000 && nConeRegs > .75*nRegs)) )
+            Pdr2_PolicyAdd(p, "interpolation", nConeRegs > .75*nRegs ? 12 : 64, NULL)->pCommand = "imc";
         if ( 8 <= nRegs && nRegs <= 1024 && .75*nRegs <= nPis && nPis <= 1.25*nRegs &&
              nConeRegs >= .9*nRegs && pFeatures[5] >= .8*nAnds && nTerms0 >= 32 )
         {
-            s = Pdr2_PolicyAdd(p, "ternary-generalization", 65, "-g -B 0 -U 2 -H 1 -i");
+            // Registered inputs can encode a sparse graph of legal states.
+            // A wide queue instead favors blocking from cores with few
+            // additional literal-deletion queries.
+            if ( fAmpdr && nRegs == nPis+1 && nRegs <= 512 )
+            {
+                Pdr2_PolicyAdd(p, "state-enumeration", 32, NULL)->pCommand = "queue";
+                s = Pdr2_PolicyAdd(p, "conflict-cores", 60, "-g -B 0");
+                Pdr2_PolicyOption(s, "PDR2_COMPACT", 0);
+                Pdr2_PolicyOption(s, "PDR2_DROP_HISTORY", 4);
+                Pdr2_PolicyOption(s, "PDR2_MIC_CORE_ONLY", 1);
+            }
+            s = Pdr2_PolicyAdd(p, "ternary-generalization", fAmpdr ? 90 : 65, "-g -B 0 -U 2 -H 1 -i");
             s->Checked = PDR2_STAGE_TERNARY;
+            if ( fAmpdr ) Pdr2_PolicyOption(s, "PDR2_MIC_GAP", 2);
             Pdr2_PolicyOption(s, "PDR2_COMPACT", 0);
             Pdr2_PolicyOption(s, "PDR2_DROP_HISTORY", 4);
         }
@@ -638,12 +741,23 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned )
                nConeRegs > .8*nRegs && 10 <= nTerms2 && nTerms2 <= 64 && nWidth2 >= 10) ||
                (32 <= nRegs && nRegs <= 192 && nPis > 8*nRegs && nTerms2 <= 2 && nWidth2 >= 8)) )
             Pdr2_PolicyHorizon(p, 12, 48);
+        // Judge the reset reduction on the resulting model. The propagation
+        // budgets for the two searches share a wall-clock backstop.
         if ( 64 < nRegs && nRegs <= 512 && nPis <= 128 && nAnds < 30000 &&
-             nConeRegs > .72*nRegs && nTerms2 <= 2 && nWidth2 <= 4 )
+             nConeRegs > .72*nRegs && nTerms2 <= 2 )
         {
-            Pdr2_PolicyTail(p, 45, 1, 0, 0);
-            s = Pdr2_PolicyAdd(p, "limited-generalization", 100, NULL);
-            Pdr2_PolicyOption(s, "PDR2_MICFAIL", 1);
+            if ( fAmpdr && nWidth2 <= 16 )
+            {
+                Pdr2_PolicyTail(p, 240, 1, 1, 8);
+                Pdr2_PolicyOption(&p->Stages[p->nStages-1], "PDR2_TAIL_RETRY", 100);
+            }
+            else if ( nWidth2 <= 4 )
+                Pdr2_PolicyTail(p, 45, 1, 0, 0);
+            if ( nWidth2 <= 4 )
+            {
+                s = Pdr2_PolicyAdd(p, "limited-generalization", 100, NULL);
+                Pdr2_PolicyOption(s, "PDR2_MICFAIL", 1);
+            }
         }
         if ( nRegs >= 20000 && nPis > 1.7*nRegs && nConeRegs <= 128 )
         {
@@ -651,8 +765,9 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned )
             s->pCommand = "gates";
             Pdr2_PolicyOption(s, "PDR2_GATE_LAYERS", 1);
             Pdr2_PolicyOption(s, "PDR2_GATE_FLOPS", 1);
-            Pdr2_PolicyInputs(p, 60, 0);
+            if ( !fAmpdr ) Pdr2_PolicyInputs(p, 60, 0);
             Pdr2_PolicyTail(p, 75, 1, 0, 0);
+            if ( fAmpdr ) Pdr2_PolicyInputs(p, 60, 0);
         }
         if ( 1000 <= nRegs && nRegs <= 3000 && .8*nRegs <= nPis &&
              nPis <= 1.5*nRegs && nConeRegs > nRegs/2 && nTerms2 <= 3 )
@@ -674,6 +789,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned )
         if ( !fTuned || !(nPis > 1.7*nRegs && nConeRegs <= 128) )
         {
             Pdr2_PolicyBmc(p, 15);
+            if ( fAmpdr && nConeRegs <= 8 && nWidth2 <= 2 ) goto ordinary;
             if ( nWidth2 <= 2 || nConeRegs > 8 ) Pdr2_PolicyInputs(p, 45, 0);
         }
         if ( nConeRegs <= 8 ) Pdr2_PolicyAbs(p, 900, 0);
@@ -772,7 +888,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned )
         if ( nConeRegs >= nRegs/2 ) Pdr2_PolicyInputs(p, 60, 1);
         else if ( nPis >= 4*nRegs && nConeRegs <= 128 )
         {
-            if ( nPis > 8*nRegs )
+            if ( fAmpdr || nPis > 8*nRegs )
                 Pdr2_PolicyStride(p, 2, fProject);
             if ( nWidth2 > 16 ) Pdr2_PolicyAbs(p, 900, 0);
             else if ( nConeRegs >= 80 ) { Pdr2_PolicyInputs(p, 60, 0); Pdr2_PolicyZero(p, 300); }
@@ -798,7 +914,7 @@ adjust:
         const char * pLimit = Gip_OptionGet("PDR2_DIRECT_PROBE");
         int fFewInputs = 4*nPis <= nRegs;
         int Seconds = fFewInputs ? 8 : 0;
-        if ( !strcmp(pNext, "reverse") ) Seconds = fFewInputs ? 40 : 2;
+        if ( !strcmp(pNext, "reverse") ) Seconds = fFewInputs ? (fAmpdr ? 8 : 40) : 2;
         if ( !strcmp(pNext, "ordinary") ) Seconds = fFewInputs ? 16 : fProject ? 8 : 0;
         if ( pLimit ) Seconds = Abc_MaxInt(0, Abc_MinInt(60, atoi(pLimit)));
         if ( Seconds )
@@ -809,6 +925,28 @@ adjust:
             Probe = *s;
             memmove(p->Stages + iProbe + 1, p->Stages + iProbe, (p->nStages - iProbe - 1) * sizeof(Probe));
             p->Stages[iProbe] = Probe;
+        }
+    }
+    if ( fAmpdr && p->nStages >= 2 && !strcmp(p->Stages[0].pName, "interpolation") )
+    {
+        Pdr2_PolicyStage_t Probe;
+        if ( !strcmp(p->Stages[1].pName, "input-search") && p->nStages < 32 )
+        {
+            // Try the end of the six-frame prefix directly. This can find
+            // a witness without proving all shorter prefixes in order.
+            Pdr2_PolicyHorizon(p, 12, 5);
+            Probe = p->Stages[p->nStages-1];
+            Pdr2_PolicyOption(&Probe, "PDR2_BMC_CONFS", 8192);
+            memmove(p->Stages + 1, p->Stages, (p->nStages - 1) * sizeof(Probe));
+            p->Stages[0] = Probe;
+        }
+        // Put the existing bounded search first on dense transitions
+        // where interpolation does not run its own short BMC prefix.
+        else if ( !strcmp(p->Stages[1].pName, "bounded-witness") && (word)nAnds >= 12 * (word)nPis )
+        {
+            Probe = p->Stages[1];
+            p->Stages[1] = p->Stages[0];
+            p->Stages[0] = Probe;
         }
     }
     if ( fTuned && pFeatures )
@@ -996,14 +1134,20 @@ done:
 
   Description []
 
+  SideEffects []
+
+  SeeAlso     [Pdr2_ManSolvePolicy]
+
 ***********************************************************************/
-void Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int fTuned )
+void Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int Schedule )
 {
     Pdr2_Policy_t * p = ABC_CALLOC(Pdr2_Policy_t, 1);
     int Count, Mode = Gip_OptionGet("PDR2_JOINT_MONITOR") ? atoi(Gip_OptionGet("PDR2_JOINT_MONITOR")) : 0;
     Aig_Man_t * pFirst = Mode == 1 ? Pdr2_PolicyFirstFail(pAig, vInit, &Count) : NULL;
     int F[12], fValid = Pdr2_PolicyFeatures(pFirst ? pFirst : pAig, F), i, k;
-    Pdr2_PolicyBuild(p, fValid ? F : NULL, fTuned);
+    int fAmpdr = Schedule == PDR2_SCHED_AMPDR;
+    Pdr2_PolicyBuild(p, fValid ? F : NULL, fAmpdr || Schedule == PDR2_SCHED_TUNED, fAmpdr);
+    if ( fValid && fAmpdr ) Pdr2_PolicyPrecheck(p, pFirst ? pFirst : pAig, F);
     if ( fValid ) Pdr2_PolicyMuxFirst(p, pFirst ? pFirst : pAig, NULL, 0);
     Abc_Print(1, "PDR2_PLAN {\"features\":");
     Pdr2_PolicyPrintFeatures(fValid ? F : NULL);
@@ -1017,6 +1161,8 @@ void Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int fTuned )
             Abc_Print(1, "%s\"%s\":\"%s\"", k ? "," : "", s->pKeys[k], s->Values[k]);
         Abc_Print(1, "}");
         if ( s->pCommand ) Abc_Print(1, ",\"command\":\"%s\"", s->pCommand);
+        if ( fAmpdr && s->pCommand && !strcmp(s->pCommand, "tail") )
+            Abc_Print(1, ",\"reset_guards\":true");
         Abc_Print(1, "}");
     }
     Abc_Print(1, "]}\n");
@@ -1349,12 +1495,597 @@ static int Pdr2_PolicyCheckCex( Aig_Man_t * pAig, Vec_Int_t * vInit, Abc_Cex_t *
 
 /**Function*************************************************************
 
+  Synopsis    [Adapts a PDR cancellation request to interpolation.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Pdr2_PolicyInterpolate]
+
+***********************************************************************/
+static int Pdr2_PolicyStop( void * pData )
+{
+    Pdr2_Par_t * p = (Pdr2_Par_t *)pData;
+    return p->pFuncStop(p->RunId);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects up to 64 distinct terms of a conjunction on the GIA.]
+
+  Description [Visits internal nodes as well, so a complemented register
+  driver can be recognized even when the conjunction was flattened.]
+
+  SideEffects [Marks visited literals and fills the leaf vector.]
+
+  SeeAlso     [Pdr2_PolicyControls]
+
+***********************************************************************/
+static int Pdr2_PolicyTerms( Gia_Man_t * p, int Root, int Polarity, int * pSeen,
+    int Stamp, Vec_Int_t * vWork, Vec_Int_t * vLeaves )
+{
+    int Lit;
+    Vec_IntClear(vWork);
+    Vec_IntClear(vLeaves);
+    Vec_IntPush(vWork, Root);
+    while ( Vec_IntSize(vWork) )
+    {
+        Gia_Obj_t * pObj;
+        Lit = Vec_IntPop(vWork);
+        if ( pSeen[Lit] == Stamp ) continue;
+        pSeen[Lit] = Stamp;
+        pObj = Gia_ManObj(p, Abc_Lit2Var(Lit));
+        if ( Abc_LitIsCompl(Lit) == Polarity && Gia_ObjIsAnd(pObj) )
+        {
+            Vec_IntPush(vWork, Gia_ObjFaninLit1p(p, pObj) ^ Polarity);
+            Vec_IntPush(vWork, Gia_ObjFaninLit0p(p, pObj) ^ Polarity);
+        }
+        else if ( Vec_IntSize(vLeaves) == 64 )
+            return 0;
+        else
+            Vec_IntPush(vLeaves, Lit);
+    }
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Finds primary inputs that can steer simulation away from failure of a constraint.]
+
+  Description [Look for a register whose driver is the negation of a
+  conjunct of the property. Prefer inputs occurring in many clauses of
+  this conjunct. The selected inputs are hints only.]
+
+  SideEffects []
+
+  SeeAlso     [Pdr2_PolicyBurst]
+
+***********************************************************************/
+static Vec_Int_t * Pdr2_PolicyControls( Gia_Man_t * p )
+{
+    int * pSeen = ABC_CALLOC(int, 2 * Gia_ManObjNum(p));
+    int * pCount = ABC_CALLOC(int, Gia_ManObjNum(p));
+    int Bad = Gia_ObjFaninLit0p(p, Gia_ManPo(p, 0));
+    int i, k, Lit, Term, Root = -1, Stamp = 1, Pass, Best, Score, Max;
+    Vec_Int_t * vWork = Vec_IntAlloc(64), * vTerms = Vec_IntAlloc(64);
+    Vec_Int_t * vLeaves = Vec_IntAlloc(64), * vPairs = Vec_IntAlloc(32);
+    Gia_Obj_t * pObj;
+    if ( !Pdr2_PolicyTerms(p, Bad, 0, pSeen, Stamp, vWork, vTerms) || Vec_IntSize(vTerms) < 3 )
+        goto done;
+    Gia_ManForEachRi( p, pObj, i )
+    {
+        Lit = Abc_LitNot(Gia_ObjFaninLit0p(p, pObj));
+        if ( Lit != Bad && pSeen[Lit] && !Abc_LitIsCompl(Lit) && Gia_ObjIsAnd(Gia_ObjFanin0(pObj)) )
+        {
+            Root = Lit;
+            break;
+        }
+    }
+    if ( Root < 0 || !Pdr2_PolicyTerms(p, Root, 0, pSeen, ++Stamp, vWork, vTerms) )
+        goto done;
+    for ( Pass = 0; Pass < 2; Pass++ )
+        Vec_IntForEachEntry( vTerms, Term, i )
+        {
+            if ( !Pdr2_PolicyTerms(p, Term, 1, pSeen, ++Stamp, vWork, vLeaves) ) continue;
+            Best = Max = -1;
+            Vec_IntForEachEntry( vLeaves, Lit, k )
+            {
+                if ( !Gia_ObjIsPi(p, Gia_ManObj(p, Abc_Lit2Var(Lit))) ) continue;
+                if ( !Pass ) pCount[Abc_Lit2Var(Lit)]++;
+                else
+                {
+                    Score = pCount[Abc_Lit2Var(Lit)];
+                    if ( Score > Max )
+                        Best = Lit, Max = Score;
+                }
+            }
+            if ( Best >= 0 ) Vec_IntPushTwo(vPairs, Term, Best);
+        }
+done:
+    Vec_IntFree(vLeaves);
+    Vec_IntFree(vTerms);
+    Vec_IntFree(vWork);
+    ABC_FREE(pCount);
+    ABC_FREE(pSeen);
+    return vPairs;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Evaluates a list of AND gates in topological order.]
+
+  Description []
+
+  SideEffects [Updates the simulation words of the gates.]
+
+  SeeAlso     [Pdr2_PolicyBurst]
+
+***********************************************************************/
+static inline void Pdr2_PolicyEvaluate( Vec_Int_t * vNodes, word * pValues )
+{
+    int * p = Vec_IntArray(vNodes), * pEnd = p + Vec_IntSize(vNodes);
+    for ( ; p < pEnd; p += 3 )
+    {
+        word Value = pValues[p[1]] & pValues[p[2]];
+        pValues[p[0]] = Value;
+        pValues[p[0]+1] = ~Value;
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simulates bursts of input activity under feedback from the property.]
+
+  Description [Hold different subsets of the control inputs active while
+  varying the data. Then vary all inputs. Before taking a step, try to
+  satisfy violated control clauses by changing the selected inputs. Always
+  evaluate the full circuit with the resulting vector. No restriction on
+  the input vectors is carried over to proof search.]
+
+  SideEffects [Returns only a concrete witness for replay or undecided.]
+
+  SeeAlso     [Pdr2_ManBurstGia]
+
+***********************************************************************/
+static int Pdr2_PolicyBurst( Gia_Man_t * p, Pdr2_Par_t * pPars )
+{
+    int nPis = Gia_ManPiNum(p), nRegs = Gia_ManRegNum(p), nFrames, fPulse;
+    int i, k, f, Lit, Term, Pass, Bit, nCtrl = 0, Bad = Gia_ObjFaninLit0p(p, Gia_ManPo(p, 0));
+    Vec_Int_t * vPairs = Pdr2_PolicyControls(p), * vCheck, * vFull;
+    word * pValues, * pTrace, * pControl, * pNext, Rand = ABC_CONST(0x9e3779b97f4a7c15);
+    char * pMark;
+    Gia_Obj_t * pObj;
+    Abc_Cex_t * pCex = NULL;
+    if ( Vec_IntSize(vPairs) < 4 )
+    {
+        Vec_IntFree(vPairs);
+        return -1;
+    }
+    // With a few control clauses, try marking one data word at
+    // the end of a burst, then reverse the controls.
+    fPulse = Vec_IntSize(vPairs) <= 8;
+    nFrames = fPulse ? 257 : 64;
+    vCheck = Vec_IntAlloc(256);
+    vFull = Vec_IntAlloc(3 * Gia_ManAndNum(p));
+    pMark = ABC_CALLOC(char, Gia_ManObjNum(p));
+    pValues = ABC_CALLOC(word, 2 * Gia_ManObjNum(p));
+    pTrace = ABC_ALLOC(word, nFrames * nPis);
+    pControl = ABC_CALLOC(word, nPis);
+    pNext = ABC_ALLOC(word, nRegs);
+    for ( i = 0; i < Vec_IntSize(vPairs); i += 2 )
+    {
+        pMark[Abc_Lit2Var(Vec_IntEntry(vPairs, i))] = 1;
+        pMark[Abc_Lit2Var(Vec_IntEntry(vPairs, i+1))] = 1;
+    }
+    Gia_ManForEachAndReverse( p, pObj, i )
+        if ( pMark[i] )
+            pMark[Gia_ObjFaninId0(pObj, i)] = pMark[Gia_ObjFaninId1(pObj, i)] = 1;
+    Gia_ManForEachAnd( p, pObj, i )
+    {
+        int Lit0 = Gia_ObjFaninLit0p(p, pObj), Lit1 = Gia_ObjFaninLit1p(p, pObj);
+        Vec_IntPushThree(vFull, Gia_Obj2Lit(p, pObj), Lit0, Lit1);
+        if ( pMark[i] ) Vec_IntPushThree(vCheck, Gia_Obj2Lit(p, pObj), Lit0, Lit1);
+    }
+    memset(pMark, 0, Gia_ManObjNum(p));
+    for ( i = 1; i < Vec_IntSize(vPairs); i += 2 )
+        pMark[Abc_Lit2Var(Vec_IntEntry(vPairs, i))] = 1;
+    pValues[1] = ~(word)0;
+    Gia_ManForEachRo( p, pObj, i )
+        pValues[Gia_Obj2Lit(p, pObj)+1] = ~(word)0;
+    Gia_ManForEachPi( p, pObj, i )
+        if ( pMark[Gia_ObjId(p, pObj)] )
+        {
+            word Value = Pdr2_SeedRandom(&Rand);
+            // Enumerate small control interfaces in each group. Otherwise
+            // bias half the random traces toward simultaneous assertions.
+            if ( fPulse && nCtrl < 3 )
+                Value = ~(word)0 / (((word)1 << (1 << nCtrl)) + 1);
+            pControl[i] = fPulse ? Value : Value | (Value << 32);
+            nCtrl++;
+        }
+    for ( f = 0; f < nFrames; f++ )
+    {
+        word Reverse = 0, Pulse = 0;
+        if ( (pPars->timePolicyStop && Abc_Clock() >= pPars->timePolicyStop) ||
+             (pPars->pFuncStop && pPars->pFuncStop(pPars->RunId)) ) break;
+        // Use four groups of sixteen lanes with geometrically spaced
+        // bursts. Only the last write carries random data.
+        if ( fPulse )
+            for ( k = 0; k < 4; k++ )
+            {
+                word Mask = (word)0xffff << (16*k);
+                if ( f > (16 << k) ) Reverse |= Mask;
+                if ( f == (16 << k) ) Pulse |= Mask;
+            }
+        Gia_ManForEachPi( p, pObj, i )
+        {
+            word Value = 0;
+            if ( f && fPulse )
+                Value = pControl[i] ? pControl[i] ^ Reverse : Pulse ? Pdr2_SeedRandom(&Rand) & Pulse : 0;
+            else if ( f )
+                Value = f <= nFrames/2 + 1 && pControl[i] ? pControl[i] : Pdr2_SeedRandom(&Rand);
+            Lit = Gia_Obj2Lit(p, pObj);
+            pValues[Lit] = Value;
+            pValues[Lit+1] = ~Value;
+        }
+        for ( Pass = 0; Pass < 2; Pass++ )
+        {
+            word Changed = 0;
+            Pdr2_PolicyEvaluate(vCheck, pValues);
+            for ( k = 0; k < Vec_IntSize(vPairs); k += 2 )
+            {
+                Term = Vec_IntEntry(vPairs, k);
+                Lit = Vec_IntEntry(vPairs, k+1);
+                Changed |= ~pValues[Term];
+                pValues[Lit] |= ~pValues[Term];
+                pValues[Abc_LitNot(Lit)] = ~pValues[Lit];
+            }
+            if ( !Changed ) break;
+        }
+        Pdr2_PolicyEvaluate(vFull, pValues);
+        Gia_ManForEachPi( p, pObj, i )
+            pTrace[f*nPis+i] = pValues[Gia_Obj2Lit(p, pObj)];
+        if ( pValues[Bad] )
+        {
+            Bit = Abc_TtFindFirstBit2(pValues+Bad, 1);
+            pCex = Abc_CexAlloc(nRegs, nPis, f+1);
+            pCex->iFrame = f;
+            for ( i = 0; i < (f+1)*nPis; i++ )
+                pCex->pData[(nRegs+i)>>5] |= (unsigned)((pTrace[i] >> Bit) & 1) << ((nRegs+i) & 31);
+            break;
+        }
+        Gia_ManForEachRi( p, pObj, i )
+            pNext[i] = pValues[Gia_ObjFaninLit0p(p, pObj)];
+        Gia_ManForEachRo( p, pObj, i )
+        {
+            Lit = Gia_Obj2Lit(p, pObj);
+            pValues[Lit] = pNext[i];
+            pValues[Lit+1] = ~pNext[i];
+        }
+    }
+    if ( pPars->fVerbose && !pPars->fSilent )
+        Abc_Print(1, "Control simulation: %d clauses, %d gates, %d frames, %s.\n",
+            Vec_IntSize(vPairs)/2, Vec_IntSize(vCheck)/3, f + (pCex != NULL), pCex ? "witness" : "no witness");
+    // Replay on the original GIA, independently of the compiled gate list.
+    if ( pCex && !Gia_ManVerifyCex(p, pCex, 0) )
+    {
+        Abc_Print(-1, "Counterexample verification failed on the original GIA.\n");
+        Abc_CexFreeP(&pCex);
+    }
+    ABC_FREE(pNext);
+    ABC_FREE(pControl);
+    ABC_FREE(pTrace);
+    ABC_FREE(pValues);
+    ABC_FREE(pMark);
+    Vec_IntFree(vFull);
+    Vec_IntFree(vCheck);
+    Vec_IntFree(vPairs);
+    p->pCexSeq = pCex;
+    return pCex ? 0 : -1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Tries concrete witnesses before building the AIG used by PDR.]
+
+  Description [A failed simulation leaves the subsequent proof search
+  unrestricted. The counterexample is checked on the original circuit.]
+
+  SideEffects [Stores a verified counterexample and its frame on success.]
+
+  SeeAlso     [Pdr2_ManSolveGia]
+
+***********************************************************************/
+int Pdr2_ManBurstGia( Gia_Man_t * p, Pdr2_Par_t * pPars )
+{
+    Pdr2_Par_t Child = *pPars;
+    abctime Start, Stop;
+    int Result;
+    if ( Gia_ManPoNum(p) != 1 || p->nConstrs || Gia_ManObjNum(p) > INT_MAX / 2 ||
+         pPars->nFrameMax || pPars->nPropLimit || pPars->nInitLiReg || pPars->fDumpInv || pPars->fVerifyComplete ||
+         !Pdr2_PolicyUseBurst(Gia_ManPiNum(p), Gia_ManRegNum(p), Gia_ManAndNum(p)) ||
+         Gip_OptionGet("PDR2_PLAN") || Gip_OptionGet("PDR2_FEATURES") || Gip_OptionGet("PDR2_POLICY_PARAMS") )
+        return -1;
+    Start = Abc_Clock();
+    Stop = Start + CLOCKS_PER_SEC;
+    if ( Child.timePolicyStop <= 0 || Stop < Child.timePolicyStop ) Child.timePolicyStop = Stop;
+    Result = Pdr2_PolicyBurst(p, &Child);
+    if ( pPars->fVerbose && !pPars->fSilent )
+        Abc_Print(1, "POLICY_STAGE_DONE control-simulation seconds=%.3f result=%d\n",
+                  (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC, Result);
+    if ( Result == 0 ) pPars->iFrame = p->pCexSeq->iFrame;
+    return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Joins two paths meeting at the same latch assignment.]
+
+  Description [Forward inputs lead from the parent to the node. Backward
+  inputs lead to the parent, or cause failure at the last state. The two
+  records of the meeting state therefore supply consecutive input vectors.]
+
+  SideEffects []
+
+  SeeAlso     [Pdr2_Enumerate]
+
+***********************************************************************/
+static Abc_Cex_t * Pdr2_QueueCex( int nRegs, int nPis, int * pParents, unsigned * pInputs, int Head, int Tail )
+{
+    int i, k, f, nFront = 0, nBack = 0;
+    Abc_Cex_t * pCex;
+    for ( i = Head; i; i = pParents[i] ) nFront++;
+    for ( i = Tail; i >= 0; i = pParents[i] ) nBack++;
+    pCex = Abc_CexAlloc(nRegs, nPis, nFront + nBack);
+    pCex->iFrame = nFront + nBack - 1;
+    for ( f = nFront, i = Tail; i >= 0; i = pParents[i], f++ )
+        for ( k = 0; k < nPis; k++ )
+            if ( Abc_InfoHasBit(pInputs, i*nPis + k) )
+                Abc_InfoSetBit(pCex->pData, nRegs + f*nPis + k);
+    for ( f = nFront, i = Head; i; i = pParents[i] )
+    {
+        f--;
+        for ( k = 0; k < nPis; k++ )
+            if ( Abc_InfoHasBit(pInputs, i*nPis + k) )
+                Abc_InfoSetBit(pCex->pData, nRegs + f*nPis + k);
+    }
+    return pCex;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Meets forward and backward searches at an exact state.]
+
+  Description [The first backward query enumerates every state with a
+  failing input. A solver blocks only its own discoveries, on the latch
+  outputs for predecessors and the latch inputs for successors. Thus a
+  repeated state in the shared hash connects the two paths. Exhaustion
+  of either stack proves safety. Interruption never closes a frontier.]
+
+  SideEffects [Stores a trace when the searches meet.]
+
+  SeeAlso     [Pdr2_PolicyQueue Pdr2_QueueCex]
+
+***********************************************************************/
+static int Pdr2_Enumerate( Aig_Man_t * p, Pdr2_Par_t * pPars, int * pVars, sat_solver * pBad, sat_solver * pNext )
+{
+    enum { MaxStates = 16384, MaxPending = 768, MaxRegs = 512 };
+    int nRegs = Aig_ManRegNum(p), nPis = Saig_ManPiNum(p), nWords = Abc_BitWordNum(nRegs);
+    int k, Back, State, Known, Var, Value, Ret, Count = 0, Result = -1;
+    int Expanded[2] = { 0, 0 };
+    int Lits[MaxRegs], Block[MaxRegs], * pParents = ABC_ALLOC(int, MaxStates);
+    unsigned * pInputs = ABC_CALLOC(unsigned, Abc_BitWordNum(MaxStates*nPis));
+    Vec_Int_t * vStates = Vec_IntStart(nWords*MaxStates);
+    Hsh_IntMan_t * pHash = Hsh_IntManStart(vStates, nWords, MaxStates);
+    Vec_Int_t * vStack[2];
+    sat_solver * pSat;
+    Aig_Obj_t * pObj;
+    double PropLimit = 4 * Pdr2_ManPropUnit(pPars);
+    vStack[0] = Vec_IntAlloc(512);
+    vStack[1] = Vec_IntAlloc(512);
+    // State zero is the reset state. The negative index seeds the bad set.
+    Vec_IntPush(vStack[0], Hsh_IntManAdd(pHash, Count));
+    Count++;
+    Vec_IntPush(vStack[1], -1);
+    Saig_ManForEachLi( p, pObj, k )
+        Block[k] = Abc_Var2Lit(pVars[Aig_ObjId(pObj)], 0);
+    if ( !sat_solver_addclause(pNext, Block, Block+nRegs) ) goto done;
+    for ( ; ; )
+    {
+        int nFwd = Vec_IntSize(vStack[0]);
+        int nBack = Vec_IntSize(vStack[1]);
+        if ( !nFwd || !nBack )
+        {
+            Result = 1;
+            break;
+        }
+        // A backward query uses one time frame. A forward query also
+        // checks the continuation. Favor backward search without starving
+        // a small reachable set when the backward paths are very deep.
+        Back = nBack <= 4 * nFwd && Expanded[1] <= 4 * (1 + Expanded[0]);
+        Expanded[Back]++;
+        pSat = Back ? pBad : pNext;
+        State = Vec_IntPop(vStack[Back]);
+        if ( State < 0 )
+            Lits[0] = Abc_Var2Lit(pVars[Aig_ObjId(Aig_ManCo(p, 0))], 0);
+        else for ( k = 0; k < nRegs; k++ )
+        {
+            pObj = Back ? Saig_ManLi(p, k) : Saig_ManLo(p, k);
+            Value = Abc_InfoHasBit(Hsh_IntData(pHash, State), k);
+            Lits[k] = Abc_Var2Lit(pVars[Aig_ObjId(pObj)], !Value);
+        }
+        for ( ; ; )
+        {
+            if ( pBad->stats.propagations + pNext->stats.propagations >= PropLimit ||
+                 (pPars->pFuncStop && pPars->pFuncStop(pPars->RunId)) ||
+                 (pPars->timePolicyStop > 0 && Abc_Clock() >= pPars->timePolicyStop) ) goto done;
+            Ret = sat_solver_solve(pSat, Lits, Lits + (State < 0 ? 1 : nRegs), 10000, 0, 0, 0);
+            if ( Ret == l_False ) break;
+            if ( Ret != l_True || Count >= MaxStates ) goto done;
+            pParents[Count] = State;
+            Saig_ManForEachPi( p, pObj, k )
+                if ( sat_solver_var_value(pSat, pVars[Aig_ObjId(pObj)]) )
+                    Abc_InfoSetBit(pInputs, Count*nPis + k);
+            for ( k = 0; k < nRegs; k++ )
+            {
+                pObj = Back ? Saig_ManLo(p, k) : Saig_ManLi(p, k);
+                Var = pVars[Aig_ObjId(pObj)];
+                Value = sat_solver_var_value(pSat, Var);
+                if ( Value ) Abc_InfoSetBit(Hsh_IntData(pHash, Count), k);
+                Block[k] = Abc_Var2Lit(Var, Value);
+            }
+            Known = Hsh_IntManAdd(pHash, Count);
+            if ( Known != Count )
+            {
+                p->pSeqModel = Pdr2_QueueCex(nRegs, nPis, pParents, pInputs,
+                                             Back ? Known : Count, Back ? Count : Known);
+                Result = 0;
+                goto done;
+            }
+            Vec_IntPush(vStack[Back], Count++);
+            if ( Vec_IntSize(vStack[0]) + Vec_IntSize(vStack[1]) > MaxPending ) goto done;
+            if ( !sat_solver_addclause(pSat, Block, Block + nRegs) ) goto done;
+        }
+    }
+done:
+    if ( pPars->fVerbose && !pPars->fSilent )
+        Abc_Print(1, "State enumeration: %d states, %d pending forward, %d pending backward, result %d.\n",
+            Count, Vec_IntSize(vStack[0]), Vec_IntSize(vStack[1]), Result);
+    Hsh_IntManStop(pHash);
+    Vec_IntFree(vStates);
+    Vec_IntFree(vStack[0]);
+    Vec_IntFree(vStack[1]);
+    ABC_FREE(pParents);
+    ABC_FREE(pInputs);
+    return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks a monitor before enumerating the graph from both ends.]
+
+  Description [For a transition relation encoded using registered inputs,
+  look for an absorbing monitor M. Prove M implies M' and bad implies !M'.
+  Thus any bad trace keeps the monitor clear through the transition at
+  its final frame. On such a trace each non-final state has a successor
+  satisfying !M' and admitting a continuation with !M''. Conversely,
+  every predecessor of a state that can reach bad has a clear monitor.
+  This allows a two-frame forward filter and one-frame backward steps.]
+
+  SideEffects [A wide frontier, a failed precondition or an inconclusive
+  SAT call leaves the problem open for PDR.]
+
+  SeeAlso     [Pdr2_Enumerate]
+
+***********************************************************************/
+static int Pdr2_PolicyQueue( Aig_Man_t * p, Pdr2_Par_t * pPars )
+{
+    int nPis = Saig_ManPiNum(p), nRegs = Aig_ManRegNum(p), Monitor = -1;
+    int i, Var, Result = -1, * pVars, Lits[2];
+    Aig_Obj_t * pObj;
+    sat_solver * pBad = NULL, * pNext = NULL;
+    Cnf_Dat_t * pCnf;
+    Cnf_Man_t * pMan;
+    if ( nRegs != nPis+1 || nRegs > 512 || !nPis || Aig_ManNodeNum(p) > 500000 ) return -1;
+    Saig_ManForEachLi( p, pObj, i )
+        if ( !Saig_ObjIsPi(p, Aig_ObjFanin0(pObj)) )
+        {
+            if ( Monitor >= 0 ) return -1;
+            Monitor = i;
+        }
+    if ( Monitor < 0 ) return -1;
+    // Map all outputs as free literals, including the property. Restore
+    // the latch boundary before connecting the two frames.
+    Aig_ManSetRegNum(p, 0);
+    pMan = Cnf_ManStart();
+    pCnf = Cnf_DeriveWithMan(pMan, p, Aig_ManCoNum(p));
+    Cnf_ManStop(pMan);
+    Aig_ManSetRegNum(p, nRegs);
+    if ( !pCnf ) return -1;
+    pVars = pCnf->pVarNums;
+    Aig_ManForEachCi( p, pObj, i )
+        if ( pVars[Aig_ObjId(pObj)] < 0 ) goto done;
+    Aig_ManForEachCo( p, pObj, i )
+        if ( pVars[Aig_ObjId(pObj)] < 0 ) goto done;
+    pBad = (sat_solver *)Cnf_DataWriteIntoSolver(pCnf, 1, 0);
+    pNext = (sat_solver *)Cnf_DataWriteIntoSolver(pCnf, 2, 0);
+    if ( !pBad || !pNext ) goto done;
+    for ( i = 0; i < 2; i++ )
+    {
+        sat_solver * pSat = i ? pNext : pBad;
+        sat_solver_set_runid(pSat, pPars->RunId);
+        sat_solver_set_stop_func(pSat, pPars->pFuncStop);
+        sat_solver_set_runtime_limit(pSat, pPars->timePolicyStop);
+    }
+    Var = pVars[Aig_ObjId(Saig_ManLi(p, Monitor))];
+    Lits[0] = Abc_Var2Lit(pVars[Aig_ObjId(Saig_ManLo(p, Monitor))], 0);
+    Lits[1] = Abc_Var2Lit(Var, 1);
+    if ( sat_solver_solve(pBad, Lits, Lits + 2, 10000, 0, 0, 0) != l_False ) goto done;
+    Lits[0] = Abc_Var2Lit(pVars[Aig_ObjId(Aig_ManCo(p, 0))], 0);
+    Lits[1] = Abc_Var2Lit(Var, 0);
+    if ( sat_solver_solve(pBad, Lits, Lits + 2, 10000, 0, 0, 0) != l_False ) goto done;
+    for ( i = 0; i < 2; i++ )
+    {
+        int Lit = Abc_Var2Lit(Var + i*pCnf->nVars, 1);
+        if ( !sat_solver_addclause(pNext, &Lit, &Lit + 1) ) goto done;
+    }
+    Result = Pdr2_Enumerate( p, pPars, pVars, pBad, pNext );
+done:
+    if ( pNext ) sat_solver_delete(pNext);
+    if ( pBad ) sat_solver_delete(pBad);
+    Cnf_DataFree(pCnf);
+    return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Tries incremental interpolation within the current PDR stage.]
+
+  Description [The structural policy only runs on zero-initialized AIGs.
+  Pass the absolute stage deadline so conversion time is charged once.]
+
+  SideEffects [Transfers a witness to the stage for the usual replay.]
+
+  SeeAlso     [Imc_ManPerform2WithStop]
+
+***********************************************************************/
+static int Pdr2_PolicyInterpolate( Aig_Man_t * pAig, Pdr2_Par_t * pPars, Gia_Man_t * pOriginal )
+{
+    Imc_Par_t Pars;
+    Gia_Man_t * pGia;
+    int Result;
+    if ( pPars->nPropLimit ) return -1;
+    pGia = pOriginal ? pOriginal : Gia_ManFromAig(pAig);
+    Imc_ManSetDefaultParams(&Pars);
+    Pars.nTimeOut = pPars->nTimeOut;
+    Pars.nConfLimit = 65536;
+    Pars.fSilent = 1;
+    Result = Imc_ManPerform2WithStop(pGia, &Pars, pPars->timePolicyStop,
+        pPars->pFuncStop ? Pdr2_PolicyStop : NULL, pPars);
+    pPars->iFrame = Pars.iFrame;
+    if ( Result == 0 )
+    {
+        Abc_CexFreeP(&pAig->pSeqModel);
+        pAig->pSeqModel = pGia->pCexSeq;
+        pGia->pCexSeq = NULL;
+    }
+    if ( !pOriginal ) Gia_ManStop(pGia);
+    return Result;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Runs the selected stages within a shared deadline and transfers checked results.]
 
   Description []
 
+  SideEffects [Transfers a checked counterexample to the original AIG.]
+
+  SeeAlso     [Pdr2_ManPrintPolicy]
+
 ***********************************************************************/
-int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
+int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, Gia_Man_t * pGia )
 {
     Pdr2_Policy_t * p = ABC_CALLOC(Pdr2_Policy_t, 1);
     Pdr2_Par_t Child;
@@ -1368,13 +2099,20 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
     Aig_Man_t * pModel = pFirst ? pFirst : pAig;
     int F[12], fValid = Pdr2_PolicyFeatures(Mode == 2 ? pAig : pModel, F), i, k, nOptions, Budget, Result = -1;
     int fPrintParams = Gip_OptionGet("PDR2_POLICY_PARAMS") != NULL;
-    Pdr2_PolicyBuild(p, fValid ? F : NULL, fChecked || pPars->iSchedule == PDR2_SCHED_TUNED);
+    int fAmpdr = pPars->iSchedule == PDR2_SCHED_AMPDR;
+    Pdr2_PolicyBuild(p, fValid ? F : NULL, fAmpdr || fChecked || pPars->iSchedule == PDR2_SCHED_TUNED, fAmpdr);
     if ( pPars->timePolicyStop > 0 && (!Deadline || pPars->timePolicyStop < Deadline) )
         Deadline = pPars->timePolicyStop;
+    if ( fValid && fAmpdr ) Pdr2_PolicyPrecheck(p, pModel, F);
     if ( fValid && !fChecked ) Pdr2_PolicyMuxFirst(p, Mode == 2 ? pAig : pModel, pPars, Deadline);
-    if ( pPars->iSchedule == PDR2_SCHED_TUNED )
+    if ( fAmpdr || pPars->iSchedule == PDR2_SCHED_TUNED )
     {
-        const char * pOpening = p->Stages[0].pName;
+        // Skip preliminary stages that do not use JFTR.
+        int First = 0;
+        const char * pOpening;
+        while ( First + 1 < p->nStages && (!strcmp(p->Stages[First].pName, "interpolation") ||
+                !strcmp(p->Stages[First].pName, "control-simulation")) ) First++;
+        pOpening = p->Stages[First].pName;
         pJftrDefault = (!strcmp(pOpening, "abstraction") || !strcmp(pOpening, "dynamic-abstraction")) ? "0" : "8";
     }
     if ( pFirst && fValid && pPars->fVerbose )
@@ -1388,6 +2126,8 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         Aig_Man_t * pWork;
         abctime StageStart = Abc_Clock(), StageStop;
         int fLast = i == p->nStages - 1;
+        // The GIA entry point already tried the simulation before conversion.
+        if ( s->pCommand && !strcmp(s->pCommand, "burst") ) continue;
         if ( pPars->pFuncStop && pPars->pFuncStop(pPars->RunId) ) break;
         if ( fChecked && (!s->Checked || (pPars->nPropLimit &&
              (s->Checked == PDR2_STAGE_STRIDE || s->Checked == PDR2_STAGE_WITNESS))) ) continue;
@@ -1410,7 +2150,7 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         // Stage values precede defaults, so an explicit scheduled BMC budget
         // overrides the common zero budget without touching the environment.
         nOptions = 0;
-        assert( s->nOptions + 4 <= (int)(sizeof(Keys) / sizeof(Keys[0])) );
+        assert( s->nOptions + 5 <= (int)(sizeof(Keys) / sizeof(Keys[0])) );
         for ( k = 0; k < s->nOptions; k++ )
         {
             Keys[nOptions] = s->pKeys[k]; Values[nOptions++] = s->Values[k];
@@ -1423,6 +2163,11 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
             Keys[nOptions] = "PDR2_JFTR_CONFS";
             Values[nOptions++] = pJftrDefault;
         }
+        if ( fAmpdr )
+        {
+            Keys[nOptions] = "PDR2_WATCH_BINARY";
+            Values[nOptions++] = "1";
+        }
         memset(&Options, 0, sizeof(Options));
         Options.nOptions = nOptions; Options.pKeys = Keys; Options.pValues = Values; Options.fIsolate = 1;
         Options.pOverrides = pPars->pOptions;
@@ -1430,7 +2175,7 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         if ( i == 0 && pJftrDefault && pPars->fVerbose && !pPars->fSilent )
             Abc_Print( 1, "POLICY_JFTR conflicts=%s\n", Gip_OptionGet("PDR2_JFTR_CONFS") );
         Pdr2_ManSetDefaultParams(&Child);
-        Child.iSchedule = PDR2_SCHED_DIRECT;
+        Child.iSchedule = fAmpdr ? PDR2_SCHED_AMPDR_DIRECT : PDR2_SCHED_DIRECT;
         Child.nRandomSeed = pPars->nRandomSeed;
         Child.nTimeOut = Budget;
         Child.timePolicyStop = StageStop;
@@ -1440,6 +2185,12 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         Child.RunId = pPars->RunId; Child.pFuncStop = pPars->pFuncStop;
         Child.nPropUnit = pPars->nPropUnit;
         Child.nPropLimit = pPars->nPropLimit;
+        if ( fAmpdr && !strcmp(s->pName, "conflict-cores") )
+            Child.nPropLimit = (ABC_INT64_T)(10 * Pdr2_ManPropUnit(&Child));
+        if ( fAmpdr && !strcmp(s->pName, "input-search-probe") )
+            Child.nPropLimit = (ABC_INT64_T)(Pdr2_ManPropUnit(&Child) / 8);
+        if ( fAmpdr && !strcmp(s->pName, "ordinary-probe") )
+            Child.nPropLimit = (ABC_INT64_T)(Pdr2_ManPropUnit(&Child) / 16);
         if ( !Pdr2_PolicySetFlags(&Child, s->pFlags) )
         {
             Gip_OptionsPop(&Options);
@@ -1454,14 +2205,16 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
             continue;
         }
         if ( pPars->fVerbose ) Abc_Print(1, "POLICY_STAGE %s budget=%d\n", s->pName, Budget);
-        // Each stage gets fresh object metadata while retaining the original
-        // PI, latch, and output interface for counterexample transfer.
         fTried = 1;
         pWork = Aig_ManDupSimple(pModel);
         assert(Aig_ManCiNum(pWork) == Aig_ManCiNum(pAig) && Aig_ManCoNum(pWork) == Aig_ManCoNum(pAig));
         assert(Aig_ManRegNum(pWork) == Aig_ManRegNum(pAig));
         if ( fChecked && (s->Checked == PDR2_STAGE_WITNESS || s->Checked == PDR2_STAGE_STRIDE) )
             Result = Pdr2_ManCheckedProbe(pWork, vInit, &Child, s->Checked == PDR2_STAGE_STRIDE);
+        else if ( s->pCommand && !strcmp(s->pCommand, "queue") )
+            Result = Pdr2_PolicyQueue(pWork, &Child);
+        else if ( s->pCommand && !strcmp(s->pCommand, "imc") )
+            Result = Pdr2_PolicyInterpolate(pWork, &Child, pFirst ? NULL : pGia);
         else if ( s->pCommand && !strcmp(s->pCommand, "input-latches") )
             Result = Pdr2_ManSolveInputLatches(pWork, vInit, &Child);
         else if ( s->pCommand && !strcmp(s->pCommand, "mutex") )
@@ -1475,7 +2228,7 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         else if ( s->pCommand && !strcmp(s->pCommand, "sample") )
             Result = Pdr2_ManSampleProperty(pWork, vInit, &Child, atoi(Gip_OptionGet("PDR2_SAMPLE")));
         else if ( s->pCommand && !strcmp(s->pCommand, "tail") )
-            Result = Pdr2_ManSolveTail(pWork, vInit, &Child, atoi(Gip_OptionGet("PDR2_TAIL_DEPTH")));
+            Result = Pdr2_ManSolveTail(pWork, vInit, &Child, atoi(Gip_OptionGet("PDR2_TAIL_DEPTH")), fAmpdr);
         else if ( s->pCommand && !strcmp(s->pCommand, "window") )
             Result = Pdr2_ManWindowBmc(pWork, vInit, &Child, Budget, atoi(Gip_OptionGet("PDR2_WINDOW")));
         else if ( s->pCommand && !strcmp(s->pCommand, "input-probe") ) Result = Pdr2_PolicyInputWitness(pWork, vInit, &Child);
@@ -1487,13 +2240,15 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         {
             if ( Pdr2_PolicyCheckCex(pAig, vInit, pWork->pSeqModel, Mode != 0) )
             {
-                Abc_CexFreeP( &pAig->pSeqModel );
-                pAig->pSeqModel = pWork->pSeqModel;
-                pPars->iFrame = pAig->pSeqModel->iFrame;
+                Abc_Cex_t * pCex = pWork->pSeqModel;
                 pWork->pSeqModel = NULL;
+                Abc_CexFreeP( &pAig->pSeqModel );
+                pAig->pSeqModel = pCex;
+                pPars->iFrame = pCex->iFrame;
             }
             else
             {
+                Abc_CexFreeP( &pWork->pSeqModel );
                 Abc_Print( 1, "Internal error: structural policy counterexample failed verification.\n" );
                 Result = -1;
             }
@@ -1507,7 +2262,8 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
     }
     if ( pPars->fVerbose )
         Abc_Print(1, "Native structural policy total wall seconds = %.3f\n", (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC);
-    if ( Result == -1 && Deadline && Deadline - Abc_Clock() < 11 * CLOCKS_PER_SEC / 10 && !pPars->fSilent )
+    if ( Result == -1 && Deadline && Deadline - Abc_Clock() < 11 * CLOCKS_PER_SEC / 10 &&
+         !pPars->fSilent && (!fAmpdr || pPars->fVerbose) )
         Abc_Print(1, "Reached structural policy time limit (%d seconds).\n", pPars->nTimeOut);
     if ( pFirst ) Aig_ManStop(pFirst);
     ABC_FREE(p);

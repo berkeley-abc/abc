@@ -101,6 +101,7 @@ typedef struct Gip_Domain_t_
 {
     Gip_VarSet_t Set;
     int          nFixed;
+    int          fFast;       // use a preallocated queue for a plain membership map
 } Gip_Domain_t;
 
 ////////////////////////////////////////////////////////////////////////

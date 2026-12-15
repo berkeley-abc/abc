@@ -2536,19 +2536,6 @@ static int Pdr2_ManKindStep( Pdr2_Man_t * p )
 
 /**Function*************************************************************
 
-  Synopsis    [Advances the private random generator used to propose invariant clauses.]
-
-  Description []
-
-***********************************************************************/
-static word Pdr2_SeedRandom( word * pState )
-{
-    *pState ^= *pState << 13; *pState ^= *pState >> 7; *pState ^= *pState << 17;
-    return *pState;
-}
-
-/**Function*************************************************************
-
   Synopsis    [Tests whether the candidate cube excludes every allowed initial state.]
 
   Description []
@@ -3293,7 +3280,8 @@ static int Pdr2_ManSolveFrames( Pdr2_Man_t * p, Pdr2_Hints_t * pHints )
 finish:
     p->timeLimit = HardDeadline;
     if ( p->fInitUnknown ) Result = -1;
-    if ( Result == -1 && p->timeGlobal && Abc_Clock() > p->timeGlobal && !p->pPars->fSilent )
+    if ( Result == -1 && p->timeGlobal && Abc_Clock() > p->timeGlobal && !p->pPars->fSilent &&
+         (p->pPars->iSchedule != PDR2_SCHED_AMPDR_DIRECT || p->pPars->fVerbose) )
         Abc_Print( 1, "Reached timeout (%d seconds) in frame %d.\n", p->pPars->nTimeOut, Pdr2_ManLevel(p) );
     p->timeRun += Abc_Clock() - clkRun;
     Vec_IntFree( vPred );
@@ -5975,7 +5963,11 @@ finish:
     Vec_PtrFree(vCube);
     Vec_PtrFree(vTerms);
     Aig_ManStop(pCone);
-    if ( Reuse > 0 && Abc_Clock() - Start >= (abctime)Reuse * CLOCKS_PER_SEC )
+    // In &pdr, select reuse on the initial or first unrestricted frame.
+    // Once fresh maps have worked on both, a single slow later query
+    // should not permanently change the solver under machine load.
+    if ( Reuse > 0 && (p->pPars->iSchedule != PDR2_SCHED_AMPDR_DIRECT || Level <= 1) &&
+         Abc_Clock() - Start >= (abctime)Reuse * CLOCKS_PER_SEC )
         p->fReuseBadSat = 1;
     return Ret;
 }
@@ -6766,8 +6758,14 @@ int Pdr2_ManCheckedProbe( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPar
 
   Synopsis    [Checks sequential safety with an explicit register reset vector.]
 
+  Description [The optional original GIA preserves the input order for interpolation.]
+
+  SideEffects [Updates the frame count and stores a counterexample on failure.]
+
+  SeeAlso     [Pdr2_ManSolveGia Pdr2_ManSolveInit]
+
 ***********************************************************************/
-static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
+static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, Gia_Man_t * pGia )
 {
     static const char * const pRunNames[5] = { "dynamic generalization", "CTG generalization", "abstraction with dynamic generalization",
         "CTG generalization with weakening by simulation", "abstraction with CTG generalization" };
@@ -6800,7 +6798,7 @@ static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * 
         return -1;
     if ( Gip_OptionGet("PDR2_PLAN") )
     {
-        Pdr2_ManPrintPolicy(pAig, vInit, pPars->iSchedule == PDR2_SCHED_TUNED);
+        Pdr2_ManPrintPolicy(pAig, vInit, pPars->iSchedule);
         return -1;
     }
     if ( Gip_OptionGet("PDR2_FEATURES") )
@@ -6846,7 +6844,7 @@ static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * 
          !pPars->fPartRun && !pPars->fShiftRun && !pPars->fStrideRun && !pPars->fPredRun &&
          (!timeGlobal || timeGlobal - timeStart >= 4 * (abctime)CLOCKS_PER_SEC) )
     {
-        int Result = Pdr2_ManSolvePolicy( pAig, vInit, pPars );
+        int Result = Pdr2_ManSolvePolicy( pAig, vInit, pPars, pGia );
         if ( Result >= 0 || (pPars->nPropLimit && Result == -1) || (timeGlobal && Abc_Clock() >= timeGlobal) ||
              (pPars->pFuncStop && pPars->pFuncStop(pPars->RunId)) )
         {
@@ -6854,14 +6852,14 @@ static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * 
             return Result < 0 ? -1 : Result;
         }
     }
-    if ( (pPars->iSchedule == PDR2_SCHED_TUNED || pPars->iSchedule == PDR2_SCHED_BASE) &&
+    if ( (pPars->iSchedule == PDR2_SCHED_TUNED || pPars->iSchedule == PDR2_SCHED_BASE || pPars->iSchedule == PDR2_SCHED_AMPDR) &&
          fInitZero && Saig_ManPoNum(pAig) == 1 && !Aig_ManBufNum(pAig) && !Aig_ManExorNum(pAig) &&
          !pPars->fDumpInv && !pPars->fVerifyComplete &&
          !pPars->nFrameMax && !pPars->nPropLimit && !pPars->nInitLiReg &&
          !pPars->fPartRun && !pPars->fShiftRun && !pPars->fStrideRun && !pPars->fPredRun )
     {
         ABC_FREE( pInit );
-        return Pdr2_ManSolvePolicy( pAig, vInit, pPars );
+        return Pdr2_ManSolvePolicy( pAig, vInit, pPars, pGia );
     }
     if ( pPars->nInitLiReg )
     {
@@ -7514,6 +7512,42 @@ init_runs:
     return RetValue;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Checks a plain single-property GIA with a zero initial state.]
+
+  Description [Keep the original GIA available for interpolation, which
+  otherwise sees a different variable order after two conversions.]
+
+  SideEffects [Returns a replayed witness in the GIA.]
+
+  SeeAlso     [Pdr2_ManSolveInit]
+
+***********************************************************************/
+int Pdr2_ManSolveGia( Gia_Man_t * pGia, Pdr2_Par_t * pPars )
+{
+    Aig_Man_t * pAig;
+    int Result;
+    Abc_CexFreeP( &pGia->pCexSeq );
+    if ( pPars->iSchedule == PDR2_SCHED_AMPDR && !pPars->pOptions && Pdr2_ManBurstGia(pGia, pPars) == 0 )
+        return 0;
+    pAig = Gia_ManToAig( pGia, 0 );
+    Result = pPars->pOptions ? Pdr2_ManSolve(pAig, pPars) : Pdr2_ManSolveCore(pAig, NULL, pPars, pGia);
+    if ( Result == 0 && (!pAig->pSeqModel || !Gia_ManVerifyCex(pGia, pAig->pSeqModel, 0)) )
+    {
+        Abc_Print( -1, "Counterexample verification failed on the original GIA.\n" );
+        Result = -1;
+    }
+    if ( Result == 0 )
+    {
+        pGia->pCexSeq = pAig->pSeqModel;
+        pAig->pSeqModel = NULL;
+        pPars->iFrame = pGia->pCexSeq->iFrame;
+    }
+    Aig_ManStop( pAig );
+    return Result;
+}
+
 int Pdr2_ManSolveInit( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
 {
     const char * pKeys[] = { "PDR2_WATCH_PACK", "PDR2_WATCH_AHEAD", "PDR2_DROP_HISTORY" };
@@ -7523,7 +7557,7 @@ int Pdr2_ManSolveInit( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
     int fTunedDirect = Schedule == PDR2_SCHED_TUNED_DIRECT || Schedule == PDR2_SCHED_CHECKED ||
                        (Schedule == PDR2_SCHED_TUNED && pPars->fVerifyComplete);
     if ( !fTunedDirect && !pPars->pOptions )
-        return Pdr2_ManSolveCore( pAig, vInit, pPars );
+        return Pdr2_ManSolveCore( pAig, vInit, pPars, NULL );
     memset( &Options, 0, sizeof(Options) );
     Options.nOptions = fTunedDirect ? 3 : 0;
     Options.pKeys = pKeys;
@@ -7534,7 +7568,7 @@ int Pdr2_ManSolveInit( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
         pPars->iSchedule = PDR2_SCHED_CHECKED;
     else if ( fTunedDirect && Schedule != PDR2_SCHED_CHECKED )
         pPars->iSchedule = PDR2_SCHED_DIRECT;
-    Result = Pdr2_ManSolveCore( pAig, vInit, pPars );
+    Result = Pdr2_ManSolveCore( pAig, vInit, pPars, NULL );
     pPars->iSchedule = Schedule;
     Gip_OptionsPop( &Options );
     return Result;

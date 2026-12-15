@@ -1121,6 +1121,7 @@ int Imc_ManIndCheck( Imc_Man_t * p )
     }
     Before = sat_solver_nconflicts( p->Ind.pSat );
     Visits = p->Ind.pSat->stats.inspects;
+    if ( p->fDirect ) p->Ind.pSat->fExactConfLimit = p->nQueryConfLimit != 0;
     sat_solver_set_runtime_limit( p->Ind.pSat, p->TimeSliceStop ? p->TimeSliceStop : p->TimeStop );
     if ( Imc_ManStopActive() ) sat_solver_set_stop_func( p->Ind.pSat, Imc_ManStopId );
     // A large formula needs a linear amount of propagation before its
@@ -1656,7 +1657,7 @@ static int Imc_SatUseActivity( Imc_Man_t * p )
 ***********************************************************************/
 static int Imc_SatProbeFrames( Imc_Sat_t * pSat, Imc_Man_t * p, int LitInit, int nFrames )
 {
-    int f, i, Var, Bad, Status, Before;
+    int f, i, Var, Bad, Status, Before, Used;
     abctime clk;
     for ( f = pSat->nDepth; f <= nFrames; f++ )
     {
@@ -1674,19 +1675,30 @@ static int Imc_SatProbeFrames( Imc_Sat_t * pSat, Imc_Man_t * p, int LitInit, int
         Bad = Vec_IntEntry( pSat->vMap, Vec_IntEntry(p->vImageBad, f) );
         ccadical_assume( pSat->pCad, (Abc_Lit2Var(LitInit)+1) * (Abc_LitIsCompl(LitInit) ? -1 : 1) );
         ccadical_assume( pSat->pCad, Bad + 1 );
-        ccadical_limit( pSat->pCad, "conflicts", -1 );
+        ccadical_limit( pSat->pCad, "conflicts", p->nQueryConfLimit ? p->nQueryConfLimit : -1 );
         ccadical_limit( pSat->pCad, "terminate", 0 );
         Status = ccadical_solve( pSat->pCad );
         p->timeSat += Abc_Clock() - clk;
-        p->nConflicts += Abc_MaxInt( 0, ccadical_conflicts(pSat->pCad) - Before );
+        Used = Abc_MaxInt( 0, ccadical_conflicts(pSat->pCad) - Before );
+        p->nConflicts += Used;
         if ( p->pPars->fVerbose )
-            Abc_Print( 1, "IMC2: ordered target %d status %d conflicts %d time %.6f.\n", f, Status,
-                ccadical_conflicts(pSat->pCad) - Before, (double)(Abc_Clock() - clk) / CLOCKS_PER_SEC );
+        {
+            Abc_Print( 1, "IMC2: ordered target %d status %d conflicts %d", f, Status, Used );
+            if ( p->nQueryConfLimit ) Abc_Print( 1, " limit %d", p->nQueryConfLimit );
+            Abc_Print( 1, " time %.6f.\n", (double)(Abc_Clock() - clk) / CLOCKS_PER_SEC );
+        }
         if ( Status != 20 )
             return Status;
         ccadical_conclude( pSat->pCad );
         if ( !Imc_PrfEndProbe(pSat->pPrf, 1) )
             return 0;
+        // All probes and the aggregate proof share one query budget.
+        // An exhausted allowance must not turn into zero (unlimited).
+        if ( p->nQueryConfLimit )
+        {
+            if ( Used >= p->nQueryConfLimit ) return 0;
+            p->nQueryConfLimit -= Used;
+        }
     }
     return 20;
 }
@@ -1792,7 +1804,7 @@ int Imc_ManTryStep( Imc_Man_t * p, int nFrames )
         assert( Var >= 0 );
         ccadical_assume( pSat->pCad, (f == nFrames ? 1 : -1) * (Var + 1) );
     }
-    ccadical_limit( pSat->pCad, "conflicts", 6000 );
+    ccadical_limit( pSat->pCad, "conflicts", p->nQueryConfLimit ? Abc_MinInt(6000, p->nQueryConfLimit) : 6000 );
     ccadical_limit( pSat->pCad, "terminate", 0 );
     Status = ccadical_solve( pSat->pCad );
     p->timeSat += Abc_Clock() - clk;
@@ -2038,9 +2050,9 @@ solve:
         ccadical_limit( Sat.pCad, "conflicts", Limit ? Limit : -1 );
         // Preprocessing can do substantial work without a search conflict.
         // Bound deterministic polling work as well, and resume the same query.
-        // When a turn has a wall-time limit, reapplying assumptions
-        // can exhaust a fixed polling allowance on every retry.
-        ccadical_limit( Sat.pCad, "terminate", p->nQueryConfLimit && !p->TimeSliceStop ?
+        // A wall-time slice or a bounded direct search can exhaust a fixed
+        // polling allowance just by reapplying assumptions on every retry.
+        ccadical_limit( Sat.pCad, "terminate", p->nQueryConfLimit && !p->TimeSliceStop && !p->fAdaptive ?
             (int)Abc_MinWord(0x7fffffff, 4096 + 16 * (word)p->nQueryConfLimit) : 0 );
         // Poll the turn deadline only inside the interruptible solve.
         // Replay, synthesis and checking still see the global deadline.

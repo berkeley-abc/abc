@@ -104,6 +104,9 @@ endif
 ifdef ABC_USE_NAMESPACE
   CFLAGS += -DABC_NAMESPACE=$(ABC_USE_NAMESPACE) -fpermissive -x c++
   CC := $(CXX)
+  ifeq ($(OS), Darwin)
+    CPPFLAGS += -DABC_USE_CHECKED_SPRINTF
+  endif
   $(call abc_info,$(MSG_PREFIX)Compiling in namespace $(ABC_USE_NAMESPACE))
 endif
 

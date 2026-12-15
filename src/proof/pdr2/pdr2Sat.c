@@ -402,6 +402,7 @@ Gip_Solver_t * Pdr2_ManNewSolver( Pdr2_Man_t * p, int Type )
     else
         pSat = Gip_OptionGet("PDR2_LAZYCNF") && atoi(Gip_OptionGet("PDR2_LAZYCNF")) ?
                Gip_SolverNewLazy( p->pCtx ) : Gip_SolverNew( p->pCtx );
+    pSat->Domain.fFast = p->pPars->iSchedule == PDR2_SCHED_AMPDR_DIRECT;
     pSat->RunId = p->pPars->RunId;
     if ( p->pPars->nInputPolicy )
     {

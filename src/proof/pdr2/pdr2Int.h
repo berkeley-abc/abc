@@ -38,6 +38,26 @@ ABC_NAMESPACE_HEADER_START
 // (a deterministic unit of work), with this many per nominal second
 #define PDR2_PROPS_PER_SEC  12000000.0
 #define PDR2_SOLVER_UNRESTRICTED  3
+
+/**Function*************************************************************
+
+  Synopsis    [Advances the private generator for simulation and clause seeding.]
+
+  Description []
+
+  SideEffects [Updates the supplied 64-bit state.]
+
+  SeeAlso     [Pdr2_PolicyBurst]
+
+***********************************************************************/
+static inline word Pdr2_SeedRandom( word * pState )
+{
+    *pState ^= *pState << 13;
+    *pState ^= *pState >> 7;
+    *pState ^= *pState << 17;
+    return *pState;
+}
+
 static inline double Pdr2_ManPropUnit( Pdr2_Par_t * pPars ) { return pPars->nPropUnit > 0 ? (double)pPars->nPropUnit : PDR2_PROPS_PER_SEC; }
 
 ////////////////////////////////////////////////////////////////////////
@@ -523,7 +543,7 @@ extern int                Pdr2_ManMicCexFind( Pdr2_Man_t * p, int Frame, Vec_Int
 extern int                Pdr2_ManWindowBmc( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int Seconds, int nGroup );
 extern Aig_Man_t *        Pdr2_ManDupCoi( Aig_Man_t * pAig, Vec_Int_t ** pvPis, Vec_Int_t ** pvRegs );
 extern Aig_Man_t *        Pdr2_ManDupResetCoi( Aig_Man_t * pAig, char * pInit, Pdr2_Par_t * pPars, abctime Stop, Vec_Int_t ** pvPis, Vec_Int_t ** pvRegs );
-extern int                Pdr2_ManSolveTail( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int Depth );
+extern int                Pdr2_ManSolveTail( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int Depth, int fGuards );
 extern int                Pdr2_ManSolveInputLatches( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars );
 extern int                Pdr2_ManLogicLeaves( Aig_Man_t * pAig, Aig_Obj_t * pRoot, int fOr, int Limit, Vec_Ptr_t * vLeaves );
 extern int                Pdr2_ManSolveMutex( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int Minimum );
@@ -552,10 +572,11 @@ extern int                Pdr2_ManSolveInt( Pdr2_Man_t * p );
 extern int                Pdr2_ManHasMuxReduction( Aig_Man_t * pAig, Pdr2_Par_t * pPars, abctime Stop );
 // pdr2Policy.c
 extern void               Pdr2_ManPrintFeatures( Aig_Man_t * pAig );
-extern void               Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int fTuned );
+extern void               Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int Schedule );
 extern void               Pdr2_ManPrintPolicyParams( Pdr2_Par_t * pPars );
 extern int                Pdr2_ManCheckedProbe( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int fStride );
-extern int                Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars );
+extern int                Pdr2_ManBurstGia( struct Gia_Man_t_ * p, Pdr2_Par_t * pPars );
+extern int                Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars, struct Gia_Man_t_ * pGia );
 
 ABC_NAMESPACE_HEADER_END
 

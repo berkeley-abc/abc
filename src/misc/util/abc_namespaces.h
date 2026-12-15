@@ -21,6 +21,17 @@
 #ifndef ABC__misc__util__abc_namespaces_h
 #define ABC__misc__util__abc_namespaces_h
 
+// Darwin fortifies sprintf in C but omits the checked call in C++.
+// Use the same bounds check when compiling ABC's C files as C++.
+#if defined(ABC_USE_CHECKED_SPRINTF) && defined(__clang__) && defined(__cplusplus)
+#if __has_builtin(__builtin___sprintf_chk)
+#include <cstdio>
+#ifndef sprintf
+#define sprintf(dst, ...) __builtin___sprintf_chk(dst, 0, __builtin_object_size(dst, 1), __VA_ARGS__)
+#endif
+#endif
+#endif
+
 
 ////////////////////////////////////////////////////////////////////////
 ///                         NAMESPACES                               ///

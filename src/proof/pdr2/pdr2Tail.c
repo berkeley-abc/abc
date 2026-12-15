@@ -67,6 +67,30 @@ static int Pdr2_TailValue( char * pValues, Aig_Obj_t * pLit )
 
 /**Function*************************************************************
 
+  Synopsis    [Simulates one ternary step with unrestricted primary inputs.]
+
+  Description []
+
+  SideEffects [Writes all internal values, leaving the register values intact.]
+
+  SeeAlso     [Pdr2_TailGuards]
+
+***********************************************************************/
+static void Pdr2_TailSimulate( Aig_Man_t * p, char * pState, char * pValues )
+{
+    Aig_Obj_t * pObj;
+    int i, a, b;
+    Saig_ManForEachLo( p, pObj, i ) pValues[Aig_ObjId(pObj)] = pState[i];
+    Aig_ManForEachNode( p, pObj, i )
+    {
+        a = Pdr2_TailValue(pValues, Aig_ObjChild0(pObj));
+        b = Pdr2_TailValue(pValues, Aig_ObjChild1(pObj));
+        pValues[Aig_ObjId(pObj)] = !a || !b ? 0 : a == 1 && b == 1 ? 1 : 2;
+    }
+}
+
+/**Function*************************************************************
+
   Synopsis    [Finds permanent constants implied by the symbolic reset image.]
 
   Description [Start with all known bits at the end of the prefix. Remove
@@ -78,7 +102,7 @@ static int Pdr2_TailConstants( Aig_Man_t * p, Vec_Ptr_t * vState, char * pStable
 {
     char * pValues = ABC_ALLOC(char, Aig_ManObjNumMax(p));
     Aig_Obj_t * pObj;
-    int i, a, b, Changed, Count = 0;
+    int i, Changed, Count = 0;
     memset(pValues, 2, Aig_ManObjNumMax(p));
     pValues[Aig_ObjId(Aig_ManConst1(p))] = 1;
     if ( vState )
@@ -93,13 +117,7 @@ static int Pdr2_TailConstants( Aig_Man_t * p, Vec_Ptr_t * vState, char * pStable
             break;
         }
         Changed = 0;
-        Saig_ManForEachLo( p, pObj, i ) pValues[Aig_ObjId(pObj)] = pStable[i];
-        Aig_ManForEachNode( p, pObj, i )
-        {
-            a = Pdr2_TailValue(pValues, Aig_ObjChild0(pObj));
-            b = Pdr2_TailValue(pValues, Aig_ObjChild1(pObj));
-            pValues[Aig_ObjId(pObj)] = !a || !b ? 0 : a == 1 && b == 1 ? 1 : 2;
-        }
+        Pdr2_TailSimulate(p, pStable, pValues);
         Saig_ManForEachLi( p, pObj, i )
             if ( pStable[i] != 2 && Pdr2_TailValue(pValues, Aig_ObjChild0(pObj)) != pStable[i] )
             {
@@ -320,12 +338,276 @@ static int Pdr2_TailMatch( Aig_Man_t * pPast, Cnf_Dat_t * pCnf, sat_solver * pSa
     return Added ? Added : -1;
 }
 
+// Bound the whole guard search in solver propagations, independently
+// of machine speed. The caller's stage deadline still takes precedence.
+enum { PDR2_GUARD_PROPS = 12000000 };
+
+/**Function*************************************************************
+
+  Synopsis    [Checks the shared deadline and cancellation during a reset proof.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Pdr2_TailGuards]
+
+***********************************************************************/
+static int Pdr2_TailStopped( Pdr2_Par_t * pPars, abctime Stop )
+{
+    return (Stop && Abc_Clock() >= Stop) || (pPars->pFuncStop && pPars->pFuncStop(pPars->RunId));
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Finds registers that leave their initial value during a safe prefix.]
+
+  Description [The first pass records each forced exit time from reset.
+  The second pass checks the chosen guard from an independent entry cube.]
+
+  SideEffects [Advances the ternary state with unrestricted inputs.]
+
+  SeeAlso     [Pdr2_TailGuards]
+
+***********************************************************************/
+static int Pdr2_TailSteps( Aig_Man_t * p, Vec_Int_t * vInit, char * pState, char * pValues,
+    Vec_Int_t * vGuards, Vec_Int_t * vExits, int Guard, Pdr2_Par_t * pPars, abctime Stop )
+{
+    Aig_Obj_t * pObj;
+    int i, f, Value;
+    for ( f = 1; f <= 256; f++ )
+    {
+        if ( Pdr2_TailStopped(pPars, Stop) ) break;
+        Pdr2_TailSimulate(p, pState, pValues);
+        if ( Pdr2_TailValue(pValues, Aig_ObjChild0(Aig_ManCo(p, 0))) != 0 ) break;
+        Saig_ManForEachLi( p, pObj, i )
+        {
+            Value = Pdr2_TailValue(pValues, Aig_ObjChild0(pObj));
+            if ( vGuards && Vec_IntSize(vGuards) < 256 && i < Vec_IntSize(vExits) &&
+                 Value < 2 && Vec_IntEntry(vInit, i) == !Value && !Vec_IntEntry(vExits, i) )
+            {
+                Vec_IntPush(vGuards, i);
+                Vec_IntWriteEntry(vExits, i, f);
+            }
+            pState[i] = Value;
+        }
+        if ( Guard >= 0 && pState[Guard] == !Vec_IntEntry(vInit, Guard) ) return f;
+    }
+    return 0;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Computes a cube containing all returning transitions.]
+
+  Description [For registers fixed at reset, a first model proposes their
+  values on re-entry. These can differ from the reset values. Keep a literal
+  only if its complement is UNSAT under the three entry assumptions.
+  The result is l_False for unreachable entry and l_Undef on interruption.]
+
+  SideEffects [Writes the entry cube for a satisfiable transition.]
+
+  SeeAlso     [Pdr2_TailGuards]
+
+***********************************************************************/
+static int Pdr2_TailEntry( Aig_Man_t * p, Vec_Int_t * vInit, char * pState, Cnf_Dat_t * pCnf, sat_solver * pSat,
+    int * pLits, Pdr2_Par_t * pPars, abctime Stop )
+{
+    Aig_Obj_t * pObj;
+    int i, j, Var, Ret, nPushed = 0, Result = l_False;
+    for ( i = 0; i < 3; i++ )
+    {
+        // A failed push also creates a decision level.
+        nPushed++;
+        if ( !sat_solver_push(pSat, pLits[i]) ) goto done;
+    }
+    sat_solver_set_resource_limits(pSat, 2000, 0, 0, PDR2_GUARD_PROPS);
+    Result = sat_solver_solve_internal(pSat);
+    if ( Result != l_True ) goto done;
+    Saig_ManForEachLi( p, pObj, i )
+        pState[i] = Vec_IntEntry(vInit, i) == 2 ? 2 : sat_solver_var_value(pSat, pCnf->pVarNums[Aig_ObjId(pObj)]);
+    Saig_ManForEachLi( p, pObj, i )
+    {
+        if ( pState[i] == 2 ) continue;
+        if ( pSat->stats.propagations >= PDR2_GUARD_PROPS || Pdr2_TailStopped(pPars, Stop) )
+        {
+            Result = l_Undef;
+            break;
+        }
+        Var = pCnf->pVarNums[Aig_ObjId(pObj)];
+        sat_solver_set_resource_limits(pSat, 2000, 0, 0, PDR2_GUARD_PROPS);
+        Ret = sat_solver_push(pSat, Abc_Var2Lit(Var, pState[i])) ? sat_solver_solve_internal(pSat) : l_False;
+        sat_solver_pop(pSat);
+        if ( Ret == l_False ) continue;
+        pState[i] = 2;
+        if ( Ret != l_True ) continue;
+        // One model may disprove many candidate entry literals.
+        for ( j = i + 1; j < Aig_ManRegNum(p); j++ )
+        {
+            Var = pCnf->pVarNums[Aig_ObjId(Saig_ManLi(p, j))];
+            if ( pState[j] != sat_solver_var_value(pSat, Var) ) pState[j] = 2;
+        }
+    }
+done:
+    while ( nPushed-- ) sat_solver_pop(pSat);
+    return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Proves safety by covering all entries to a reset phase.]
+
+  Description [A phase starts at reset or when a guard returns to its
+  initial value. Ternary simulation proves safety up to a forced exit
+  separately for reset and for a cube covering all such returns.
+
+  SAT excludes a first failure outside the phase. A monitor storing the
+  previous bad output is clear through the first failure. Without one,
+  use a second frame and require the preceding output to be safe. The
+  initial state needs no predecessor because it is inside the phase.
+  A return before or at first failure also has a safe predecessor.]
+
+  SideEffects [Reports the original register numbers in verbose mode.]
+
+  SeeAlso     [Pdr2_ManSolveTail]
+
+***********************************************************************/
+static int Pdr2_TailGuards( Aig_Man_t * p, Vec_Int_t * vInit, Vec_Int_t * vRegs, Pdr2_Par_t * pPars, abctime Stop )
+{
+    Aig_Obj_t * pObj, * pBad = Aig_ManCo(p, 0);
+    Cnf_Dat_t * pCnf = NULL;
+    sat_solver * pSat = NULL;
+    Vec_Int_t * vGuards, * vCosts, * vExits;
+    char * pState, * pValues;
+    int i, k, Guard = -1, Value, Var, Bad, Offset, Monitor = -1, Steps = 0, Lits[3], nTries = 0, Ret, fProved = 0;
+    if ( !Vec_IntSize(vRegs) || Aig_ManObjNumMax(p) > 150000 || Aig_ManRegNum(p) > 8192 ) return 0;
+    Saig_ManForEachLi( p, pObj, i )
+        if ( i < Vec_IntSize(vRegs) && Aig_ObjFanin0(pObj) == Aig_ObjFanin0(pBad) &&
+             Vec_IntEntry(vInit, i) == (Aig_ObjFaninC0(pObj) ^ Aig_ObjFaninC0(pBad)) )
+        {
+            Monitor = i;
+            break;
+        }
+    vGuards = Vec_IntAlloc(16);
+    // Exclude any synthetic register used to encode the initial image.
+    vExits = Vec_IntStart(Vec_IntSize(vRegs));
+    pState = ABC_ALLOC(char, Aig_ManRegNum(p));
+    pValues = ABC_ALLOC(char, Aig_ManObjNumMax(p));
+    memset(pValues, 2, Aig_ManObjNumMax(p));
+    pValues[Aig_ObjId(Aig_ManConst1(p))] = 1;
+    Vec_IntForEachEntry( vInit, Value, i ) pState[i] = Value;
+    Pdr2_TailSteps(p, vInit, pState, pValues, vGuards, vExits, -1, pPars, Stop);
+    if ( !Vec_IntSize(vGuards) || Pdr2_TailStopped(pPars, Stop) ) goto done;
+    pCnf = Cnf_DeriveSimple(p, Aig_ManCoNum(p));
+    pSat = (sat_solver *)Cnf_DataWriteIntoSolver(pCnf, Monitor < 0 ? 2 : 1, 0);
+    if ( !pSat ) goto done;
+    sat_solver_set_runid(pSat, pPars->RunId);
+    sat_solver_set_stop_func(pSat, pPars->pFuncStop);
+    sat_solver_set_runtime_limit(pSat, Stop);
+    Bad = pCnf->pVarNums[Aig_ObjId(pBad)];
+    Offset = Monitor < 0 ? pCnf->nVars : 0;
+    Lits[0] = Abc_Var2Lit(Bad, 1);
+    if ( Monitor >= 0 )
+    {
+        Var = pCnf->pVarNums[Aig_ObjId(Saig_ManLo(p, Monitor))];
+        Lits[0] = Abc_Var2Lit(Var, !Vec_IntEntry(vInit, Monitor));
+    }
+    // Try shallow control logic before registers driven by the datapath.
+    vCosts = Vec_IntStart(Vec_IntSize(vRegs));
+    Vec_IntForEachEntry( vGuards, Guard, k )
+        Vec_IntWriteEntry(vCosts, Guard, Aig_ObjLevel(Aig_ObjFanin0(Saig_ManLi(p, Guard))));
+    Vec_IntSelectSortCost(Vec_IntArray(vGuards), Vec_IntSize(vGuards), vCosts);
+    Vec_IntFree(vCosts);
+    Vec_IntForEachEntry( vGuards, Guard, k )
+    {
+        if ( pSat->stats.propagations >= PDR2_GUARD_PROPS || Pdr2_TailStopped(pPars, Stop) ) break;
+        Value = Vec_IntEntry(vInit, Guard);
+        Var = pCnf->pVarNums[Aig_ObjId(Saig_ManLo(p, Guard))];
+        Lits[1] = Abc_Var2Lit(Var + Offset, Value);
+        Lits[2] = Abc_Var2Lit(Bad + Offset, 0);
+        if ( sat_solver_solve(pSat, Lits, Lits + 3, 2000, 0, 0, PDR2_GUARD_PROPS) != l_False ) continue;
+        Lits[1] = Abc_Var2Lit(Var, Value);
+        Lits[2] = Abc_Var2Lit(pCnf->pVarNums[Aig_ObjId(Saig_ManLi(p, Guard))], !Value);
+        Ret = Pdr2_TailEntry(p, vInit, pState, pCnf, pSat, Lits, pPars, Stop);
+        if ( Ret == l_True )
+            Steps = Pdr2_TailSteps(p, vInit, pState, pValues, NULL, NULL, Guard, pPars, Stop);
+        if ( Ret == l_False || Steps )
+        {
+            fProved = 1;
+            if ( pPars->fVerbose )
+                Abc_Print(1, "Reset guard %d, monitor %d, safe steps from reset %d, from re-entry %d (0 = unreachable).\n",
+                    Vec_IntEntry(vRegs, Guard), Monitor < 0 ? -1 : Vec_IntEntry(vRegs, Monitor), Vec_IntEntry(vExits, Guard), Steps);
+            break;
+        }
+        if ( ++nTries == 4 ) break;
+    }
+done:
+    if ( pSat ) sat_solver_delete(pSat);
+    if ( pCnf ) Cnf_DataFree(pCnf);
+    Vec_IntFree(vExits);
+    Vec_IntFree(vGuards);
+    ABC_FREE(pState);
+    ABC_FREE(pValues);
+    return fProved;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Retries a stalled reset proof with bounded literal deletion.]
+
+  Description [After the ordinary attempt, try stopping at the first
+  failed deletion, then limit conflicts per deletion. Reserve most of
+  the propagation budget for the final attempt. All attempts share the
+  stage deadline.]
+
+  SideEffects [A witness still goes through reset refinement and replay.]
+
+  SeeAlso     [Pdr2_ManSolveTail]
+
+***********************************************************************/
+static int Pdr2_TailRetry( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars, const char * pLimit )
+{
+    const char * pKey = "PDR2_MIC_CONFS";
+    const char * pLimits[4] = { NULL, NULL, "10", pLimit };
+    const int Units[4] = { 8, 6, 4, 46 };
+    Gip_Options_t Options;
+    int i, Result = -1;
+    for ( i = 0; i < 4 && !Pdr2_TailStopped(pPars, pPars->timePolicyStop); i++ )
+    {
+        Pdr2_Par_t Probe = *pPars;
+        Probe.nPropLimit = (ABC_INT64_T)(Units[i] * Pdr2_ManPropUnit(pPars));
+        if ( i == 1 )
+            Probe.nMicFailLimit = 1;
+        if ( pLimits[i] )
+        {
+            memset(&Options, 0, sizeof(Options));
+            Options.nOptions = 1;
+            Options.pKeys = &pKey;
+            Options.pValues = &pLimits[i];
+            Gip_OptionsPush(&Options);
+        }
+        if ( i && pPars->fVerbose && !pPars->fSilent )
+            Abc_Print(1, "Post-reset retry %d: %d propagation units, failed deletion limit = %d (0 = unlimited), conflicts per deletion = %s.\n",
+                i, Units[i], Probe.nMicFailLimit, pLimits[i] ? pLimits[i] : "unlimited");
+        Result = Pdr2_ManSolveInit(p, vInit, &Probe);
+        if ( pLimits[i] ) Gip_OptionsPop(&Options);
+        if ( Result != -1 ) break;
+    }
+    return Result;
+}
+
 /**Function*************************************************************
 
   Synopsis    [Runs PDR from the exact symbolic image after a safe reset prefix.]
 
+  Description [The optional guard check can certify recurring reset phases.]
+
+  SideEffects []
+
+  SeeAlso     [Pdr2_TailGuards]
+
 ***********************************************************************/
-int Pdr2_ManSolveTail( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int Depth )
+int Pdr2_ManSolveTail( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int Depth, int fGuards )
 {
     Aig_Man_t * pPast, * pCone = NULL, * pModel = NULL;
     Vec_Int_t * vBit, * vFrom, * vTailInit, * vRegs = NULL, * vPis = NULL;
@@ -361,6 +643,15 @@ int Pdr2_ManSolveTail( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int
         if ( pPars->fVerbose )
             Abc_Print(1, "Post-reset model: prefix %d, %d fixed flops, inputs %d -> %d, flops %d -> %d, nodes %d -> %d.\n",
                 Depth, Count, Saig_ManPiNum(p), Saig_ManPiNum(pModel), Aig_ManRegNum(p), Aig_ManRegNum(pModel), Aig_ManNodeNum(p), Aig_ManNodeNum(pModel));
+        if ( fGuards && !Round && Pdr2_TailGuards(pModel, vTailInit, vRegs, pPars, Stop) )
+        {
+            Result = 1;
+            break;
+        }
+        if ( fGuards && Gip_OptionGet("PDR2_TAIL_GUARD_ONLY") ) break;
+        // Avoid spending the retry budget on essentially the original machine.
+        if ( fGuards && !Round && Gip_OptionGet("PDR2_TAIL_RETRY") &&
+             !Count && Saig_ManPiNum(pModel) > Saig_ManPiNum(p)/2 ) break;
         if ( Stop )
         {
             abctime Left = Stop - Abc_Clock();
@@ -368,9 +659,12 @@ int Pdr2_ManSolveTail( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars, int
             Child.nTimeOut = (int)(Left / CLOCKS_PER_SEC);
         }
         Child.timePolicyStop = Stop;
-        Result = !pPars->fVerifyComplete && Gip_OptionGet("PDR2_SAMPLE") ?
-            Pdr2_ManSampleProperty(pModel, vTailInit, &Child, atoi(Gip_OptionGet("PDR2_SAMPLE"))) :
-            Pdr2_ManSolveInit(pModel, vTailInit, &Child);
+        if ( !pPars->fVerifyComplete && Gip_OptionGet("PDR2_SAMPLE") )
+            Result = Pdr2_ManSampleProperty(pModel, vTailInit, &Child, atoi(Gip_OptionGet("PDR2_SAMPLE")));
+        else if ( fGuards && !Round && !Child.nPropLimit && Gip_OptionGet("PDR2_TAIL_RETRY") && !Gip_OptionGet("PDR2_MIC_CONFS") )
+            Result = Pdr2_TailRetry(pModel, vTailInit, &Child, Gip_OptionGet("PDR2_TAIL_RETRY"));
+        else
+            Result = Pdr2_ManSolveInit(pModel, vTailInit, &Child);
         if ( Result != 0 ) break;
         Result = -1;
         if ( !pModel->pSeqModel ) break;

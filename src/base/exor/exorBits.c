@@ -135,7 +135,7 @@ static unsigned char GroupLiterals[163][4] = {
 #define MARKNUMBER  200
 
 static unsigned char BitGroupNumbers[FULL16BITS];
-unsigned char BitCount[FULL16BITS];
+unsigned char BitCount[FULL16BITS] = { 0 };
 
 ////////////////////////////////////////////////////////////////////////
 ///                      FUNCTION DEFINITIONS                        ///

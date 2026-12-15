@@ -65,6 +65,7 @@ void Gip_DomainInit( Gip_Domain_t * p, int nVarsAlloc, int varConst )
     Gip_VarSetInit( &p->Set, nVarsAlloc );
     Gip_VarSetInsert( &p->Set, varConst );
     p->nFixed = 1;
+    p->fFast = 0;
 }
 
 void Gip_DomainFree( Gip_Domain_t * p )
@@ -99,6 +100,31 @@ void Gip_DomainEnableLocal( Gip_Solver_t * p, Vec_Int_t * vSeeds )
     Vec_IntForEachEntry( vSeeds, v, i )
         Gip_DomainInsert( pDom, v );
     now = pDom->nFixed;
+    if ( pDom->fFast && !pDom->Set.pValues && !pDom->Set.pLitFlags )
+    {
+        // Keep the same breadth-first order. A repeated dependency writes
+        // the unused slot again without advancing the end of the queue.
+        Vec_Int_t * vQueue = pDom->Set.vSet;
+        char * pHas = pDom->Set.pHas;
+        int * pQueue, nSize = Vec_IntSize(vQueue);
+        int * pOffset = p->pCtx->pDepOffset, * pData = p->pCtx->pDepData;
+        Vec_IntGrow( vQueue, p->nVarsAlloc + 1 );
+        pQueue = Vec_IntArray( vQueue );
+        while ( now < nSize )
+        {
+            int j, Var = pQueue[now++], Stop = pOffset[Var+1];
+            for ( j = pOffset[Var]; j < Stop; j++ )
+            {
+                int Dep = pData[j];
+                pQueue[nSize] = Dep;
+                nSize += !pHas[Dep];
+                pHas[Dep] = 1;
+            }
+        }
+        assert( nSize <= p->nVarsAlloc );
+        vQueue->nSize = nSize;
+        return;
+    }
     while ( now < Vec_IntSize(pDom->Set.vSet) )
     {
         int nDeps, j, * pDeps;

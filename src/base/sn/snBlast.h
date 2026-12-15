@@ -321,6 +321,10 @@ static inline int sn_blast_xor_with_and(Mini_Aig_t* aig, int a, int b, int and_a
 static inline void sn_blast_add_inplace_brent_kung(Mini_Aig_t* aig, int* dst, const int* add, uint32_t width,
                                                    bool subtract)
 {
+    // The prefix schedule needs up to two entries per bit. Check both the
+    // 32-bit operation count and the allocation size before forming it.
+    if (!width || width - 1 > UINT32_MAX / 2 || (uint64_t)(width - 1) * 2 * sizeof(uint32_t) > PTRDIFF_MAX)
+        abort();
     // A - B is A + ~B + 1: complement the second operand and use a constant-one carry-in. Folding this carry
     // into the bit-0 generate before the prefix sweeps avoids adding it separately to every group carry.
     bool carry_in = subtract;

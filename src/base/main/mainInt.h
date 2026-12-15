@@ -217,7 +217,9 @@ struct Abc_FrameInitializer_t_
 ////////////////////////////////////////////////////////////////////////
 
 /*=== mvMain.c ===========================================================*/
+#ifndef __cplusplus
 extern ABC_DLL int             main( int argc, char * argv[] );
+#endif
 /*=== mvInit.c ===================================================*/
 extern ABC_DLL void            Abc_FrameInit( Abc_Frame_t * pAbc );
 extern ABC_DLL void            Abc_FrameEnd( Abc_Frame_t * pAbc );

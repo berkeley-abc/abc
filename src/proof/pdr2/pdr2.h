@@ -37,8 +37,10 @@ ABC_NAMESPACE_HEADER_START
 ///                         BASIC TYPES                              ///
 ////////////////////////////////////////////////////////////////////////
 
-enum { PDR2_SCHED_DIRECT = 0, PDR2_SCHED_BASE = 3, PDR2_SCHED_TUNED, PDR2_SCHED_TUNED_DIRECT, PDR2_SCHED_CHECKED };
+enum { PDR2_SCHED_DIRECT = 0, PDR2_SCHED_BASE = 3, PDR2_SCHED_TUNED, PDR2_SCHED_TUNED_DIRECT,
+       PDR2_SCHED_CHECKED, PDR2_SCHED_AMPDR, PDR2_SCHED_AMPDR_DIRECT };
 typedef struct Pdr2_Par_t_ Pdr2_Par_t;
+struct Gia_Man_t_;
 struct Gip_Options_t_;
 struct Pdr2_Par_t_
 {
@@ -155,6 +157,7 @@ typedef int (*Pdr2_FrameHintFunc)( const Pdr2_Frame_t *, Vec_Wec_t *, void * );
 
 // pdr2Core.c
 extern void               Pdr2_ManSetDefaultParams( Pdr2_Par_t * pPars );
+extern int                Pdr2_ManSolveGia( struct Gia_Man_t_ * pGia, Pdr2_Par_t * pPars );
 extern int                Pdr2_ManSolve( Aig_Man_t * p, Pdr2_Par_t * pPars );
 extern int                Pdr2_ManSolveAbstraction( Aig_Man_t * p, Pdr2_Par_t * pPars );
 extern int                Pdr2_ManSolveInit( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars );
