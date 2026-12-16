@@ -282,7 +282,9 @@ static char * Ioa_ReadLoadFileGzAig( char * pFileName, int * pFileSize )
     char * pContents;
     int amtRead, readBlock, nFileSize = READ_BLOCK_SIZE;
     pFile = gzopen( pFileName, "rb" ); // if pFileName doesn't end in ".gz" then this acts as a passthrough to fopen
-    pContents = ABC_ALLOC( char, nFileSize );        
+    if ( pFile == NULL )
+        return NULL;
+    pContents = ABC_ALLOC( char, nFileSize );
     readBlock = 0;
     while ((amtRead = gzread(pFile, pContents + readBlock * READ_BLOCK_SIZE, READ_BLOCK_SIZE)) == READ_BLOCK_SIZE) {
         //printf("%d: read %d bytes\n", readBlock, amtRead);
@@ -312,6 +314,10 @@ static char * Ioa_ReadLoadFileGzAig( char * pFileName, int * pFileSize )
 ***********************************************************************/
 Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
 {
+    return Io_ReadAigerWithOptions( pFileName, fCheck, 0 );
+}
+Abc_Ntk_t * Io_ReadAigerWithOptions( char * pFileName, int fCheck, int fBadOnly )
+{
     ProgressBar * pProgress;
     FILE * pFile;
     Vec_Ptr_t * vNodes, * vTerms;
@@ -320,6 +326,7 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
     Abc_Ntk_t * pNtkNew;
     int nTotal, nInputs, nOutputs, nLatches, nAnds;
     int nBad = 0, nConstr = 0, nJust = 0, nFair = 0;
+    int nSkip;
     int nFileSize = -1, iTerm, nDigits, i;
     int fBadExt = 0;
     char * pContents, * pDrivers = NULL, * pSymbols, * pCur, * pName, * pType;
@@ -327,15 +334,20 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
     int RetValue;
 
     // read the file into the buffer
-    if ( !strncmp(pFileName+strlen(pFileName)-4,".bz2",4) )
+    if ( Extra_FileIsType(pFileName, ".bz2", NULL, NULL) )
         pContents = Ioa_ReadLoadFileBz2Aig( pFileName, &nFileSize );
-    else if ( !strncmp(pFileName+strlen(pFileName)-3,".gz",3) )
+    else if ( Extra_FileIsType(pFileName, ".gz", NULL, NULL) )
         pContents = Ioa_ReadLoadFileGzAig( pFileName, &nFileSize );
     else
     {
 //        pContents = Ioa_ReadLoadFile( pFileName );
-        nFileSize = Extra_FileSize( pFileName );
         pFile = fopen( pFileName, "rb" );
+        if ( pFile == NULL )
+        {
+            fprintf( stdout, "Cannot open input file \"%s\".\n", pFileName );
+            return NULL;
+        }
+        nFileSize = Extra_FileSize( pFileName );
         pContents = ABC_ALLOC( char, nFileSize );
         RetValue = fread( pContents, nFileSize, 1, pFile );
         fclose( pFile );
@@ -343,7 +355,7 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
 
 
     // check if the input file format is correct
-    if ( strncmp(pContents, "aig", 3) != 0 || (pContents[3] != ' ' && pContents[3] != '2') )
+    if ( pContents == NULL || nFileSize < 4 || strncmp(pContents, "aig", 3) != 0 || (pContents[3] != ' ' && pContents[3] != '2') )
     {
         fprintf( stdout, "Wrong input file format.\n" );
         ABC_FREE( pContents );
@@ -439,8 +451,9 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
         pObj = Abc_NtkCreatePi(pNtkNew);    
         Vec_PtrPush( vNodes, pObj );
     }
-    // create the POs
-    for ( i = 0; i < nOutputs; i++ )
+    // The file lists ordinary outputs before bad properties and constraints.
+    nSkip = fBadOnly && nBad ? nOutputs - nBad - nConstr : 0;
+    for ( i = nSkip; i < nOutputs; i++ )
     {
         pObj = Abc_NtkCreatePo(pNtkNew);   
     }
@@ -533,6 +546,8 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
             Abc_ObjAddFanin( pObj, pNode0 );
         }
         // read the PO driver literals
+        for ( i = 0; i < nSkip; i++ )
+            while ( *pCur++ != '\n' );
         Abc_NtkForEachPo( pNtkNew, pObj, i )
         {
             uLit0 = atoi( pCur );  while ( *pCur++ != '\n' );
@@ -552,7 +567,7 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
         // read the PO driver literals
         Abc_NtkForEachPo( pNtkNew, pObj, i )
         {
-            uLit0 = Vec_IntEntry( vLits, i+Abc_NtkLatchNum(pNtkNew) );
+            uLit0 = Vec_IntEntry( vLits, i+nSkip+Abc_NtkLatchNum(pNtkNew) );
             pNode0 = Abc_ObjNotCond( (Abc_Obj_t *)Vec_PtrEntry(vNodes, uLit0 >> 1), (uLit0 & 1) );
             Abc_ObjAddFanin( pObj, pNode0 );
         }
@@ -569,6 +584,11 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
         {
             // get the terminal type
             pType = pCur;
+            if ( *pCur == 'o' && nSkip )
+            {
+                while ( *pCur++ != '\n' );
+                continue;
+            }
             if ( *pCur == 'i' )
                 vTerms = pNtkNew->vPis;
             else if ( *pCur == 'l' )
@@ -588,9 +608,11 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
             }
             // get the terminal number
             iTerm = atoi( ++pCur );  while ( *pCur++ != ' ' );
-            // the constraint outputs are numbered after the bad outputs
+            // AIGER numbers each section from zero.
+            if ( *pType == 'b' )
+                iTerm += Abc_NtkPoNum(pNtkNew) - nBad - nConstr;
             if ( *pType == 'c' )
-                iTerm += nBad;
+                iTerm += Abc_NtkPoNum(pNtkNew) - nConstr;
             // get the node
             if ( iTerm >= Vec_PtrSize(vTerms) )
             {
