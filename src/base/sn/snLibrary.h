@@ -412,20 +412,31 @@ static inline const sn_lib_state_t* sn_library_ff(const sn_library_t* library, u
     }
     return result;
 }
-// Scalar edge-triggered cells that can stand as opaque black-box boundaries, the way latches always do, when a
-// caller wants to keep flip-flop cells intact around a transformed combinational cloud (@blast -f; @put).
-static inline bool sn_library_ff_boundary(const sn_library_t* library, uint32_t cell)
+
+// Only the explicit opaque mode can also cut cells that have no model.
+// A malformed or unsupported function must still fail the extraction.
+static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint32_t cell, bool allow_unmodeled)
 {
-    if (!library || cell >= library->cell_count || !sn_library_scalar_cell(library, cell))
+    if (!sn_library_scalar_cell(library, cell) || !library->cells[cell].output_count)
         return false;
     const sn_lib_t* model = library->cells[cell].model;
-    const sn_lib_cell_t* info = &model->cells[library->cells[cell].local_id];
-    if (info->invalid)
+    uint32_t local = library->cells[cell].local_id;
+    if (model->cells[local].invalid)
         return false;
+    bool sequential = sn_lib_cell_is_sequential(model, local);
     for (uint32_t i = 0; i < library->cells[cell].output_count; i++)
-        if (model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)].three_state != SN_LIB_NONE)
+    {
+        const sn_lib_pin_t* pin = &model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)];
+        if (pin->invalid || pin->three_state != SN_LIB_NONE || (!sequential && pin->function != SN_LIB_NONE))
             return false;
-    return sn_library_ff(library, cell) != NULL;
+    }
+    return sequential ? sn_library_ff(library, cell) != NULL : allow_unmodeled;
+}
+
+// Cost and verification require a real flip-flop model.
+static inline bool sn_library_ff_boundary(const sn_library_t* library, uint32_t cell)
+{
+    return sn_library_opaque_boundary(library, cell, false);
 }
 
 static inline sn_expr_lit_t sn_library_mux(sn_expr_t* expression, sn_expr_lit_t select, sn_expr_lit_t yes,

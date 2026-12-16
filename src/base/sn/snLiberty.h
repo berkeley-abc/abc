@@ -23,8 +23,8 @@
 
 // This header reads a Liberty library into a syntax tree and parses the
 // Boolean expressions used by its function, three_state, next_state,
-// clocked_on, clear, preset, and enable attributes. It depends only on the C
-// standard library, so the same code serves ABC and the external frontend.
+// clocked_on, clear, preset, and enable attributes. Plain files require only
+// the C standard library. ABC and the SN companion also enable gzip input.
 //
 // The syntax layer is deliberately generic: it records every group,
 // simple attribute, and complex attribute as an item with its text spans and
@@ -49,6 +49,9 @@
 #include <string.h>
 
 #include "misc/util/abc_namespaces.h"
+#ifdef SN_LIBERTY_USE_ZLIB
+#include "misc/zlib/zlib.h"
+#endif
 
 ABC_NAMESPACE_HEADER_START
 
@@ -489,44 +492,107 @@ static inline sn_liberty_t* sn_liberty_parse_text(const char* name, const char* 
     return lib;
 }
 
+// The parser and the cache must hash exactly the same uncompressed bytes.
+// A NULL result leaves the failure reason in error, including errors at EOF.
+static inline char* sn_liberty_read_text(const char* path, size_t* size, const char** error)
+{
+    FILE* in = NULL;
+#ifdef SN_LIBERTY_USE_ZLIB
+    size_t length = strlen(path);
+    gzFile stream = NULL;
+    if (length >= 3 && !strcmp(path + length - 3, ".gz"))
+        stream = gzopen(path, "rb");
+    else
+#endif
+        in = fopen(path, "rb");
+    *error = "cannot open file";
+    *size = 0;
+#ifdef SN_LIBERTY_USE_ZLIB
+    if (!in && !stream)
+        return NULL;
+    if (stream && gzdirect(stream))
+    {
+        *error = "invalid gzip stream";
+        gzclose_r(stream);
+        return NULL;
+    }
+#else
+    if (!in)
+        return NULL;
+#endif
+    size_t capacity = 0;
+    char* text = NULL;
+    *error = NULL;
+    for (;;)
+    {
+        if (*size == capacity)
+        {
+            if (capacity == UINT32_MAX)
+            {
+                *error = "file larger than 4 GB";
+                break;
+            }
+            capacity = !capacity ? (1u << 20) : capacity > UINT32_MAX / 2 ? UINT32_MAX : 2 * capacity;
+            char* grown = (char*)realloc(text, capacity);
+            if (!grown)
+            {
+                *error = "out of memory";
+                break;
+            }
+            text = grown;
+        }
+        size_t count = capacity - *size;
+#ifdef SN_LIBERTY_USE_ZLIB
+        if (stream)
+        {
+            int got = gzread(stream, text + *size, (unsigned)(count > (1u << 20) ? (1u << 20) : count));
+            // A truncated member can return the last bytes together with
+            // Z_BUF_ERROR. A subsequent gzread can clear that error.
+            int status;
+            gzerror(stream, &status);
+            if (got <= 0 || status != Z_OK)
+            {
+                if (got < 0 || status != Z_OK || !gzeof(stream))
+                    *error = "gzip read error";
+                break;
+            }
+            *size += (size_t)got;
+            continue;
+        }
+#endif
+        size_t got = fread(text + *size, 1, count, in);
+        *size += got;
+        if (got < count)
+        {
+            if (ferror(in))
+                *error = "read error";
+            break;
+        }
+    }
+#ifdef SN_LIBERTY_USE_ZLIB
+    if (stream && gzclose_r(stream) != Z_OK)
+        *error = "gzip read error";
+#endif
+    if (in && fclose(in))
+        *error = "read error";
+    if (!*error)
+        return text;
+    free(text);
+    return NULL;
+}
+
 static inline sn_liberty_t* sn_liberty_read_file(const char* path)
 {
-    FILE* in = fopen(path, "rb");
-    if (!in)
-    {
-        sn_liberty_t* lib = sn_liberty_parse_text(path, "", 0);
-        if (lib)
-        {
-            free(lib->error);
-            lib->error = NULL;
-            sn_liberty_set_error(lib, 0, "cannot open file");
-        }
-        return lib;
-    }
-    size_t cap = 1u << 20, size = 0;
-    char* text = (char*)malloc(cap);
-    while (text)
-    {
-        size += fread(text + size, 1, cap - size, in);
-        if (size < cap)
-            break;
-        cap *= 2;
-        char* grown = (char*)realloc(text, cap);
-        if (!grown)
-            free(text);
-        text = grown;
-    }
-    bool read_error = ferror(in) != 0;
-    fclose(in);
-    if (!text)
-        return NULL;
-    sn_liberty_t* lib = read_error ? sn_liberty_parse_text(path, "", 0) : sn_liberty_parse_text(path, text, size);
+    size_t size;
+    const char* error;
+    char* text = sn_liberty_read_text(path, &size, &error);
+    sn_liberty_t* lib = text ? sn_liberty_parse_text(path, text, size) : sn_liberty_parse_text(path, "", 0);
     free(text);
-    if (lib && read_error)
+    if (lib && error)
     {
         free(lib->error);
         lib->error = NULL;
-        sn_liberty_set_error(lib, 0, "read error");
+        sn_liberty_set_error(lib, 0, "%s", error);
     }
     return lib;
 }
@@ -4323,31 +4389,15 @@ static inline bool sn_lib_binary_identity(FILE* in, uint64_t* source_size, uint6
 // bytes, so the two agree.
 static inline bool sn_lib_source_identity(const char* path, uint64_t* source_size, uint64_t* source_hash)
 {
-    FILE* in = fopen(path, "rb");
-    if (!in)
+    const char* error;
+    size_t size;
+    char* text = sn_liberty_read_text(path, &size, &error);
+    if (!text)
         return false;
-    size_t cap = 1u << 20, size = 0;
-    uint8_t* data = (uint8_t*)malloc(cap);
-    while (data)
-    {
-        size += fread(data + size, 1, cap - size, in);
-        if (size < cap)
-            break;
-        cap *= 2;
-        uint8_t* grown = (uint8_t*)realloc(data, cap);
-        if (!grown)
-            free(data);
-        data = grown;
-    }
-    bool ok = data && !ferror(in);
-    fclose(in);
-    if (ok)
-    {
-        *source_size = size;
-        *source_hash = sn_liberty_hash_bytes(data, size);
-    }
-    free(data);
-    return ok;
+    *source_size = size;
+    *source_hash = sn_liberty_hash_bytes(text, size);
+    free(text);
+    return true;
 }
 
 ABC_NAMESPACE_HEADER_END

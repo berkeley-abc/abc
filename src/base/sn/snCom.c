@@ -24,6 +24,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#define SN_LIBERTY_USE_ZLIB
 #include "sn.h"
 #include "snCom.h"
 #include "snMiniAig.h"
@@ -2620,7 +2621,7 @@ usage:
     Abc_Print( -2, "\t-d      : toggle delay-oriented comparator blasting [default = enabled]\n" );
     Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung; profile-driven for multipliers]\n" );
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
-    Abc_Print( -2, "\t-f      : keep Liberty flip-flop cells as opaque boundaries (enables @put after mapping)\n" );
+    Abc_Print( -2, "\t-f      : keep Liberty FFs and cells without functions opaque (enables @put after mapping)\n" );
     Abc_Print( -2, "\t-v      : print bit-blasting statistics; analysis modes also print per-bit identity/phase\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
@@ -2674,7 +2675,7 @@ static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Libr
     return p;
 }
 
-static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int fMulti )
 {
     extern Vec_Str_t * Abc_SclProduceGenlibStrSimple( SC_Lib * p );
     Sn_Man_t * p;
@@ -2687,14 +2688,8 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     uint32_t * pTargets = NULL;
     char ** pTextPaths = NULL;
     SC_DontUse DontUse = {0, NULL};
-    int c, fMulti = 0, fMixedCorner = 0;
+    int fMixedCorner = 0;
     const sn_lib_t * pFirstTarget = NULL;
-    Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "mh")) != EOF )
-        if ( c == 'm' ) fMulti ^= 1;
-        else goto usage;
-    if ( argc - globalUtilOptind < 1 )
-        goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) )
         return 1;
     p = Sn_AbcGetMan(pAbc);
@@ -2716,33 +2711,37 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
         if ( !pBundle )
             goto failed;
     }
-    pTargets = ABC_ALLOC(uint32_t, argc - globalUtilOptind);
-    pTextPaths = ABC_CALLOC(char *, argc - globalUtilOptind);
+    pTargets = ABC_ALLOC(uint32_t, nFiles);
+    pTextPaths = ABC_CALLOC(char *, nFiles);
     if ( !pTargets || !pTextPaths ) goto failed;
-    for ( int Arg = globalUtilOptind; Arg < argc; ++Arg )
+    for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
         uint32_t Reuse = SN_LIB_NONE;
-        int Binary = sn_lib_is_binary_file(argv[Arg]);
-        pModel = sn_lib_load_any(argv[Arg]);
-        if ( !sn_lib_ok(pModel) ) goto failed;
+        int Binary = sn_lib_is_binary_file(pFiles[Arg]);
+        pModel = sn_lib_load_any(pFiles[Arg]);
+        if ( !sn_lib_ok(pModel) )
+        {
+            Abc_Print(-1, "@read_lib: cannot load %s.\n", pFiles[Arg]);
+            goto failed;
+        }
         // Binary SN models contain functions, not an ABC SCL representation.
         // Reuse the recorded source only after checking its entire byte identity;
         // a same-named corner or a changed file is never a timing substitute.
-        const char * pTextPath = Binary ? pModel->path : argv[Arg];
+        const char * pTextPath = Binary ? pModel->path : pFiles[Arg];
         uint64_t TextSize = 0, TextHash = 0;
         if ( Binary && (!pTextPath || !sn_lib_source_identity(pTextPath, &TextSize, &TextHash) ||
                         TextSize != pModel->source_size || TextHash != pModel->source_hash) )
         {
             Abc_Print(-1, "Binary target %s needs its byte-identical Liberty source (%s); "
                           "recorded size/hash did not match an available file.\n",
-                      argv[Arg], pTextPath ? pTextPath : "no recorded path");
+                      pFiles[Arg], pTextPath ? pTextPath : "no recorded path");
             goto failed;
         }
-        pTextPaths[Arg - globalUtilOptind] = sn_lib_copy_string(pTextPath);
-        if ( !pTextPaths[Arg - globalUtilOptind] ) goto failed;
+        pTextPaths[Arg] = sn_lib_copy_string(pTextPath);
+        if ( !pTextPaths[Arg] ) goto failed;
         if ( Binary )
             Abc_Print(1, "Binary target %s: verified source size/hash for SCL timing reuse from %s.\n",
-                      argv[Arg], pTextPath);
+                      pFiles[Arg], pTextPath);
         for ( uint32_t i = 0; pBundle && i < pBundle->model_count; ++i )
             if ( pBundle->models[i]->source_hash == pModel->source_hash &&
                  pBundle->models[i]->source_size == pModel->source_size )
@@ -2757,17 +2756,29 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             Reuse = pBundle ? pBundle->model_count : 0;
             pAddition = sn_library_create(pModel);
             pModel = NULL; // create consumes the model on success or failure
-            if ( !pAddition ) goto failed;
+            if ( !pAddition )
+            {
+                Abc_Print(-1, "@read_lib: cannot create an SN library from %s.\n", pFiles[Arg]);
+                goto failed;
+            }
             if ( !pBundle ) pBundle = pAddition;
-            else if ( !sn_library_append(pBundle, pAddition) ) goto failed;
+            else if ( !sn_library_append(pBundle, pAddition) )
+            {
+                Abc_Print(-1, "@read_lib: cannot append %s to the library bundle (duplicate cell names across libraries?).\n", pFiles[Arg]);
+                goto failed;
+            }
             pAddition = NULL;
         }
-        pTargets[Arg - globalUtilOptind] = Reuse;
+        pTargets[Arg] = Reuse;
     }
     // Prepare all three ABC representations before changing any global handle.
     // This is the preparation part of Abc_SclInstallGenlib, split from its
     // non-transactional global installation so a failure cannot corrupt SN.
-    if ( !sn_library_compile(pBundle) ) goto failed;
+    if ( !sn_library_compile(pBundle) )
+    {
+        Abc_Print(-1, "@read_lib: SN library function compilation failed.\n");
+        goto failed;
+    }
     // Keep unsupported cells in SN for preservation, but do not let the SCL
     // converter offer them as targets which the checked binder cannot consume.
     DontUse.dont_use_list = ABC_ALLOC(char *, pBundle->cell_count);
@@ -2779,13 +2790,13 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             Abc_Print(1, "Excluded mapping target %s (%u inputs, %u outputs): checked binding supports at most 16 inputs and 2 outputs.\n",
                       sn_library_cell_name(pBundle, Cell), pBundle->cells[Cell].input_count, pBundle->cells[Cell].output_count);
         }
-    for ( int Arg = globalUtilOptind; Arg < argc; ++Arg )
+    for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
-        uint32_t ModelId = pTargets[Arg - globalUtilOptind];
+        uint32_t ModelId = pTargets[Arg];
         const sn_lib_t * pTarget = pBundle->models[ModelId];
         int Duplicate = 0, Eligible = 0;
-        for ( int Prior = globalUtilOptind; Prior < Arg; ++Prior )
-            Duplicate |= pTargets[Prior - globalUtilOptind] == ModelId;
+        for ( int Prior = 0; Prior < Arg; ++Prior )
+            Duplicate |= pTargets[Prior] == ModelId;
         if ( Duplicate ) continue;
         for ( uint32_t Cell = 0; Cell < pBundle->cell_count; ++Cell )
             if ( pBundle->cells[Cell].model == pTarget &&
@@ -2796,7 +2807,7 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
                 ++Eligible;
         if ( !Eligible )
         {
-            Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", argv[Arg]);
+            Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", pFiles[Arg]);
             continue;
         }
         if ( pFirstTarget &&
@@ -2821,11 +2832,15 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
               ((strcmp(pCapUnit, "pf") && strcmp(pCapUnit, "ff")) ||
                !isfinite(pTarget->capacitive_load_unit) || pTarget->capacitive_load_unit <= 0)) )
         {
-            Abc_Print(-1, "Unsupported explicit Liberty time/load units in %s.\n", argv[Arg]);
+            Abc_Print(-1, "Unsupported explicit Liberty time/load units in %s.\n", pFiles[Arg]);
             goto failed;
         }
-        SC_Lib * pNext = Abc_SclReadLiberty(pTextPaths[Arg - globalUtilOptind], 0, 0, DontUse, !fMulti);
-        if ( !pNext ) goto failed;
+        SC_Lib * pNext = Abc_SclReadLiberty(pTextPaths[Arg], 0, 0, DontUse, !fMulti);
+        if ( !pNext )
+        {
+            Abc_Print(-1, "@read_lib: SCL reader failed on %s.\n", pFiles[Arg]);
+            goto failed;
+        }
         if ( !pScl ) pScl = pNext;
         else
         {
@@ -2845,13 +2860,20 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             pMerged = Abc_SclMergeLibraries(pScl, pNext, 0);
             Abc_SclLibFree(pNext);
-            if ( !pMerged ) goto failed;
+            if ( !pMerged )
+            {
+                Abc_Print(-1, "@read_lib: cannot merge %s into the target library.\n", pFiles[Arg]);
+                goto failed;
+            }
             Abc_SclLibFree(pScl);
             pScl = pMerged;
         }
     }
     if ( !pScl || Abc_SclLibClassNum(pScl) < 3 )
+    {
+        Abc_Print(-1, "@read_lib: the target library has too few cell classes (%d).\n", pScl ? Abc_SclLibClassNum(pScl) : 0);
         goto failed;
+    }
     // The stock genlib text adapter uses 200-byte formatting buffers. Refuse
     // unrepresentable targets before entering it (including Release builds).
     {
@@ -2871,13 +2893,16 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     {
         Vec_Str_t * pText = Abc_SclProduceGenlibStrSimple(pScl);
         Vec_Str_t * pText2 = Vec_StrDup(pText);
-        pMio = Mio_LibraryRead(argv[globalUtilOptind], Vec_StrArray(pText), NULL, 0, 0);
-        pAmap = Amap_LibReadAndPrepare(argv[globalUtilOptind], Vec_StrArray(pText2), 0, 0);
+        pMio = Mio_LibraryRead(pFiles[0], Vec_StrArray(pText), NULL, 0, 0);
+        pAmap = Amap_LibReadAndPrepare(pFiles[0], Vec_StrArray(pText2), 0, 0);
         Vec_StrFree(pText);
         Vec_StrFree(pText2);
     }
     if ( !pMio || !pAmap || !(pBindings = Sn_MioBindingsStart(pBundle, pMio)) )
+    {
+        Abc_Print(-1, "@read_lib: genlib/binding preparation failed (mio=%d amap=%d).\n", pMio != NULL, pAmap != NULL);
         goto failed;
+    }
     Sn_MioBindingsFree(pBindings);
     if ( Abc_FrameReadLibSuper() )
         Map_SuperLibFree((Map_SuperLib_t *)Abc_FrameReadLibSuper());
@@ -2899,11 +2924,11 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     for ( sn_module_id_t Module = 0; Module < p->pDesign->modules.size; ++Module )
         if ( p->pDesign->placement )
             p->pDesign->placement_hooks->touch(p->pDesign->placement, Module);
-    sn_vec_resize(Sn_TargetIdentity_t, &p->TargetModels, argc - globalUtilOptind);
-    for ( int Arg = globalUtilOptind; Arg < argc; ++Arg )
+    sn_vec_resize(Sn_TargetIdentity_t, &p->TargetModels, nFiles);
+    for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
-        const sn_lib_t * pTarget = pBundle->models[pTargets[Arg - globalUtilOptind]];
-        Sn_TargetIdentity_t * pIdentity = &sn_vec_at(Sn_TargetIdentity_t, &p->TargetModels, Arg - globalUtilOptind);
+        const sn_lib_t * pTarget = pBundle->models[pTargets[Arg]];
+        Sn_TargetIdentity_t * pIdentity = &sn_vec_at(Sn_TargetIdentity_t, &p->TargetModels, Arg);
         pIdentity->Size = pTarget->source_size;
         pIdentity->Hash = pTarget->source_hash;
     }
@@ -2911,7 +2936,7 @@ static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     p->TargetGenlibSignature = Sn_GenlibSignature(pMio);
     ABC_FREE(DontUse.dont_use_list);
     ABC_FREE(pTargets);
-    for ( int i = 0; i < argc - globalUtilOptind; ++i ) ABC_FREE(pTextPaths[i]);
+    for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
     Abc_Print( 1, "Bound SN library: %u cells; target uses %d genlib outputs (%s).\n",
                pBundle->cell_count, Mio_LibraryReadGateNum(pMio), fMulti ? "twins enabled" : "single-output" );
@@ -2920,7 +2945,7 @@ failed:
     ABC_FREE(DontUse.dont_use_list);
     ABC_FREE(pTargets);
     if ( pTextPaths )
-        for ( int i = 0; i < argc - globalUtilOptind; ++i ) ABC_FREE(pTextPaths[i]);
+        for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
     Sn_MioBindingsFree(pBindings);
     sn_lib_destroy(pModel);
@@ -2931,12 +2956,77 @@ failed:
     if ( pAmap ) Amap_LibFree(pAmap);
     Abc_Print( -1, "Cannot @read_lib: library preparation or checked binding failed; existing state is unchanged.\n" );
     return 1;
+}
+
+// Each list entry is a complete path. Keep spaces inside the path and reject
+// unreadable lists before preparing any of the target libraries.
+static int Sn_ReadLibList( Vec_Ptr_t * vPaths, const char * pName )
+{
+    FILE * pFile = fopen(pName, "r");
+    Vec_Str_t * vLine;
+    int c, fOk;
+    if ( !pFile )
+    {
+        Abc_Print(-1, "@read_lib: cannot open library list %s.\n", pName);
+        return 0;
+    }
+    vLine = Vec_StrAlloc(256);
+    do
+    {
+        char * pBeg, * pEnd;
+        Vec_StrClear(vLine);
+        while ( (c = fgetc(pFile)) != EOF && c != '\n' && c != 0 )
+            Vec_StrPush(vLine, (char)c);
+        Vec_StrPush(vLine, 0);
+        pBeg = Vec_StrArray(vLine);
+        pEnd = pBeg + Vec_StrSize(vLine) - 1;
+        while ( pBeg < pEnd && isspace((unsigned char)*pBeg) ) ++pBeg;
+        while ( pEnd > pBeg && isspace((unsigned char)pEnd[-1]) ) --pEnd;
+        *pEnd = 0;
+        if ( *pBeg && *pBeg != '#' )
+            Vec_PtrPush(vPaths, Abc_UtilStrsav(pBeg));
+    }
+    while ( c == '\n' );
+    fOk = c == EOF && !ferror(pFile);
+    if ( fclose(pFile) || !fOk )
+    {
+        Abc_Print(-1, "@read_lib: cannot read library list %s.\n", pName);
+        fOk = 0;
+    }
+    Vec_StrFree(vLine);
+    return fOk;
+}
+
+static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Vec_Ptr_t * vPaths = Vec_PtrAlloc(8);
+    int c, fMulti = 0, Status = 1;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "mf:h")) != EOF )
+    {
+        if ( c == 'm' ) fMulti ^= 1;
+        else if ( c == 'f' )
+        {
+            if ( !Sn_ReadLibList(vPaths, globalUtilOptarg) )
+                goto done;
+        }
+        else goto usage;
+    }
+    for ( int i = globalUtilOptind; i < argc; ++i )
+        Vec_PtrPush(vPaths, Abc_UtilStrsav(argv[i]));
+    if ( !Vec_PtrSize(vPaths) )
+        goto usage;
+    Status = Sn_ReadLibPaths(pAbc, Vec_PtrSize(vPaths), (char **)Vec_PtrArray(vPaths), fMulti);
+    goto done;
 usage:
-    Abc_Print( -2, "usage: @read_lib [-m] <file.lib|file.snlib> [file.lib|file.snlib ...]\n" );
+    Abc_Print( -2, "usage: @read_lib [-m] [-f list.txt] [file.lib | file.lib.gz | file.snlib ...]\n" );
     Abc_Print( -2, "\tloads and checks a single-output mapping target, retaining parser-order SN cell IDs\n" );
+    Abc_Print( -2, "\t-f adds paths relative to the working directory, one per line (# for comments)\n" );
     Abc_Print( -2, "\t-m enables two-output mapping cells with checked physical pin correspondence\n" );
     Abc_Print( -2, "\tbinary targets require their recorded text source with matching byte size and hash\n" );
-    return 1;
+done:
+    Vec_PtrFreeFree(vPaths);
+    return Status;
 }
 
 static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, const char * pName, Mini_Aig_t * pMini )

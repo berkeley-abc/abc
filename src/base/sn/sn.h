@@ -4791,6 +4791,12 @@ static inline void sn_write_verilog_register_ctx(FILE* out, const sn_verilog_wri
         sn_write_verilog_ref_ctx(out, writer, reg_out);
         fputs(" <= ", out);
         sn_write_verilog_ref_ctx(out, writer, data);
+        // Data and enable can settle in different delta cycles. A final
+        // disabled evaluation must supersede a pending nonblocking load.
+        fputs(";\n    else ", out);
+        sn_write_verilog_ref_ctx(out, writer, reg_out);
+        fputs(" <= ", out);
+        sn_write_verilog_ref_ctx(out, writer, reg_out);
         fputs(";\n  end\n", out);
         return;
     }

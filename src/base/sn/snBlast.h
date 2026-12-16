@@ -78,8 +78,8 @@ typedef struct sn_blast_options_t
     bool abstract_instances;
     bool expose_register_controls;
     sn_blast_mode_t mode;
-    // Keep scalar Liberty flip-flop cells as opaque black-box boundaries (like latches) instead of compiling their
-    // sampled transition model. Their pins become ordinary CIs/COs, so @put can re-instantiate them unchanged.
+    // Treat scalar Liberty flip-flops and cells without functional models as opaque boundaries.
+    // Their pins become ordinary CIs/COs, so @put can re-instantiate them unchanged.
     bool opaque_sequential_gates;
     // Analysis-only comb extraction: expose clocks and async controls as
     // probes too. They are not part of the ordinary @put boundary contract.
@@ -2031,7 +2031,7 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
             sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], g);
             uint32_t cell = sn_obj_gate_id(module, gate);
             if (hierarchy->options.opaque_sequential_gates &&
-                sn_library_ff_boundary(module->design->library, cell))
+                sn_library_opaque_boundary(module->design->library, cell, true))
                 continue;
             if (sn_expr_check(&module->design->library->transitions[cell])) {
                 sn_blast_hier_add_object(&hierarchy->sequential_gates, frame, gate);
@@ -2150,7 +2150,7 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
         sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], i);
         if (!sn_library_latch_boundary(hierarchy->design->library, sn_obj_gate_id(module, gate)) &&
             !(hierarchy->options.opaque_sequential_gates &&
-              sn_library_ff_boundary(hierarchy->design->library, sn_obj_gate_id(module, gate))))
+              sn_library_opaque_boundary(hierarchy->design->library, sn_obj_gate_id(module, gate), true)))
             continue;
         sn_blast_hier_object_t* entry = sn_blast_hier_add_object(&hierarchy->abstract_insts, frame, gate);
         uint32_t outputs = sn_gate_output_count(module, gate);
@@ -2876,7 +2876,7 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
             sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], gi);
             uint32_t cell = sn_obj_gate_id(module, gate);
             if (sn_library_latch_boundary(design->library, cell) ||
-                (options.opaque_sequential_gates && sn_library_ff_boundary(design->library, cell)))
+                (options.opaque_sequential_gates && sn_library_opaque_boundary(design->library, cell, true)))
                 continue;
             if (design->library && cell < design->library->cell_count)
                 sampled_cells |= sn_expr_check(&design->library->transitions[cell]);

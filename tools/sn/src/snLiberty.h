@@ -24,6 +24,7 @@
 #include "slang/driver/Driver.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/syntax/SyntaxVisitor.h"
+#include <algorithm>
 #include <memory>
 #include <map>
 #include <set>
@@ -158,8 +159,6 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
             return error("cell parameters are unsupported: " + name);
         for (auto* instance : inst->instances)
         {
-            if (instance->decl && !instance->decl->dimensions.empty())
-                return error("cell instance arrays are unsupported: " + name);
             for (auto* conn : instance->connections)
                 if (conn->kind != syntax::SyntaxKind::NamedPortConnection)
                     return error("only named cell connections are supported: " + name);
@@ -218,9 +217,19 @@ inline bool add_interfaces(driver::Driver& driver, const std::vector<const char*
     }
     if (!source.empty())
     {
-        auto tree = syntax::SyntaxTree::fromText(source, driver.sourceManager, "<Liberty interfaces>");
-        tree->isLibraryUnit = true;
-        driver.syntaxTrees.push_back(std::move(tree));
+        // A config liblist can exclude work. Install the interfaces in
+        // every library Slang actually loaded, from either a map or a unit.
+        std::vector<const SourceLibrary*> libraries{nullptr};
+        for (const auto& tree : driver.syntaxTrees)
+            if (auto* lib = tree->getSourceLibrary(); lib && !lib->isDefault &&
+                std::find(libraries.begin(), libraries.end(), lib) == libraries.end())
+                libraries.push_back(lib);
+        for (auto* lib : libraries)
+        {
+            auto tree = syntax::SyntaxTree::fromText(source, driver.sourceManager, "<Liberty interfaces>", "", {}, lib);
+            tree->isLibraryUnit = true;
+            driver.syntaxTrees.push_back(std::move(tree));
+        }
     }
     library = owner.release();
     return true;
