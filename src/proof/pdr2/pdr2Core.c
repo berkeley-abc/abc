@@ -68,7 +68,9 @@ static void Pdr2_ManSimSeedFrame( Pdr2_Man_t * p, int Frame );
 ***********************************************************************/
 void Pdr2_ManSetDefaultParams( Pdr2_Par_t * pPars )
 {
+    const char * pJftr = Gip_OptionLookup( "PDR2_JFTR_CONFS", 0 );
     memset( pPars, 0, sizeof(Pdr2_Par_t) );
+    pPars->fDisableJftr = pJftr && !atoi(pJftr);
     pPars->timePolicyStop = -1;
     pPars->iSchedule = PDR2_SCHED_TUNED;
     pPars->nFrameMax     =       0;  // limit on frame count
@@ -2981,157 +2983,6 @@ finish:
     return p->pReachCex != NULL;
 }
 
-typedef struct Pdr2_Hints_t_ Pdr2_Hints_t;
-struct Pdr2_Hints_t_
-{
-    Vec_Wec_t * vCubes;
-    Vec_Str_t * vUsed;
-    int nTried, nAdded;
-    Pdr2_FrameHintFunc pFuncFrame;
-    void * pFrameData;
-};
-
-/**Function*************************************************************
-
-  Synopsis    [Blocks and shortens a candidate cube at a particular frame.]
-
-  Description [The caller supplies a mutable sorted cube of distinct
-  register literals and the query conflict cap. Every accepted cube is
-  disjoint from reset and relatively inductive at the preceding frame.]
-
-***********************************************************************/
-static int Pdr2_ManBlockHint( Pdr2_Man_t * p, int iFrame, Vec_Int_t * vCube, int * pfClosed )
-{
-    Gip_Solver_t * pSat = Pdr2_ManSolver(p, iFrame - 1);
-    int i, Lit;
-    if ( Pdr2_LitsAreInit(p, vCube) || Pdr2_ManTryDrop(p, pSat, vCube, 1, NULL) != 1 )
-        return 0;
-    for ( i = Vec_IntSize(vCube) - 1; i >= 0 && Vec_IntSize(vCube) > 1 && !Pdr2_ManPastDeadline(p); i-- )
-    {
-        Lit = Vec_IntEntry(vCube, i);
-        Vec_IntDrop(vCube, i);
-        if ( Pdr2_LitsAreInit(p, vCube) || Pdr2_ManTryDrop(p, pSat, vCube, 1, NULL) != 1 )
-            Vec_IntPushOrder(vCube, Lit);
-    }
-    *pfClosed = Pdr2_ManAddLemma(p, iFrame, vCube, 1, NULL, NULL);
-    return 1;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Tests the enclosing PDR run for cancellation or timeout.]
-
-***********************************************************************/
-int Pdr2_FrameIsStopped( const Pdr2_Frame_t * pFrame )
-{
-    return Pdr2_ManPastDeadline(pFrame->pMan);
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Borrows the register literals of a delta or infinity cube.]
-
-***********************************************************************/
-int Pdr2_FrameReadCube( const Pdr2_Frame_t * pFrame, int iLevel, int iCube, const int ** ppLits )
-{
-    Vec_Ptr_t * v;
-    Pdr2_Lem_t * pLem;
-    *ppLits = NULL;
-    if ( iLevel < 0 || iLevel > pFrame->iLevel + 1 || iCube < 0 )
-        return -1;
-    v = iLevel == pFrame->iLevel + 1 ? pFrame->pMan->vInf : Pdr2_ManFrame(pFrame->pMan, iLevel);
-    if ( iCube >= Vec_PtrSize(v) )
-        return -1;
-    pLem = (Pdr2_Lem_t *)Vec_PtrEntry(v, iCube);
-    if ( pLem->fRemoved )
-        return 0;
-    *ppLits = pLem->pCube->Lits;
-    return pLem->pCube->nLits;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks that a candidate names distinct registers in ascending order.]
-
-***********************************************************************/
-static int Pdr2_ManValidHint( Pdr2_Man_t * p, Vec_Int_t * vCube )
-{
-    int i, Lit, Last = -1;
-    Vec_IntForEachEntry( vCube, Lit, i )
-    {
-        if ( Lit < 0 || Abc_Lit2Var(Lit) <= Last || Abc_Lit2Var(Lit) >= p->nRegs )
-            return 0;
-        Last = Abc_Lit2Var(Lit);
-    }
-    return Vec_IntSize(vCube) > 0;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks and generalizes a feedback cube within the caller's budget.]
-
-***********************************************************************/
-int Pdr2_FrameBlockCube( const Pdr2_Frame_t * pFrame, int iLevel, Vec_Int_t * vCube,
-    int nConfLimit, abctime TimeStop, int * pfClosed )
-{
-    Pdr2_Man_t * p = pFrame->pMan;
-    abctime SavedTime = p->timeLimit;
-    int SavedLimit = p->nDropConfLimit, Result = 0;
-    *pfClosed = 0;
-    if ( iLevel < 1 || iLevel > pFrame->iLevel || nConfLimit < 0 || !Pdr2_ManValidHint(p, vCube) )
-        return 0;
-    if ( TimeStop && (!SavedTime || TimeStop < SavedTime) )
-        p->timeLimit = TimeStop;
-    p->nDropConfLimit = nConfLimit;
-    if ( !Pdr2_ManPastDeadline(p) )
-        Result = Pdr2_ManBlockHint(p, iLevel, vCube, pfClosed);
-    p->nDropConfLimit = SavedLimit;
-    p->timeLimit = SavedTime;
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Tries small candidate cubes at the newly opened frame.]
-
-  Description [The candidate's complement must hold initially and be
-  inductive relative to the preceding frame. Repeat both checks when
-  dropping a literal. A capped or interrupted query cannot add a lemma.]
-
-***********************************************************************/
-static int Pdr2_ManAdmitHints( Pdr2_Man_t * p, Pdr2_Hints_t * pHints )
-{
-    int Level = Pdr2_ManLevel(p), Count = Vec_WecSize(pHints->vCubes);
-    int k, Index, Offset, fClosed = 0, SavedLimit = p->nDropConfLimit;
-    Vec_Int_t * vCube, * vTrial;
-    if ( Level < 1 || !Count ) return 0;
-    Offset = (int)(((word)(Level - 1) * 31) % Count);
-    vTrial = Vec_IntAlloc(8);
-    p->nDropConfLimit = 128;
-    for ( k = 0; k < Abc_MinInt(64, Count) && !Pdr2_ManPastDeadline(p); k++ )
-    {
-        Index = (int)(((word)Offset + k) % Count);
-        if ( Vec_StrEntry(pHints->vUsed, Index) ) continue;
-        vCube = Vec_WecEntry(pHints->vCubes, Index);
-        if ( Vec_IntSize(vCube) > 8 || !Pdr2_ManValidHint(p, vCube) )
-        {
-            Vec_StrWriteEntry(pHints->vUsed, Index, 1);
-            continue;
-        }
-        if ( Pdr2_LitsAreInit(p, vCube) ) continue;
-        pHints->nTried++;
-        Vec_IntClear(vTrial);
-        Vec_IntAppend(vTrial, vCube);
-        if ( !Pdr2_ManBlockHint(p, Level, vTrial, &fClosed) ) continue;
-        Vec_StrWriteEntry(pHints->vUsed, Index, 1);
-        pHints->nAdded++;
-        if ( fClosed ) break;
-    }
-    p->nDropConfLimit = SavedLimit;
-    Vec_IntFree(vTrial);
-    return fClosed;
-}
-
 /**Function*************************************************************
 
   Synopsis    [The main loop.]
@@ -3144,7 +2995,7 @@ static int Pdr2_ManAdmitHints( Pdr2_Man_t * p, Pdr2_Hints_t * pHints )
   SeeAlso     []
 
 ***********************************************************************/
-static int Pdr2_ManSolveFrames( Pdr2_Man_t * p, Pdr2_Hints_t * pHints )
+int Pdr2_ManSolveInt( Pdr2_Man_t * p )
 {
     Vec_Int_t * vPred = Vec_IntAlloc( 100 );
     Vec_Int_t * vInputs = Vec_IntAlloc( 100 );
@@ -3254,13 +3105,6 @@ static int Pdr2_ManSolveFrames( Pdr2_Man_t * p, Pdr2_Hints_t * pHints )
             goto finish;
         }
         Pdr2_ManExtend( p );
-        if ( pHints && pHints->pFuncFrame )
-        {
-            Pdr2_Frame_t Frame = { p->pAig, Pdr2_ManLevel(p), p->timeLimit, p };
-            if ( pHints->pFuncFrame(&Frame, pHints->vCubes, pHints->pFrameData) ) { Result = 1; goto finish; }
-            Vec_StrFillExtra(pHints->vUsed, Vec_WecSize(pHints->vCubes), 0);
-        }
-        if ( pHints && Pdr2_ManAdmitHints(p, pHints) ) { Result = 1; goto finish; }
         p->iStage = 1;
         p->fSweepCut = 0;
         if ( Pdr2_ManPropagate( p ) )
@@ -3288,92 +3132,6 @@ finish:
     Vec_IntFree( vInputs );
     Vec_IntFree( vPpis );
     return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs the ordinary PDR frame loop.]
-
-***********************************************************************/
-int Pdr2_ManSolveInt( Pdr2_Man_t * p )
-{
-    return Pdr2_ManSolveFrames(p, NULL);
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks one zero-initialized property using candidate register cubes.]
-
-  Description [The caller owns the candidates. Each is a sorted cube of
-  at most eight register literals. Verify the final invariant on the full
-  transition relation, and replay a counterexample before returning it.]
-
-***********************************************************************/
-int Pdr2_ManSolveFrameHints( Aig_Man_t * pAig, Vec_Wec_t * vCubes, abctime TimeStop,
-    int (*pFuncStop)(int), int * piFrame, int fVerbose, Pdr2_FrameHintFunc pFuncFrame, void * pFrameData )
-{
-    Pdr2_Hints_t Hints = { NULL, NULL, 0, 0, pFuncFrame, pFrameData };
-    Pdr2_Par_t Pars;
-    Gip_Options_t Options;
-    Pdr2_Man_t * p;
-    int Result = -1;
-    *piFrame = -1;
-    Abc_CexFreeP(&pAig->pSeqModel);
-    if ( !Aig_ManRegNum(pAig) || Saig_ManPoNum(pAig) != 1 || Saig_ManConstrNum(pAig) ||
-         Aig_ManExorNum(pAig) || Aig_ManBufNum(pAig) ||
-         (TimeStop && Abc_Clock() >= TimeStop) || (pFuncStop && pFuncStop(0)) )
-        return -1;
-    if ( vCubes )
-    {
-        Hints.vCubes = vCubes;
-        Hints.vUsed = Vec_StrStart(Vec_WecSize(vCubes));
-    }
-    memset(&Options, 0, sizeof(Options));
-    Options.fIsolate = 1;
-    Gip_OptionsPush(&Options);
-    Pdr2_ManSetDefaultParams(&Pars);
-    Pars.fUseAbs = Pars.fVerbose = 0;
-    Pars.fCtg = Pars.fSilent = Pars.fVerifyComplete = 1;
-    Pars.pFuncStop = pFuncStop;
-    Aig_ManSetCioIds(pAig);
-    p = Pdr2_ManStart(pAig, NULL, &Pars);
-    p->timeGlobal = p->timeLimit = TimeStop;
-    if ( p->GuardLit < 0 && !Pdr2_ManPastDeadline(p) )
-        Result = Pdr2_ManSolveFrames(p, vCubes ? &Hints : NULL);
-    if ( p->fStarted ) *piFrame = Abc_MaxInt(0, Pdr2_ManLevel(p) - 1);
-    if ( Result == 1 && Pdr2_ManVerifyInvariant(p) != 1 ) Result = -1;
-    if ( Result == 0 )
-    {
-        Abc_Cex_t * pCex = p->pCexObl || p->pReachCex ? Pdr2_ManDeriveCex(p) : NULL;
-        if ( pCex && Saig_ManVerifyCex(pAig, pCex) )
-        {
-            *piFrame = pCex->iFrame;
-            pAig->pSeqModel = pCex;
-        }
-        else
-        {
-            Abc_CexFreeP(&pCex);
-            Result = -1;
-        }
-    }
-    if ( fVerbose )
-        Abc_Print(1, "PDR2: %d candidate cubes, %d relative queries, %d admitted.\n",
-            vCubes ? Vec_WecSize(vCubes) : 0, Hints.nTried, Hints.nAdded);
-    Pdr2_ManStop(p);
-    Gip_OptionsPop(&Options);
-    Vec_StrFreeP(&Hints.vUsed);
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs concrete PDR with a fixed list of candidate register cubes.]
-
-***********************************************************************/
-int Pdr2_ManSolveHints( Aig_Man_t * pAig, Vec_Wec_t * vCubes, abctime TimeStop,
-    int (*pFuncStop)(int), int * piFrame, int fVerbose )
-{
-    return Pdr2_ManSolveFrameHints(pAig, vCubes, TimeStop, pFuncStop, piFrame, fVerbose, NULL, NULL);
 }
 
 /**Function*************************************************************
@@ -6798,7 +6556,7 @@ static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * 
         return -1;
     if ( Gip_OptionGet("PDR2_PLAN") )
     {
-        Pdr2_ManPrintPolicy(pAig, vInit, pPars->iSchedule);
+        Pdr2_ManPrintPolicy(pAig, vInit, pPars);
         return -1;
     }
     if ( Gip_OptionGet("PDR2_FEATURES") )
@@ -6837,7 +6595,8 @@ static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * 
         pInit[j] = (char)Vec_IntEntry( vInit, j );
         fInitZero &= pInit[j] == 0;
     }
-    if ( pPars->iSchedule == PDR2_SCHED_CHECKED && fRequireInv && fInitZero && Saig_ManPoNum(pAig) == 1 &&
+    if ( (pPars->iSchedule == PDR2_SCHED_CHECKED || pPars->iSchedule == PDR2_SCHED_AMPDR_CHECKED) &&
+         fRequireInv && fInitZero && Saig_ManPoNum(pAig) == 1 &&
          !Aig_ManBufNum(pAig) && !Aig_ManExorNum(pAig) && Aig_ManRegNum(pAig) &&
          Aig_ManNodeNum(pAig) < 500000 && Aig_ManObjNumMax(pAig) <= 1000000 &&
          !pPars->fDumpInv && !pPars->nFrameMax && !pPars->nInitLiReg &&
@@ -6854,12 +6613,34 @@ static int Pdr2_ManSolveCore( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * 
     }
     if ( (pPars->iSchedule == PDR2_SCHED_TUNED || pPars->iSchedule == PDR2_SCHED_BASE || pPars->iSchedule == PDR2_SCHED_AMPDR) &&
          fInitZero && Saig_ManPoNum(pAig) == 1 && !Aig_ManBufNum(pAig) && !Aig_ManExorNum(pAig) &&
-         !pPars->fDumpInv && !pPars->fVerifyComplete &&
+         !pPars->fDumpInv && (!pPars->fVerifyComplete || (pPars->iSchedule == PDR2_SCHED_AMPDR && fRequireInv)) &&
          !pPars->nFrameMax && !pPars->nPropLimit && !pPars->nInitLiReg &&
          !pPars->fPartRun && !pPars->fShiftRun && !pPars->fStrideRun && !pPars->fPredRun )
     {
-        ABC_FREE( pInit );
-        return Pdr2_ManSolvePolicy( pAig, vInit, pPars, pGia );
+        Gia_Man_t * pConverted = NULL;
+        abctime SavedStop = pPars->timePolicyStop;
+        int Result = -1;
+        if ( pPars->iSchedule == PDR2_SCHED_AMPDR ) pPars->timePolicyStop = timeGlobal;
+        if ( pPars->iSchedule == PDR2_SCHED_AMPDR && pGia == NULL )
+        {
+            pConverted = Gia_ManFromAig( pAig );
+            Result = Pdr2_ManBurstGia( pConverted, pPars );
+            if ( Result == 0 )
+            {
+                pAig->pSeqModel = pConverted->pCexSeq;
+                pConverted->pCexSeq = NULL;
+            }
+        }
+        if ( Result < 0 )
+            Result = Pdr2_ManSolvePolicy( pAig, vInit, pPars, pConverted ? pConverted : pGia );
+        pPars->timePolicyStop = SavedStop;
+        Gia_ManStopP( &pConverted );
+        if ( !fRequireInv || Result >= 0 || (timeGlobal && Abc_Clock() >= timeGlobal) ||
+             (pPars->pFuncStop && pPars->pFuncStop(pPars->RunId)) )
+        {
+            ABC_FREE( pInit );
+            return Result;
+        }
     }
     if ( pPars->nInitLiReg )
     {
@@ -7554,7 +7335,8 @@ int Pdr2_ManSolveInit( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
     const char * pValues[] = { "1", "4", "4" };
     Gip_Options_t Options;
     int Result, Schedule = pPars->iSchedule;
-    int fTunedDirect = Schedule == PDR2_SCHED_TUNED_DIRECT || Schedule == PDR2_SCHED_CHECKED ||
+    int fChecked = Schedule == PDR2_SCHED_CHECKED || Schedule == PDR2_SCHED_AMPDR_CHECKED;
+    int fTunedDirect = Schedule == PDR2_SCHED_TUNED_DIRECT || fChecked ||
                        (Schedule == PDR2_SCHED_TUNED && pPars->fVerifyComplete);
     if ( !fTunedDirect && !pPars->pOptions )
         return Pdr2_ManSolveCore( pAig, vInit, pPars, NULL );
@@ -7566,7 +7348,7 @@ int Pdr2_ManSolveInit( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
     Gip_OptionsPush( &Options );
     if ( Schedule == PDR2_SCHED_TUNED && pPars->fVerify && pPars->fVerifyComplete )
         pPars->iSchedule = PDR2_SCHED_CHECKED;
-    else if ( fTunedDirect && Schedule != PDR2_SCHED_CHECKED )
+    else if ( fTunedDirect && !fChecked )
         pPars->iSchedule = PDR2_SCHED_DIRECT;
     Result = Pdr2_ManSolveCore( pAig, vInit, pPars, NULL );
     pPars->iSchedule = Schedule;
@@ -7583,7 +7365,8 @@ int Pdr2_ManSolveAbstraction( Aig_Man_t * pAig, Pdr2_Par_t * pPars )
     int Result;
     if ( Saved > 0 && (!Deadline || Saved < Deadline) ) Deadline = Saved;
     if ( Deadline && Deadline < ProbeStop ) ProbeStop = Deadline;
-    Probe.iSchedule = PDR2_SCHED_TUNED_DIRECT;
+    Probe.iSchedule = (pPars->iSchedule == PDR2_SCHED_AMPDR || pPars->iSchedule == PDR2_SCHED_AMPDR_DIRECT ||
+        pPars->iSchedule == PDR2_SCHED_AMPDR_CHECKED) ? PDR2_SCHED_AMPDR_DIRECT : PDR2_SCHED_TUNED_DIRECT;
     Probe.fDynamic = 0;
     Probe.nLiftSim = 2;
     Probe.nMicMode = Probe.fBlockInduct = 1;

@@ -70,7 +70,7 @@ static int Pdr2_ManJftrEligible( Pdr2_Man_t * p, Gip_Solver_t * pSat )
 {
     // the manager: no unit over a register input (initial-state predicate, trace guard), no shared solver, and no
     // predecessor extraction that reads a full model (CNF justification, lifting memo)
-    if ( p->pPars->nInitLiReg || p->pInitSat || p->GuardLit >= 0 )
+    if ( p->pPars->fDisableJftr || p->pPars->nInitLiReg || p->pInitSat || p->GuardLit >= 0 )
         return 0;
     if ( p->nSharedSlots || p->pShared )
         return 0;

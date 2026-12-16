@@ -38,7 +38,7 @@ ABC_NAMESPACE_HEADER_START
 ////////////////////////////////////////////////////////////////////////
 
 enum { PDR2_SCHED_DIRECT = 0, PDR2_SCHED_BASE = 3, PDR2_SCHED_TUNED, PDR2_SCHED_TUNED_DIRECT,
-       PDR2_SCHED_CHECKED, PDR2_SCHED_AMPDR, PDR2_SCHED_AMPDR_DIRECT };
+       PDR2_SCHED_CHECKED, PDR2_SCHED_AMPDR, PDR2_SCHED_AMPDR_DIRECT, PDR2_SCHED_AMPDR_CHECKED };
 typedef struct Pdr2_Par_t_ Pdr2_Par_t;
 struct Gia_Man_t_;
 struct Gip_Options_t_;
@@ -113,6 +113,7 @@ struct Pdr2_Par_t_
     Vec_Wec_t * vPartCandidates; // borrowed candidate clauses exchanged between property parts
     int nPreprocTime;     // time limit of the simplification in seconds
     int fVerify;          // verify the inductive invariant when proved
+    int fDisableJftr;     // disable justification-frontier search in the GIA schedule
     int fVerifyComplete;  // with fVerify, reject incomplete verification (0 = retain master's deadline behavior)
     int fDumpInv;         // dump the inductive invariant
     int fVerbose;         // verbose output
@@ -131,21 +132,8 @@ struct Pdr2_Par_t_
     abctime timePolicyStop; // outer deadline for fixed-depth CNF construction (-1 = standalone, 0 = unlimited)
     const struct Gip_Options_t_ * pOptions;
     int iSchedule;
+    int nPreludeTimeMax;  // seconds before ordinary PDR in a checked native plan (0 = unlimited)
 };
-
-// Borrowed for one frame-hint callback. Levels 1..iLevel store delta clauses;
-// level iLevel+1 stores clauses proved at infinity. A zero deadline is unlimited.
-typedef struct Pdr2_Frame_t_ Pdr2_Frame_t;
-struct Pdr2_Man_t_;
-struct Pdr2_Frame_t_
-{
-    Aig_Man_t *          pAig;
-    int                  iLevel;
-    abctime              TimeStop;
-    struct Pdr2_Man_t_ * pMan;      // private to the PDR2 accessors
-};
-// Append candidates to the supplied vector. Return one if blocking closed a frame.
-typedef int (*Pdr2_FrameHintFunc)( const Pdr2_Frame_t *, Vec_Wec_t *, void * );
 
 ////////////////////////////////////////////////////////////////////////
 ///                      MACRO DEFINITIONS                           ///
@@ -161,17 +149,6 @@ extern int                Pdr2_ManSolveGia( struct Gia_Man_t_ * pGia, Pdr2_Par_t
 extern int                Pdr2_ManSolve( Aig_Man_t * p, Pdr2_Par_t * pPars );
 extern int                Pdr2_ManSolveAbstraction( Aig_Man_t * p, Pdr2_Par_t * pPars );
 extern int                Pdr2_ManSolveInit( Aig_Man_t * p, Vec_Int_t * vInit, Pdr2_Par_t * pPars );
-extern int                Pdr2_ManSolveHints( Aig_Man_t * pAig, Vec_Wec_t * vCubes, abctime TimeStop,
-                              int (*pFuncStop)(int), int * piFrame, int fVerbose );
-extern int                Pdr2_ManSolveFrameHints( Aig_Man_t * pAig, Vec_Wec_t * vCubes, abctime TimeStop,
-                              int (*pFuncStop)(int), int * piFrame, int fVerbose, Pdr2_FrameHintFunc pFuncFrame, void * pFrameData );
-extern int                Pdr2_FrameIsStopped( const Pdr2_Frame_t * pFrame );
-// Returns the cube size, or -1 at the end. Removed entries have NULL literals.
-// The borrowed literals remain valid until the next blocking call.
-extern int                Pdr2_FrameReadCube( const Pdr2_Frame_t * pFrame, int iLevel, int iCube, const int ** ppLits );
-// On success vCube contains the generalized cube and pfClosed reports convergence.
-extern int                Pdr2_FrameBlockCube( const Pdr2_Frame_t * pFrame, int iLevel, Vec_Int_t * vCube,
-                              int nConfLimit, abctime TimeStop, int * pfClosed );
 // pdr2Policy.c
 extern int                Pdr2_ManBurstBmc( struct Gia_Man_t_ * p, abctime TimeStop, int (*pFuncStop)(int) );
 

@@ -78,6 +78,7 @@ typedef struct Fla_Par_t_
     int nCutMax;           // Truth-table cut size, as in Abs2_Par_t.
     int nCompactDepth;     // Start compact SAT numbering at this depth; 0 disables.
     int nProveMode;        // PDR2: 0 schedule, 1 plain, 2 dynamic, 3 relative, 4/5 localization.
+    int fUseAmpdr;
     int fUsePba;           // Prune concrete flops using failed assumptions.
     int fUseStart;         // Start from the existing flop map.
     int fRefineCex;        // Refine directly from PDR2 counterexamples.

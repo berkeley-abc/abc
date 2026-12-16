@@ -272,7 +272,12 @@ void Gia_Iso2ManPrint( Gia_Iso2Man_t * p, abctime Time, int fVerbose )
   SeeAlso     []
 
 ***********************************************************************/
-int Gia_ObjCompareByValue2( Gia_Obj_t ** pp1, Gia_Obj_t ** pp2 ) { return (int)(*pp1)->Value - (int)(*pp2)->Value; }
+int Gia_ObjCompareByValue2( const void * p1, const void * p2 )
+{
+    unsigned Value1 = (*(Gia_Obj_t * const *)p1)->Value;
+    unsigned Value2 = (*(Gia_Obj_t * const *)p2)->Value;
+    return (Value1 > Value2) - (Value1 < Value2);
+}
 int Gia_Iso2ManUniqify( Gia_Iso2Man_t * p )
 {
     int fVerify = 0;
@@ -328,7 +333,7 @@ int Gia_Iso2ManUniqify( Gia_Iso2Man_t * p )
         }
     Vec_IntShrink( p->vTied, k );
     // sort singletons
-    Vec_PtrSort( p->vSingles, (int (*)(const void *, const void *))Gia_ObjCompareByValue2 );
+    Vec_PtrSort( p->vSingles, Gia_ObjCompareByValue2 );
     // add them to unique and increment signature
     Vec_PtrForEachEntry( Gia_Obj_t *, p->vSingles, pObj, i )
     {

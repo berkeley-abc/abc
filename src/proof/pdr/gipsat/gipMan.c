@@ -29,7 +29,7 @@ static ABC_THREAD_LOCAL Gip_Options_t * s_pGipOptions;
   Description []
 
 ***********************************************************************/
-const char * Gip_OptionGet( const char * pName )
+const char * Gip_OptionLookup( const char * pName, int fUseEnv )
 {
     Abc_Frame_t * pFrame;
     Gip_Options_t * p;
@@ -53,7 +53,12 @@ const char * Gip_OptionGet( const char * pName )
         if ( p->fIsolate && !strncmp(pName, "PDR2_", 5) && !strstr(pName, "_CHECK") )
             return NULL;
     }
-    return getenv(pName);
+    return fUseEnv ? getenv(pName) : NULL;
+}
+
+const char * Gip_OptionGet( const char * pName )
+{
+    return Gip_OptionLookup( pName, 1 );
 }
 
 /**Function*************************************************************

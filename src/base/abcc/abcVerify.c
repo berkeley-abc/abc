@@ -53,7 +53,6 @@ static int Abc_CommandBmc                    ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandBmc2                   ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandBmc3                   ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandBmcInter               ( Abc_Frame_t * pAbc, int argc, char ** argv );
-static int Abc_CommandAbc9Int2               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Pdr                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Int                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandIndcut                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -141,9 +140,9 @@ void Abc_InitVerify( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&bmc",          Abc_CommandAbc9Bmc,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&bmcs",         Abc_CommandAbc9SBmc,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&bmc3",         Abc_CommandAbc9Bmc3,         0 );
-    Cmd_CommandAdd( pAbc, "ABC9",         "&int2",         Abc_CommandAbc9Int2,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&pdr",          Abc_CommandAbc9Pdr,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&int",          Abc_CommandAbc9Int,          0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&int2",         Abc_CommandAbc9Int,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&chainbmc",     Abc_CommandAbc9ChainBmc,     0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&bcore",        Abc_CommandAbc9BCore,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&icheck",       Abc_CommandAbc9ICheck,       0 );
@@ -1958,7 +1957,7 @@ static int Abc_CommandAbc9Pdr( Abc_Frame_t * pAbc, int argc, char ** argv )
     Pdr2_ManSetDefaultParams( &Pars );
     Pars.iSchedule = PDR2_SCHED_AMPDR;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "Tvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "Tjvh")) != EOF )
         switch ( c )
         {
         case 'T':
@@ -1974,6 +1973,7 @@ static int Abc_CommandAbc9Pdr( Abc_Frame_t * pAbc, int argc, char ** argv )
             Pars.nTimeOut = (int)Value;
             break;
         }
+        case 'j': Pars.fDisableJftr ^= 1; break;
         case 'v': Pars.fVerbose ^= 1; break;
         default: goto usage;
         }
@@ -2001,10 +2001,11 @@ static int Abc_CommandAbc9Pdr( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_FrameReplaceCex( pAbc, &pGia->pCexSeq );
     return 0;
 usage:
-    Abc_Print( -2, "usage: &pdr [-T <num>] [-vh]\n" );
+    Abc_Print( -2, "usage: &pdr [-T <num>] [-jvh]\n" );
     Abc_Print( -2, "\t           checks one safety property using PDR on the current GIA\n" );
     Abc_Print( -2, "\t           may also use simulation, state enumeration, and interpolation\n" );
     Abc_Print( -2, "\t-T <num> : time limit in seconds (0 = unlimited) [default = 0]\n" );
+    Abc_Print( -2, "\t-j       : toggle disabling justification-frontier search in all PDR stages [default = no]\n" );
     Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
     Abc_Print( -2, "\t-h       : print the command usage\n" );
     return 1;
@@ -2018,10 +2019,10 @@ usage:
 
   SideEffects [Updates the verification status, frame count and counterexample.]
 
-  SeeAlso     [Abc_CommandAbc9Int Imc_ManPerform2]
+  SeeAlso     [Imc_ManPerform2]
 
 ***********************************************************************/
-static int Abc_CommandAbc9Int2( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Abc_CommandAbc9Int( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Imc_Par_t Pars;
     int c;
@@ -2052,7 +2053,7 @@ static int Abc_CommandAbc9Int2( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( globalUtilOptind != argc ) goto usage;
     if ( !pAbc->pGia || Gia_ManPoNum(pAbc->pGia) != 1 || pAbc->pGia->nConstrs )
     {
-        Abc_Print( -1, "&int2 requires an AIG with one property and folded constraints.\n" );
+        Abc_Print( -1, "&int requires an AIG with one property and folded constraints.\n" );
         return 1;
     }
     pAbc->Status = Imc_ManPerform2( pAbc->pGia, &Pars );
@@ -2060,147 +2061,15 @@ static int Abc_CommandAbc9Int2( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_FrameReplaceCex( pAbc, &pAbc->pGia->pCexSeq );
     return 0;
 usage:
-    Abc_Print( -2, "usage: &int2 [-TF <num>] [-cvh]\n" );
-    Abc_Print( -2, "\t           checks one safety property by incremental interpolation\n" );
-    Abc_Print( -2, "\t-T <num> : time limit in seconds (0 = unlimited) [default = 0]\n" );
-    Abc_Print( -2, "\t-F <num> : maximum suffix depth (0 = unlimited) [default = 0]\n" );
-    Abc_Print( -2, "\t-c       : toggle checking interpolants and the invariant [default = no]\n" );
-    Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
-    Abc_Print( -2, "\t-h       : print the command usage\n" );
-    return 1;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Performs interpolation-based safety checking on the current GIA.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Abc_CommandAbc9Int( Abc_Frame_t * pAbc, int argc, char ** argv )
-{
-    Imc_Par_t Pars, * pPars = &Pars;
-    int c, fSelected = 0;
-    Imc_ManSetDefaultParams( pPars );
-    Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "TFCBPmbcdiprgsaeulnqzjwoxtykKvh")) != EOF )
-    {
-        if ( strchr("mbdiprgsaeulqjwox", c) )
-            fSelected = 1;
-        switch ( c )
-        {
-        case 'T':
-        case 'F':
-        case 'C':
-        case 'B':
-        {
-            char * pEnd;
-            long Value;
-            if ( globalUtilOptind >= argc )
-                goto usage;
-            errno = 0;
-            Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
-            if ( errno == ERANGE || pEnd == argv[globalUtilOptind] || *pEnd || Value < 0 || Value > INT_MAX )
-                goto usage;
-            globalUtilOptind++;
-            if ( c != 'T' && Value ) fSelected = 1;
-            if ( c == 'T' ) pPars->nTimeOut = (int)Value;
-            if ( c == 'F' ) pPars->nFrameMax = (int)Value;
-            if ( c == 'C' ) pPars->nConfLimit = (int)Value;
-            if ( c == 'B' ) pPars->nBddMax = (int)Value;
-            break;
-        }
-        case 'P': pPars->fPortfolio ^= 1; break;
-        case 'm': pPars->fUseMiniSat ^= 1; break;
-        case 'b': pPars->fBackward ^= 1; break;
-        case 'c': pPars->fCheck ^= 1; break;
-        case 'd': pPars->fDual ^= 1; break;
-        case 'i': pPars->fInductive ^= 1; break;
-        case 'p': pPars->fPudlak ^= 1; break;
-        case 'r': pPars->fUseDelta ^= 1; break;
-        case 'g': pPars->fGrowFrames ^= 1; break;
-        case 's': pPars->fSweep ^= 1; break;
-        case 'a': pPars->fAutoItp ^= 1; break;
-        case 'e': pPars->fCompose ^= 1; break;
-        case 'u': pPars->fPreprocess ^= 1; break;
-        case 'l': pPars->fIncremental ^= 1; break;
-        case 'n': pPars->fSimulate ^= 1; break;
-        case 'q': pPars->fResetPrefix ^= 1; break;
-        case 'z': pPars->fSeqSweep ^= 1; break;
-        case 'j': pPars->fMinimize ^= 1; break;
-        case 'w': pPars->fWeaken ^= 1; break;
-        case 'o': pPars->fPredicates ^= 1; break;
-        case 'x': pPars->fAbstract ^= 1; break;
-        case 't': pPars->fForwardFirst ^= 1; break;
-        case 'y': pPars->fShortProbe ^= 1; break;
-        case 'k': pPars->fPdrHints ^= 1; break;
-        case 'K': pPars->fPdrFrames ^= 1; break;
-        case 'v': pPars->fVerbose ^= 1; break;
-        default: goto usage;
-        }
-    }
-    if ( fSelected )
-        pPars->fPortfolio = 0;
-    if ( globalUtilOptind != argc )
-        goto usage;
-    if ( !Imc_ManCheckParams(pPars) )
-        return 1;
-    if ( pAbc->pGia == NULL )
-    {
-        Abc_Print( -1, "Abc_CommandAbc9Int(): There is no AIG.\n" );
-        return 1;
-    }
-    if ( Gia_ManPoNum(pAbc->pGia) != 1 || pAbc->pGia->nConstrs )
-    {
-        Abc_Print( -1, "&int requires one property. Use \"fold; &get\" to fold constraints.\n" );
-        return 1;
-    }
-    pAbc->Status = Imc_ManPerform( pAbc->pGia, pPars );
-    pAbc->nFrames = pPars->iFrame;
-    Abc_FrameReplaceCex( pAbc, &pAbc->pGia->pCexSeq );
-    return 0;
-
-usage:
-    Abc_Print( -2, "usage: &int [-TFCB <num>] [-PmbcdiprgsaeulnqzjwoxtykKvh]\n" );
-    Abc_Print( -2, "\t           interpolation-based model checking of one safety property\n" );
+    Abc_Print( -2, "usage: &int [-TF <num>] [-cvh]\n" );
+    Abc_Print( -2, "\t           checks one safety property by incremental interpolation (alias &int2)\n" );
     Abc_Print( -2, "\t           inspired by Niklas Een's ,imc implementation in ZZ/Bip\n" );
-    Abc_Print( -2, "\t-T <num> : total runtime limit in seconds (0 = unlimited) [default = %d]\n", pPars->nTimeOut );
-    Abc_Print( -2, "\t-F <num> : maximum suffix depth (0 = unlimited) [default = %d]\n", pPars->nFrameMax );
-    Abc_Print( -2, "\t-C <num> : conflicts per image/induction/check query (0 = unlimited) [default = %d]\n", pPars->nConfLimit );
-    Abc_Print( -2, "\t-B <num> : total live BDD node limit (0 = disabled) [default = %d]\n", pPars->nBddMax );
-    Abc_Print( -2, "\t-P       : toggle automatic schedule (engine options/nonzero -FCB disable it) [default = %s]\n", pPars->fPortfolio ? "yes" : "no" );
-    Abc_Print( -2, "\t-t       : toggle forward-first tail search during the first two thirds of a timed automatic run [default = %s]\n", pPars->fForwardFirst ? "yes" : "no" );
-    Abc_Print( -2, "\t-y       : toggle a short backward probe followed by forward-first search in a timed automatic run [default = %s]\n", pPars->fShortProbe ? "yes" : "no" );
-    Abc_Print( -2, "\t-k       : toggle a timed forward probe followed by PDR2 with interpolant-derived clauses [default = %s]\n", pPars->fPdrHints ? "yes" : "no" );
-    Abc_Print( -2, "\t-K       : toggle a timed forward probe and PDR2 with repeated frame interpolation [default = %s]\n", pPars->fPdrFrames ? "yes" : "no" );
-    Abc_Print( -2, "\t-m       : toggle using MiniSat instead of CaDiCaL [default = %s]\n", pPars->fUseMiniSat ? "yes" : "no" );
-    Abc_Print( -2, "\t-b       : toggle backward interpolation [default = %s]\n", pPars->fBackward ? "yes" : "no" );
-    Abc_Print( -2, "\t-c       : toggle independent interpolant and invariant checks [default = %s]\n", pPars->fCheck ? "yes" : "no" );
-    Abc_Print( -2, "\t-d       : toggle dual McMillan interpolation [default = %s]\n", pPars->fDual ? "yes" : "no" );
-    Abc_Print( -2, "\t-i       : toggle induction instead of combinational containment [default = %s]\n", pPars->fInductive ? "yes" : "no" );
-    Abc_Print( -2, "\t-p       : toggle Pudlak interpolation for CaDiCaL [default = %s]\n", pPars->fPudlak ? "yes" : "no" );
-    Abc_Print( -2, "\t-r       : toggle images of states outside the previous union [default = %s]\n", pPars->fUseDelta ? "yes" : "no" );
-    Abc_Print( -2, "\t-g       : toggle growing the suffix using the image depth [default = %s]\n", pPars->fGrowFrames ? "yes" : "no" );
-    Abc_Print( -2, "\t-s       : toggle bounded SAT sweeping of interpolants [default = %s]\n", pPars->fSweep ? "yes" : "no" );
-    Abc_Print( -2, "\t-a       : toggle selecting a small interpolant from each LRAT proof [default = %s]\n", pPars->fAutoItp ? "yes" : "no" );
-    Abc_Print( -2, "\t-e       : toggle composing and simplifying backward image queries [default = %s]\n", pPars->fCompose ? "yes" : "no" );
-    Abc_Print( -2, "\t-u       : toggle CaDiCaL preprocessing and search defaults [default = %s]\n", pPars->fPreprocess ? "yes" : "no" );
-    Abc_Print( -2, "\t-l       : toggle incremental CaDiCaL with LIDRUP proofs [default = %s]\n", pPars->fIncremental ? "yes" : "no" );
-    Abc_Print( -2, "\t-n       : toggle counterexample simulation [default = %s]\n", pPars->fSimulate ? "yes" : "no" );
-    Abc_Print( -2, "\t-q       : toggle reset-based bounded-prefix encoding [default = %s]\n", pPars->fResetPrefix ? "yes" : "no" );
-    Abc_Print( -2, "\t-z       : toggle bounded sequential equivalence preprocessing [default = %s]\n", pPars->fSeqSweep ? "yes" : "no" );
-    Abc_Print( -2, "\t-j       : toggle bounded proof-core minimization [default = %s]\n", pPars->fMinimize ? "yes" : "no" );
-    Abc_Print( -2, "\t-w       : toggle weakening interpolants with UNSAT cores [default = %s]\n", pPars->fWeaken ? "yes" : "no" );
-    Abc_Print( -2, "\t-o       : toggle sharing compound state predicates [default = %s]\n", pPars->fPredicates ? "yes" : "no" );
-    Abc_Print( -2, "\t-x       : toggle matching state predicates and Houdini induction (off = concrete states) [default = %s]\n", pPars->fAbstract ? "yes" : "no" );
-    Abc_Print( -2, "\t-v       : toggle verbose output [default = %s]\n", pPars->fVerbose ? "yes" : "no" );
+    Abc_Print( -2, "\t-T <num> : time limit in seconds (0 = unlimited) [default = %d]\n", Pars.nTimeOut );
+    Abc_Print( -2, "\t-F <num> : maximum suffix depth (0 = unlimited) [default = %d]\n", Pars.nFrameMax );
+    Abc_Print( -2, "\t-c       : toggle checking interpolants and the invariant [default = %s]\n", Pars.fCheck ? "yes" : "no" );
+    Abc_Print( -2, "\t-v       : toggle verbose printout [default = %s]\n", Pars.fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-h       : print the command usage\n" );
-    Abc_Print( -2, "\t           -m excludes -p/-l/-u/-a/-j; -l excludes -a/-j\n" );
-    Abc_Print( -2, "\t           Example: &r property.aig; &int -T 60; print_status\n" );
+    Abc_Print( -2, "\t           Example: &read property.aig; &int -T 60; print_status\n" );
     return 1;
 }
 
@@ -2786,7 +2655,7 @@ static int Abc_CommandPdr2Run( Abc_Frame_t * pAbc, int argc, char ** argv, const
             pPars->fKeepObl ^= 1;
             break;
         case 'B':
-            if ( Value < 0 || Value > PDR2_SCHED_CHECKED ) goto usage;
+            if ( Value < 0 || Value > PDR2_SCHED_AMPDR ) goto usage;
             Schedule = (int)Value;
             if ( Schedule < PDR2_SCHED_BASE ) pPars->nAbsRuns = Schedule;
             break;
@@ -2816,7 +2685,7 @@ static int Abc_CommandPdr2Run( Abc_Frame_t * pAbc, int argc, char ** argv, const
             goto usage;
         }
     }
-    if ( fDirect && (Schedule == PDR2_SCHED_BASE || Schedule == PDR2_SCHED_TUNED || Schedule == PDR2_SCHED_CHECKED) )
+    if ( fDirect && Schedule >= PDR2_SCHED_BASE && Schedule != PDR2_SCHED_TUNED_DIRECT )
     {
         Abc_Print( -1, "Choose -B 0, 1, 2 or 5 with explicit PDR search options.\n" );
         goto usage;
@@ -2918,7 +2787,7 @@ usage:
     Abc_Print( -2, "\t-m     : toggle generalizing the lemmas that block CTGs [default = %s]\n", pPars->fCtgMic? "yes": "no" );
     Abc_Print( -2, "\t-O     : toggle keeping obligations pushed beyond the last frame [default = %s]\n",   pPars->fKeepObl? "yes": "no" );
     Abc_Print( -2, "\t-O num : JFTR conflict budget per eligible SAT query (0 disables JFTR) [default = schedule]\n" );
-    Abc_Print( -2, "\t         -B 4 uses 8, or 0 when the plan opens with abstraction or dynamic abstraction\n" );
+    Abc_Print( -2, "\t         -B 4 and 7 use 8, or 0 for an abstraction or dynamic-abstraction opening\n" );
     Abc_Print( -2, "\t         Justification-frontier search (JFTR) was contributed by Wei-Hsu (Wish) Chen\n" );
     Abc_Print( -2, "\t-O NAME=value : override a numeric setting for this call (repeatable)\n" );
     Abc_Print( -2, "\t         WATCH_PACK 0..1, WATCH_AHEAD 0..32, DROP_HISTORY 0..4, DIRECT_PROBE 0..60 sec\n" );
@@ -2927,7 +2796,7 @@ usage:
     Abc_Print( -2, "\t         REACH 0..256, LCORR (unmarked switches accept 0 or 1), JFTR_CONFS (same as -O num),\n" );
     Abc_Print( -2, "\t         JFTR_SCOPE 0..63 (query mask, default 63), JFTR_CHECK 0..1 (check early SAT, default 0)\n" );
     Abc_Print( -2, "\t-B num : schedule (0..2 = direct with as many abstraction runs, 3 = original structural,\n" );
-    Abc_Print( -2, "\t         4 = tuned structural, 5 = tuned direct, 6 = checked PDR policy) [default = %d]\n", PDR2_SCHED_TUNED );
+    Abc_Print( -2, "\t         4 = tuned structural, 5 = tuned direct, 6 = checked, 7 = &pdr schedule) [default = %d]\n", PDR2_SCHED_TUNED );
     Abc_Print( -2, "\t         Explicit search options select the direct schedule. -T and -S apply to all schedules.\n" );
     Abc_Print( -2, "\t-W     : toggle moving new lemmas to frame infinity when inductive relative to it [default = %s]\n", pPars->fInfPromote? "yes": "no" );
     Abc_Print( -2, "\t-V     : toggle running CTG generalization with the weakening by simulation as another alternating run [default = %s]\n", pPars->fSimRun? "yes": "no" );
@@ -4342,7 +4211,7 @@ int Abc_CommandAbc9SuperProve( Abc_Frame_t * pAbc, int argc, char ** argv )
     int c, Result, fUseUfar = 0;
     Cec_ManSuperSetDefaultParams( &Pars );
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "PTMEuirvsh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "PTMEuijrvsh")) != EOF )
     {
         switch ( c )
         {
@@ -4391,6 +4260,7 @@ int Abc_CommandAbc9SuperProve( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'u': fUseUfar ^= 1; break;
         case 'i': Pars.fUseIso ^= 1; break;
+        case 'j': Pars.fDisableJftr ^= 1; break;
         case 'r': Pars.fRewrite ^= 1; break;
         case 'v': Pars.fVerbose ^= 1; break;
         case 's': Pars.fSilent ^= 1; break;
@@ -4437,20 +4307,22 @@ int Abc_CommandAbc9SuperProve( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_FrameReplaceCex( pAbc, &pAbc->pGia->pCexSeq );
     return 0;
 usage:
-    Abc_Print( -2, "usage: &super_prove [-PTM <num>] [-E str] [-uirvsh]\n" );
+    Abc_Print( -2, "usage: &super_prove [-PTM <num>] [-E str] [-uijrvsh]\n" );
     Abc_Print( -2, "\t           native simplify/prove/abstract portfolio\n" );
     Abc_Print( -2, "\t-P <num> : maximum solver workers (1..256) [default = %d]\n", Pars.nProcs );
     Abc_Print( -2, "\t-T <num> : total time limit in seconds [default = %d]\n", Pars.nTimeOut );
     Abc_Print( -2, "\t-M <num> : estimated MiB per BMC lane (0 = unlimited) [default = %d]\n", Pars.nBmcMemory );
     Abc_Print( -2, "\t-E <str> : select one engine experiment [default = auto]\n" );
-    Abc_Print( -2, "\t           pdr2, pdr2-t, pdr2-sim, pdr2-quick, pdr2-t-quick, pdr2-scorr, gla-pdr2,\n" );
+    Abc_Print( -2, "\t           pdr, pdr-t, pdr-sim, pdr-quick, pdr-t-quick, pdr-scorr, gla-pdr,\n" );
     Abc_Print( -2, "\t           bmc3-jump (alias bmc3, K=5, J=6), bmcg-cadical, rar, kind, scorr4, fla,\n" );
-    Abc_Print( -2, "\t           pdr2-rpm, phase-scorr, syn2-scorr, retime-scorr, bdd-simplify,\n" );
-    Abc_Print( -2, "\t           pdr-classic, int (uses &int), ufar (requires -u)\n" );
-    Abc_Print( -2, "\t-u       : toggle word-level miter construction and UFAR/PDR2 [default = %s]\n",
+    Abc_Print( -2, "\t           pdr-rpm, phase-scorr, syn2-scorr, retime-scorr, bdd-simplify,\n" );
+    Abc_Print( -2, "\t           pdr-classic (alias pdr-concrete), int (alias int2), ufar (requires -u)\n" );
+    Abc_Print( -2, "\t           previous pdr2 lane names are accepted as aliases\n" );
+    Abc_Print( -2, "\t-u       : toggle word-level miter construction and UFAR/PDR [default = %s]\n",
         fUseUfar ? "yes" : "no" );
     Abc_Print( -2, "\t           replaces the current AIG with the word-level miter\n" );
     Abc_Print( -2, "\t-i       : toggle shared sequential property isomorphism [default = %s]\n", Pars.fUseIso ? "yes" : "no" );
+    Abc_Print( -2, "\t-j       : toggle disabling justification-frontier search in all &pdr calls [default = %s]\n", Pars.fDisableJftr ? "yes" : "no" );
     Abc_Print( -2, "\t-r       : toggle balance-free rewriting [default = %s]\n", Pars.fRewrite ? "yes" : "no" );
     Abc_Print( -2, "\t-v       : toggle reporting engine progress [default = %s]\n", Pars.fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-s       : toggle silent result reporting [default = %s]\n", Pars.fSilent ? "yes" : "no" );

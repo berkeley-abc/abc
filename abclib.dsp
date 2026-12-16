@@ -7969,6 +7969,10 @@ SOURCE=.\src\proof\cec\cecSuperProve.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\proof\cec\cecSuperReach.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\proof\cec\cecSuper.h
 # End Source File
 # Begin Source File
@@ -8230,23 +8234,7 @@ SOURCE=.\src\proof\imc\imcCore.c
 # End Source File
 # Begin Source File
 
-SOURCE=.\src\proof\imc\imcHoud.c
-# End Source File
-# Begin Source File
-
 SOURCE=.\src\proof\imc\imcInt.h
-# End Source File
-# Begin Source File
-
-SOURCE=.\src\proof\imc\imcPdr.c
-# End Source File
-# Begin Source File
-
-SOURCE=.\src\proof\imc\imcPred.c
-# End Source File
-# Begin Source File
-
-SOURCE=.\src\proof\imc\imcPrep.c
 # End Source File
 # Begin Source File
 

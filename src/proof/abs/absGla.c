@@ -1853,8 +1853,7 @@ int Gia_ManPerformGla( Gia_Man_t * pAig, Abs_Par_t * pPars )
                     if ( iFrameTryToProve >= 0 )
                         Gia_GlaProverStop( &pProver );
                     // prove new one
-                    pProver = Gia_GlaProverStart( pAig, pPars->fSimpProver, pPars->fVeryVerbose,
-                        p->pSat->nRuntimeLimit );
+                    pProver = Gia_GlaProverStartWithParams( pAig, pPars, p->pSat->nRuntimeLimit );
                     iFrameTryToProve = f;
                     p->nPdrCalls++;
                 }

@@ -19,6 +19,7 @@
 ***********************************************************************/
  
 #include "abs.h"
+#include "proof/pdr/pdr.h"
 #include "proof/pdr2/pdr2.h"
 #include "base/main/main.h"
 #include "proof/ssw/ssw.h"
@@ -53,7 +54,7 @@ struct Abs_Prover_t_
     pthread_t Thread;
     pthread_mutex_t Mutex;
     abctime Deadline;
-    int fStop, fProved;
+    int fStop, fProved, fUseClassicPdr;
 };
 
 static ABC_THREAD_LOCAL Abs_Prover_t * s_pAbsWorker;
@@ -71,22 +72,33 @@ static int Abs_ProverStop( int RunId )
     pthread_mutex_lock( &p->Mutex );
     Stop = p->fStop;
     pthread_mutex_unlock( &p->Mutex );
-    return Stop;
+    return Stop || (p->fUseClassicPdr && p->Deadline && Abc_Clock() >= p->Deadline);
 }
 
 static void * Abs_ProverThread( void * pArg )
 {
     Abs_Prover_t * p = (Abs_Prover_t *)pArg;
     Abc_Frame_t * pFrame = Abc_FrameCreateChild(), * pPrevious = Abc_FrameEnter(pFrame);
-    Pdr2_Par_t Pars;
     int Result;
     s_pAbsWorker = p;
-    Pdr2_ManSetDefaultParams( &Pars );
-    Pars.iSchedule = PDR2_SCHED_CHECKED;
-    Pars.timePolicyStop = p->Deadline;
-    Pars.fSilent = Pars.fVerify = Pars.fVerifyComplete = 1;
-    Pars.pFuncStop = Abs_ProverStop;
-    Result = Pdr2_ManSolveAbstraction( p->pAig, &Pars );
+    if ( p->fUseClassicPdr )
+    {
+        Pdr_Par_t Pars;
+        Pdr_ManSetDefaultParams( &Pars );
+        Pars.fSilent = 1;
+        Pars.pFuncStop = Abs_ProverStop;
+        Result = Pdr_ManSolve( p->pAig, &Pars );
+    }
+    else
+    {
+        Pdr2_Par_t Pars;
+        Pdr2_ManSetDefaultParams( &Pars );
+        Pars.iSchedule = PDR2_SCHED_AMPDR_CHECKED;
+        Pars.timePolicyStop = p->Deadline;
+        Pars.fSilent = Pars.fVerify = Pars.fVerifyComplete = 1;
+        Pars.pFuncStop = Abs_ProverStop;
+        Result = Pdr2_ManSolveAbstraction( p->pAig, &Pars );
+    }
     pthread_mutex_lock( &p->Mutex );
     p->fProved = Result == 1;
     pthread_mutex_unlock( &p->Mutex );
@@ -96,7 +108,7 @@ static void * Abs_ProverThread( void * pArg )
     return NULL;
 }
 
-Abs_Prover_t * Gia_GlaProverStart( Gia_Man_t * pGia, int fSimpProver, int fVerbose, abctime Deadline )
+Abs_Prover_t * Gia_GlaProverStartWithParams( Gia_Man_t * pGia, const Abs_Par_t * pPars, abctime Deadline )
 {
     Abs_Prover_t * p;
     Aig_Man_t * pReduced;
@@ -111,9 +123,10 @@ Abs_Prover_t * Gia_GlaProverStart( Gia_Man_t * pGia, int fSimpProver, int fVerbo
     }
     pAbs = Gia_ManDupAbsGates( pGia, pGia->vGateClasses );
     Gia_ManCleanValue( pGia );
-    p->pAig = Gia_ManToAig( pAbs, 0 );
+    p->fUseClassicPdr = pPars->fUseClassicPdr;
+    p->pAig = p->fUseClassicPdr ? Gia_ManToAigSimple(pAbs) : Gia_ManToAig(pAbs, 0);
     Gia_ManStop( pAbs );
-    if ( fSimpProver )
+    if ( pPars->fSimpProver )
     {
         Ssw_ManSetDefaultParams( &Pars );
         Pars.nFramesK = 4;
@@ -128,7 +141,8 @@ Abs_Prover_t * Gia_GlaProverStart( Gia_Man_t * pGia, int fSimpProver, int fVerbo
     p->Deadline = Deadline;
     if ( (!Deadline || Abc_Clock() < Deadline) && !pthread_create(&p->Thread, NULL, Abs_ProverThread, p) )
     {
-        if ( fVerbose ) Abc_Print( 1, "Trying to prove the abstraction with PDR2.\n" );
+        if ( pPars->fVeryVerbose )
+            Abc_Print( 1, "Trying to prove the abstraction with %s.\n", p->fUseClassicPdr ? "pdr" : "&pdr" );
         return p;
     }
     Aig_ManStop( p->pAig );
@@ -169,7 +183,7 @@ int Gia_GlaProveCheck( int fVerbose ) { (void)fVerbose; return Gia_GlaProverChec
 
 #else
 
-Abs_Prover_t * Gia_GlaProverStart( Gia_Man_t * p, int fSimpProver, int fVerbose, abctime Deadline ) { return NULL; }
+Abs_Prover_t * Gia_GlaProverStartWithParams( Gia_Man_t * p, const Abs_Par_t * pPars, abctime Deadline ) { return NULL; }
 int Gia_GlaProverCheck( Abs_Prover_t * p ) { return 0; }
 void Gia_GlaProverStop( Abs_Prover_t ** pp ) {}
 void Gia_GlaProveAbsracted( Gia_Man_t * p, int fSimpProver, int fVerbose ) {}
@@ -177,6 +191,15 @@ void Gia_GlaProveCancel( int fVerbose ) {}
 int Gia_GlaProveCheck( int fVerbose ) { return 0; }
 
 #endif
+
+Abs_Prover_t * Gia_GlaProverStart( Gia_Man_t * p, int fSimpProver, int fVerbose, abctime Deadline )
+{
+    Abs_Par_t Pars;
+    Abs_ParSetDefaults( &Pars );
+    Pars.fSimpProver = fSimpProver;
+    Pars.fVeryVerbose = fVerbose;
+    return Gia_GlaProverStartWithParams( p, &Pars, Deadline );
+}
 
 ////////////////////////////////////////////////////////////////////////
 ///                       END OF FILE                                ///

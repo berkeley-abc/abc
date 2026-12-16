@@ -28,7 +28,6 @@
 
 #include "imcInt.h"
 #include "proof/cec/cec.h"
-#include "proof/pdr2/pdr2.h"
 #include "sat/bmc/bmc.h"
 #include <limits.h>
 
@@ -38,36 +37,36 @@ ABC_NAMESPACE_IMPL_START
 ///                         BASIC TYPES                              ///
 ////////////////////////////////////////////////////////////////////////
 
-typedef struct Imc_Trans_t_ Imc_Trans_t;
-struct Imc_Trans_t_
+typedef struct Imc_Search_t_ Imc_Search_t;
+struct Imc_Search_t_
 {
-    Aig_Man_t * pAig;
-    Cnf_Dat_t * pCnf;
-    Vec_Int_t * vStart, * vCount;
-    Vec_Int_t * vPis, * vRos, * vRis;
-    int iBad;
-    int fInitialUnsat;     // reuse a completed check of the zero initial state
+    Imc_Man_t Man;
+    Imc_Par_t Pars;
+    Gia_Man_t * pFront, * pReached;
+    int nFrames, nImages, iReached;
+    int nRestarts;         // number of spurious chains
+    struct Imc_Run_t_ * pBack; // retained backward context owned by the forward search
+    abctime timeBack;      // cumulative time in backward search
+    int Stage;             // 0: unroll, 1: containment, 2: image
+    int fDone;             // terminal result or a non-budget failure
+    int fFineFrames;
+    int nSliceConflicts;   // adaptive allowance for a search with a pending query
 };
 
 typedef struct Imc_Phase_t_ Imc_Phase_t;
 struct Imc_Phase_t_
 {
-    Vec_Wec_t * vHintCubes; // optional destination for concrete forward image clauses
-    int nFrontMax;         // frontier gate; zero for the main search
     int fResume;           // retain concrete state across cooperative turns
     abctime TimeSliceStop; // local deadline for a retained turn
     int nProbeQueries, nProbeConflicts;
     word * pnConflicts;    // charge this turn to a bounded parent search
     int fFineRetry;        // separate forward MiniSat attempt
-    int fCostProbe;        // bound one image by the preceding work
     int fDirect;           // use the direct forward unrolling
-    int fHoudOnly;         // invariant discovery without interpolation
-    int fLimitAbstract;    // reserve concrete time for actual abstraction
 };
 
 /**Function*************************************************************
 
-  Synopsis    [Initializes the work limits of one portfolio phase.]
+  Synopsis    [Initializes the work limits of one search phase.]
 
   Description []
 
@@ -76,26 +75,19 @@ struct Imc_Phase_t_
   SeeAlso     []
 
 ***********************************************************************/
-static void Imc_ManPhaseSet( Imc_Phase_t * p, int nQueries, int nConflicts, int nFrontMax )
+static void Imc_ManPhaseSet( Imc_Phase_t * p, int nQueries, int nConflicts )
 {
     memset( p, 0, sizeof(Imc_Phase_t) );
     p->nProbeQueries = nQueries;
     p->nProbeConflicts = nConflicts;
-    p->nFrontMax = nFrontMax;
 }
 
 typedef struct Imc_Run_t_ Imc_Run_t;
 struct Imc_Run_t_
 {
-    Gia_Man_t * pSource;    // source identity; replaced after sequential sweeping
     Gia_Man_t * pDelayed;   // cached one-cycle delay of an input-dependent bad
-    Imc_Trans_t Trans[2];   // original and delayed transition CNFs
     int fBadInputs;
-    int fPredAfterInit;     // classification required constant-successor cofactoring
-    Imc_Search_t * pSearch[2];
-    int nResumeFrames[2];  // last depth in each search direction
-    int fAbstractUsed;      // last direct phase constructed an abstract interface
-    const char * pSolvedPhase; // phase producing the independently checked result
+    Imc_Search_t * pSearch;
 };
 
 ////////////////////////////////////////////////////////////////////////
@@ -104,7 +96,7 @@ struct Imc_Run_t_
 
 /**Function*************************************************************
 
-  Synopsis    [Returns the shared frontier work limit for forward probes and tail turns.]
+  Synopsis    [Returns the frontier work limit for forward turns.]
 
   Description []
 
@@ -132,46 +124,14 @@ static int Imc_ManFrontierWorkLimit( Gia_Man_t * pGia )
 void Imc_ManSetDefaultParams( Imc_Par_t * p )
 {
     memset( p, 0, sizeof(Imc_Par_t) );
-    p->fPortfolio = 1;
-    p->fShortProbe = 1;
-    p->fUseMiniSat = 0;
-    p->fBackward = 1;
-    p->fDual = 0;
-    p->fGrowFrames = 1;
-    p->fSimulate = 1;
-    p->fResetPrefix = 1;
-    p->fSeqSweep = 1;
-    p->fWeaken = 0;
-    p->fAbstract = 1;
     p->iFrame = -1;
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Releases the cached transition AIG, CNF, and variable maps.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static void Imc_ManClearTrans( Imc_Trans_t * p )
-{
-    if ( p->pCnf ) Cnf_DataFree( p->pCnf );
-    if ( p->pAig ) Aig_ManStop( p->pAig );
-    Vec_IntFreeP( &p->vStart );
-    Vec_IntFreeP( &p->vCount );
-    Vec_IntFreeP( &p->vPis );
-    Vec_IntFreeP( &p->vRos );
-    Vec_IntFreeP( &p->vRis );
-    memset( p, 0, sizeof(Imc_Trans_t) );
-}
+static void Imc_ManSearchClear( Imc_Search_t * pSearch );
 
 /**Function*************************************************************
 
-  Synopsis    [Releases the searches and transition caches of one run.]
+  Synopsis    [Releases the search state of one run.]
 
   Description []
 
@@ -182,16 +142,12 @@ static void Imc_ManClearTrans( Imc_Trans_t * p )
 ***********************************************************************/
 static void Imc_ManClearRun( Imc_Run_t * pRun )
 {
-    if ( pRun->pSearch[0] ) Imc_ManSearchStop( pRun->pSearch[0] );
-    if ( pRun->pSearch[1] ) Imc_ManSearchStop( pRun->pSearch[1] );
-    pRun->pSearch[0] = pRun->pSearch[1] = NULL;
-    Imc_ManClearTrans( &pRun->Trans[0] );
-    Imc_ManClearTrans( &pRun->Trans[1] );
+    if ( pRun->pSearch )
+    {
+        Imc_ManSearchClear( pRun->pSearch );
+        ABC_FREE( pRun->pSearch );
+    }
     Gia_ManStopP( &pRun->pDelayed );
-    pRun->pSource = NULL;
-    pRun->fBadInputs = 0;
-    // Sweeping preserves bounded behavior from Init. Retain both search
-    // depths when replacing transition data; each new search checks its base.
 }
 
 /**Function*************************************************************
@@ -258,18 +214,16 @@ static Aig_Man_t * Imc_ManCopyTrans( Gia_Man_t * pGia )
   SeeAlso     []
 
 ***********************************************************************/
-static void Imc_ManPrepareTrans( Imc_Trans_t * p, Gia_Man_t * pGia, int fFast )
+static void Imc_ManPrepareTrans( Imc_Man_t * p, Gia_Man_t * pGia, int fFast )
 {
     int i;
-    if ( p->pCnf )
-        return;
     p->pAig = fFast ? Imc_ManCopyTrans( pGia ) : Gia_ManToAigSimple( pGia );
     Aig_ManSetRegNum( p->pAig, 0 );
     if ( fFast )
         p->pCnf = Cnf_DeriveFast( p->pAig, Aig_ManCoNum(p->pAig) );
     else
         p->pCnf = Cnf_Derive( p->pAig, Aig_ManCoNum(p->pAig) );
-    Imc_CnfMap( p->pCnf, &p->vStart, &p->vCount );
+    Imc_CnfMap( p->pCnf, &p->vCnfStart, &p->vCnfCount );
     p->vPis = Vec_IntAlloc( Gia_ManPiNum(pGia) );
     p->vRos = Vec_IntAlloc( Gia_ManRegNum(pGia) );
     p->vRis = Vec_IntAlloc( Gia_ManRegNum(pGia) );
@@ -294,20 +248,17 @@ static void Imc_ManPrepareTrans( Imc_Trans_t * p, Gia_Man_t * pGia, int fFast )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * Imc_ManInitial( Gia_Man_t * pGia, int fBackward )
+static Gia_Man_t * Imc_ManInitial( Gia_Man_t * pGia, int fBackward, int fRetain )
 {
     int nRegs = Gia_ManRegNum(pGia);
     Gia_Man_t * p = Gia_ManStart( 2 * nRegs + 10 );
     Gia_Obj_t * pObj;
-    int i, Lit = 1;
+    int i, Lit;
     Gia_ManHashStart( p );
-    for ( i = 0; i < nRegs; i++ )
-    {
-        int Ci = Gia_ManAppendCi( p );
-        Lit = fBackward ? Ci : Gia_ManHashAnd(p, Lit, Abc_LitNot(Ci));
-    }
     if ( fBackward )
     {
+        for ( i = 0; i < nRegs; i++ )
+            Gia_ManAppendCi( p );
         Gia_ManConst0(pGia)->Value = 0;
         Gia_ManForEachPi( pGia, pObj, i )
             pObj->Value = 0;
@@ -316,6 +267,20 @@ static Gia_Man_t * Imc_ManInitial( Gia_Man_t * pGia, int fBackward )
         Gia_ManForEachAnd( pGia, pObj, i )
             pObj->Value = Gia_ManHashAnd( p, Gia_ObjFanin0Copy(pObj), Gia_ObjFanin1Copy(pObj) );
         Lit = Gia_ObjFanin0Copy( Gia_ManPo(pGia, 0) );
+    }
+    else if ( fRetain && nRegs <= 1024 )
+    {
+        Lit = 1;
+        for ( i = 0; i < nRegs; i++ )
+            Lit = Gia_ManHashAnd( p, Lit, Abc_LitNot(Gia_ManAppendCi(p)) );
+    }
+    else
+    {
+        Vec_Int_t * vLits = Vec_IntAlloc( nRegs );
+        for ( i = 0; i < nRegs; i++ )
+            Vec_IntPush( vLits, Abc_LitNot(Gia_ManAppendCi(p)) );
+        Lit = nRegs ? Gia_ManHashAndMulti( p, vLits ) : 1;
+        Vec_IntFree( vLits );
     }
     Gia_ManAppendCo( p, Lit );
     Gia_ManHashStop( p );
@@ -349,45 +314,6 @@ static int Imc_ManBadHasInputs( Gia_Man_t * pGia )
     Gia_ManForEachAnd( pGia, pObj, i )
         pObj->Value = Gia_ObjFanin0(pObj)->Value | Gia_ObjFanin1(pObj)->Value;
     return Gia_ObjFanin0(Gia_ManPo(pGia, 0))->Value != 0;
-}
-
-
-/**Function*************************************************************
-
-  Synopsis    [Combines frontiers by union, intersection, or difference.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static Gia_Man_t * Imc_ManCombine( Gia_Man_t * pFront, Gia_Man_t * pReached, int fDifference )
-{
-    Gia_Man_t * p = Gia_ManStart( Gia_ManObjNum(pFront) + (pReached ? Gia_ManObjNum(pReached) : 0) );
-    Gia_Man_t * pInputs[2] = { pFront, pReached }, * pResult;
-    Gia_Obj_t * pObj;
-    int i, k, Lits[2] = { 0, 0 };
-    Gia_ManHashStart( p );
-    Gia_ManForEachCi( pFront, pObj, i )
-        Gia_ManAppendCi( p );
-    for ( k = 0; k < 2 && pInputs[k]; k++ )
-    {
-        Gia_Man_t * pInput = pInputs[k];
-        Gia_ManConst0(pInput)->Value = 0;
-        Gia_ManForEachCi( pInput, pObj, i )
-            pObj->Value = Gia_Obj2Lit( p, Gia_ManCi(p, i) );
-        Gia_ManForEachAnd( pInput, pObj, i )
-            pObj->Value = Gia_ManHashAnd( p, Gia_ObjFanin0Copy(pObj), Gia_ObjFanin1Copy(pObj) );
-        Lits[k] = Gia_ObjFanin0Copy( Gia_ManCo(pInput, 0) );
-    }
-    Gia_ManAppendCo( p, fDifference == 2 ? Gia_ManHashAnd(p, Lits[0], Lits[1]) :
-        fDifference ? Gia_ManHashAnd(p, Lits[0], Abc_LitNot(Lits[1])) : Gia_ManHashOr(p, Lits[0], Lits[1]) );
-    Gia_ManHashStop( p );
-    pResult = Gia_ManCleanup( p );
-    Gia_ManStop( p );
-    return pResult;
 }
 
 // Keep the accumulated union hashed across images. Independent invariant
@@ -456,7 +382,7 @@ static int Imc_ManBudgetPrefix( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime Tim
     Bmc.nMemoryLimit = Memory;
     Result = Bmc_GiaPerform( pGia, &Bmc );
     if ( pPars->fVerbose )
-        Abc_Print( 1, "IMC2: witness probe checked %d frames in %.4f s.\n",
+        Abc_Print( 1, "IMC: witness probe checked %d frames in %.4f s.\n",
             Bmc.nFramesDone, (double)(Abc_Clock()-Start)/CLOCKS_PER_SEC );
     if ( Result == 0 && pGia->pCexSeq && Gia_ManVerifyCex(pGia, pGia->pCexSeq, 0) )
     {
@@ -467,9 +393,8 @@ static int Imc_ManBudgetPrefix( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime Tim
     return 0;
 }
 
-static void Imc_ManSearchClear( Imc_Search_t * pSearch );
 static int Imc_ManPerformCore( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart,
-    abctime TimeLimit, int iPredClass, Imc_Run_t * pRun, const Imc_Phase_t * pPhase );
+    abctime TimeLimit, Imc_Run_t * pRun, const Imc_Phase_t * pPhase );
 
 /**Function*************************************************************
 
@@ -499,7 +424,7 @@ static int Imc_ManTryFine( Imc_Man_t * p )
     if ( p->TimeStop && p->TimeStop < Stop ) Stop = p->TimeStop;
     if ( Imc_ManCheckStop(Stop) ) return -1;
     memset( &Run, 0, sizeof(Run) );
-    Imc_ManPhaseSet( &Phase, 0, 0, 0 );
+    Imc_ManPhaseSet( &Phase, 0, 0 );
     Phase.fFineRetry = 1;
     Phase.fDirect = 1;
     if ( p->nQueryConfLimit )
@@ -509,15 +434,14 @@ static int Imc_ManTryFine( Imc_Man_t * p )
         Phase.pnConflicts = &p->nConflicts;
     }
     Imc_ManSetDefaultParams( &Pars );
-    Pars.fBackward = Pars.fPortfolio = Pars.fSeqSweep = Pars.fAbstract = Pars.fSimulate = 0;
     Pars.fUseMiniSat = 1;
     Pars.fCheck = p->pPars->fCheck;
+    Pars.fCheckInvariant = p->pPars->fCheckInvariant;
     Pars.fSilent = p->pPars->fSilent;
     Pars.fVerbose = p->pPars->fVerbose;
     Pars.nFrameMax = p->pPars->nFrameMax;
-    Pars.nConfLimit = p->pPars->nConfLimit;
     if ( Pars.fVerbose ) Abc_Print( 1, "Fine retry after %.6f seconds.\n", (double)(Start - p->timeTotal) / CLOCKS_PER_SEC );
-    Result = Imc_ManPerformCore( p->pGia, &Pars, Start, Stop, 0, &Run, &Phase );
+    Result = Imc_ManPerformCore( p->pGia, &Pars, Start, Stop, &Run, &Phase );
     Imc_ManClearRun( &Run );
     if ( Result >= 0 ) p->pPars->iFrame = Pars.iFrame;
     if ( Pars.fVerbose ) Abc_Print( 1, "Fine retry result %d time %.6f.\n", Result, (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
@@ -546,10 +470,10 @@ static int Imc_ManResumeBackward( Imc_Search_t * pSearch )
     Imc_Run_t * pRun = pSearch->pBack;
     abctime Start = Abc_Clock(), Elapsed = Start - p->timeTotal;
     abctime Forward = Elapsed - pSearch->timeBack, Credit, Window;
-    Imc_Man_t * pBack = pRun && pRun->pSearch[1] ? &pRun->pSearch[1]->Man : NULL;
+    Imc_Man_t * pBack = pRun && pRun->pSearch ? &pRun->pSearch->Man : NULL;
     int Shift = pBack ? Abc_MaxInt(pBack->Ind.nTurnShift, pBack->Image.nTurnShift) : 0;
     int Result;
-    if ( pRun && pRun->pSearch[1] && pRun->pSearch[1]->fDone )
+    if ( pRun && pRun->pSearch && pRun->pSearch->fDone )
         return -1;
     if ( !pRun && !p->Image.fPending &&
          !(p->nBrief >= 3 && pSearch->nImages == 1) &&
@@ -571,23 +495,22 @@ static int Imc_ManResumeBackward( Imc_Search_t * pSearch )
     if ( !pRun )
         pRun = pSearch->pBack = ABC_CALLOC( Imc_Run_t, 1 );
     Imc_ManSetDefaultParams( &Pars );
-    Pars.fPortfolio = Pars.fSimulate = Pars.fSeqSweep = Pars.fAbstract = 0;
-    Pars.fBackward = Pars.fIncremental = 1;
+    Pars.fBackward = 1;
     Pars.fCheck = p->pPars->fCheck;
+    Pars.fCheckInvariant = p->pPars->fCheckInvariant;
     Pars.fVerbose = p->pPars->fVerbose;
     Pars.fSilent = p->pPars->fSilent;
     Pars.nFrameMax = p->pPars->nFrameMax;
-    Pars.nConfLimit = p->pPars->nConfLimit;
-    Imc_ManPhaseSet( &Phase, 128, p->nQueryConfLimit ? p->nQueryConfLimit : 1000000, 0 );
+    Imc_ManPhaseSet( &Phase, 128, p->nQueryConfLimit ? p->nQueryConfLimit : 1000000 );
     if ( p->nQueryConfLimit ) Phase.pnConflicts = &p->nConflicts;
     Phase.fResume = 1;
     Phase.TimeSliceStop = Start + Abc_MinWord( Credit, Window );
     if ( p->TimeStop && p->TimeStop < Phase.TimeSliceStop )
         Phase.TimeSliceStop = p->TimeStop;
-    Result = Imc_ManPerformCore( p->pGia, &Pars, p->timeTotal, p->TimeStop, 0, pRun, &Phase );
+    Result = Imc_ManPerformCore( p->pGia, &Pars, p->timeTotal, p->TimeStop, pRun, &Phase );
     pSearch->timeBack += Abc_Clock() - Start;
     if ( Pars.fVerbose )
-        Abc_Print( 1, "IMC2: backward turn at %d/%d, total %.6f s, elapsed %.6f s, result %d.\n",
+        Abc_Print( 1, "IMC: backward turn at %d/%d, total %.6f s, elapsed %.6f s, result %d.\n",
             pSearch->nFrames, pSearch->nImages, (double)pSearch->timeBack / CLOCKS_PER_SEC,
             (double)(Abc_Clock() - p->timeTotal) / CLOCKS_PER_SEC, Result );
     if ( Result >= 0 ) p->pPars->iFrame = Pars.iFrame;
@@ -632,8 +555,7 @@ static Gia_Man_t * Imc_ManChainImage( Imc_Search_t * pSearch, int * pStatus )
             p->nQueryConfLimit = 4096;
         p->TimeSliceStop = Abc_Clock() + ((abctime)CLOCKS_PER_SEC << p->Image.nTurnShift);
     }
-    pNext = Imc_ManImage( p, pSearch->pDelta ? pSearch->pDelta : pSearch->pFront,
-        pSearch->nFrames, pSearch->nImages == 0, pStatus );
+    pNext = Imc_ManImage( p, pSearch->nFrames, pSearch->nImages == 0, pStatus );
     if ( fSplit ) p->TimeSliceStop = 0;
     return pNext;
 }
@@ -649,7 +571,7 @@ static Gia_Man_t * Imc_ManChainImage( Imc_Search_t * pSearch, int * pStatus )
   SeeAlso     []
 
 ***********************************************************************/
-int Imc_ManSearchNextFrame( Imc_Search_t * pSearch )
+static int Imc_ManSearchNextFrame( Imc_Search_t * pSearch )
 {
     Imc_Par_t * pPars = &pSearch->Pars;
     int Frame = pSearch->nFrames, Step = Abc_MaxInt(1, pSearch->nImages);
@@ -659,9 +581,8 @@ int Imc_ManSearchNextFrame( Imc_Search_t * pSearch )
     {
         if ( !pSearch->fFineFrames ) Step = Frame;
         else if ( Frame >= 8 ) Step = Abc_MaxInt((Frame + 3) / 4, Abc_MinInt(Frame, Step));
-        else if ( pSearch->Man.iPredClass == 1 ) Step = Frame < 5 ? 1 : 8 - Frame;
     }
-    Frame += pPars->fGrowFrames ? Abc_MinInt(Frame, Step) : 1;
+    Frame += Abc_MinInt(Frame, Step);
     return pPars->nFrameMax ? Abc_MinInt(Frame, pPars->nFrameMax) : Frame;
 }
 
@@ -676,109 +597,10 @@ int Imc_ManSearchNextFrame( Imc_Search_t * pSearch )
   SeeAlso     []
 
 ***********************************************************************/
-int Imc_ManSearchGrowBudget( int Limit )
+static int Imc_ManSearchGrowBudget( int Limit )
 {
     if ( Limit <= 0 ) return 4096;
     return Limit >= INT_MAX / 2 ? INT_MAX : 2 * Limit;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks whether a retained search can continue within its frontier limit.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Imc_ManSearchCanContinue( Imc_Search_t * pSearch )
-{
-    return pSearch && !pSearch->fDone &&
-        (pSearch->Stage == 0 || (pSearch->pFront &&
-         (!pSearch->nFrontMax || Gia_ManAndNum(pSearch->pFront) <= pSearch->nFrontMax)));
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Selects a productive search with at least one turn in four for each direction.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Imc_ManScheduleNext( Imc_Sched_t * p, int First, int fDone0, int fDone1 )
-{
-    if ( fDone0 && fDone1 ) return -1;
-    if ( fDone0 || fDone1 ) return fDone0;
-    if ( p->Last < 0 ) return First;
-    if ( p->nConsecutive >= 3 ) return !p->Last;
-    if ( p->Scores[0] != p->Scores[1] ) return p->Scores[1] > p->Scores[0];
-    return !p->Last;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Scores completed depth growth and stable or shrinking image chains.]
-
-  Description [Conflict counts from different solvers are not comparable.
-  Scores measure structural progress without weighting query cost.
-  A pending query earns no progress credit, but receives a turn at least
-  every fourth selection and retains its growing conflict allowance.]
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-void Imc_ManScheduleUpdate( Imc_Sched_t * p, int Dir, Imc_Search_t * pSearch, int Frames, int Images, int Front )
-{
-    int Score = 0;
-    if ( pSearch && !pSearch->fDone )
-    {
-        if ( pSearch->nFrames > Frames ) Score = 2;
-        else if ( pSearch->nImages > Images )
-        {
-            int Size = pSearch->pFront ? Gia_ManAndNum(pSearch->pFront) : 0;
-            Score = Front > 0 && Size < Front ? 3 : Front > 0 && (word)Size * 4 <= (word)Front * 5 ? 2 : 1;
-        }
-    }
-    p->Scores[Dir] = Score;
-    p->nConsecutive = Dir == p->Last ? p->nConsecutive + 1 : 1;
-    p->Last = Dir;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks that retained search state matches the circuit and engine options.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Imc_ManSearchCompatible( Imc_Search_t * pSearch, Gia_Man_t * pGia, Imc_Par_t * b )
-{
-    Imc_Par_t * a = &pSearch->Pars;
-    return pSearch->Man.pGia == pGia &&
-        a->fUseMiniSat == b->fUseMiniSat && a->fBackward == b->fBackward &&
-        a->fDual == b->fDual && a->fInductive == b->fInductive &&
-        a->fPudlak == b->fPudlak && a->fUseDelta == b->fUseDelta &&
-        a->fGrowFrames == b->fGrowFrames && a->fSweep == b->fSweep &&
-        a->fAutoItp == b->fAutoItp && a->fCompose == b->fCompose &&
-        a->fPreprocess == b->fPreprocess && a->fIncremental == b->fIncremental &&
-        a->fResetPrefix == b->fResetPrefix && a->fMinimize == b->fMinimize &&
-        a->fWeaken == b->fWeaken && a->fPredicates == b->fPredicates &&
-        a->fAbstract == b->fAbstract && a->fCheck == b->fCheck &&
-        a->fPortfolio == b->fPortfolio && a->nBddMax == b->nBddMax &&
-        a->nFrameMax == b->nFrameMax && a->nConfLimit == b->nConfLimit &&
-        a->nTimeOut == b->nTimeOut;
 }
 
 /**Function*************************************************************
@@ -796,7 +618,7 @@ static void Imc_ManRetryTarget( Imc_Search_t * pSearch, int fShift )
 {
     Imc_Man_t * p = &pSearch->Man;
     if ( p->pPars->fVerbose )
-        Abc_Print( 1, "IMC2: %s restart at depth %d, image %d, size %d.\n",
+        Abc_Print( 1, "IMC: %s restart at depth %d, image %d, size %d.\n",
             fShift ? "last-frame" : "aggregate", pSearch->nFrames, pSearch->nImages,
             pSearch->pFront ? Gia_ManAndNum(pSearch->pFront) : 0 );
     Imc_ManImageStop( p );
@@ -818,7 +640,7 @@ static void Imc_ManRetryTarget( Imc_Search_t * pSearch, int fShift )
 
   Description [Forward frontiers overapproximate successors of Init;
   backward frontiers overapproximate predecessors of Bad. Their union
-  closes either by containment or by a transition-based induction check.
+  closes by containment.
   A satisfiable image query is a real CEX only for the starting frontier;
   otherwise the bounded part is extended and interpolation restarts.]
 
@@ -830,11 +652,12 @@ static void Imc_ManRetryTarget( Imc_Search_t * pSearch, int fShift )
 // Suspend only between complete encoding operations, or inside a SAT query
 // whose exact assumptions and proof stream are retained. No local wall clock
 // discards an unfinished image chain in this cooperative search.
-int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
+static int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
 {
     Imc_Man_t * p = &pSearch->Man;
     Imc_Par_t * pPars = p->pPars;
     Gia_Man_t * pNext;
+    int fCheckInvariant = pPars->fCheck || pPars->fCheckInvariant;
     int Status, NextFrame, Queries = 0, Result = -1;
     word ConfStart = p->nConflicts;
     if ( pSearch->fDone ) return -1;
@@ -862,13 +685,7 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
             Imc_ManIndStart( p );
             Gia_ManStopP( &pSearch->pReached );
             Gia_ManStopP( &pSearch->pFront );
-            pSearch->pFront = Imc_ManInitial( p->pGia, pPars->fBackward );
-            if ( p->pInvariant )
-            {
-                pNext = Imc_ManCombine( pSearch->pFront, p->pInvariant, 2 );
-                Gia_ManStop( pSearch->pFront );
-                pSearch->pFront = pNext;
-            }
+            pSearch->pFront = Imc_ManInitial( p->pGia, pPars->fBackward, pPars->fUseMiniSat && !p->fDirect );
             pSearch->nImages = 0;
             pSearch->Stage = 1;
         }
@@ -877,28 +694,16 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
             if ( !p->fIndPending ) Imc_ManSetFront( p, pSearch->pFront );
             Status = Imc_ManIndCheck( p );
             Queries++;
-            pSearch->nSteps++;
             if ( Status == l_Undef )
             {
                 if ( p->fIndPending ) return -1;
                 break;
             }
-            if ( pPars->fUseDelta && pSearch->pReached && Status != l_False )
-            {
-                pSearch->pDelta = Imc_ManCombine( pSearch->pFront, pSearch->pReached, 1 );
-                Imc_ManSetFront( p, pSearch->pDelta );
-            }
-            if ( pPars->fUseDelta )
-            {
-                pNext = Imc_ManCombine( pSearch->pFront, pSearch->pReached, 0 );
-                Gia_ManStopP( &pSearch->pReached );
-                pSearch->pReached = pNext;
-            }
-            else if ( pPars->fCheck || pPars->fAbstract || p->fShift )
+            if ( fCheckInvariant || p->fShift )
                 pSearch->pReached = Imc_ManAccumulate( pSearch->pReached, pSearch->pFront, &pSearch->iReached );
             if ( Status == l_False )
             {
-                if ( pSearch->pReached && !pPars->fUseDelta )
+                if ( pSearch->pReached )
                 {
                     Gia_ManAppendCo( pSearch->pReached, pSearch->iReached );
                     Gia_ManHashStop( pSearch->pReached );
@@ -906,15 +711,7 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
                     Gia_ManStop( pSearch->pReached );
                     pSearch->pReached = pNext;
                 }
-                if ( p->pInvariant && pPars->fBackward )
-                {
-                    pNext = Imc_ManCombine( p->pInvariant, pSearch->pReached, 1 );
-                    pPars->fBackward = 0;
-                    Result = Imc_ManCheckInvariant( p, pNext ) ? 1 : -1;
-                    pPars->fBackward = 1;
-                    Gia_ManStop( pNext );
-                }
-                else if ( p->fShift )
+                if ( p->fShift )
                 {
                     if ( !Imc_ManCheckShift(p, pSearch->pReached, pSearch->nFrames) )
                     {
@@ -924,20 +721,15 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
                     Result = 1;
                 }
                 else
-                    Result = (!pPars->fCheck && !pPars->fAbstract) || Imc_ManCheckInvariant(p, pSearch->pReached) ? 1 : -1;
+                    Result = !fCheckInvariant || Imc_ManCheckInvariant(p, pSearch->pReached) ? 1 : -1;
                 break;
-            }
-            if ( pSearch->nImages && pSearch->nFrontMax && Gia_ManAndNum(pSearch->pFront) > pSearch->nFrontMax )
-            {
-                pSearch->Stage = 2;
-                return -1;
             }
             pSearch->Stage = 2;
             continue;
         }
         if ( p->fAdaptive && !p->fShift && !p->fTriedStep && pSearch->nImages >= 1 &&
              pSearch->nFrames >= 2 && pSearch->nFrames <= 4 &&
-             !p->pInvariant && !p->pPred && !pPars->fBackward )
+             !pPars->fBackward )
         {
             int k = pSearch->nFrames, Count = pSearch->nImages;
             if ( (k == 2 && Count == 4) || p->Image.fPending )
@@ -957,7 +749,7 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
                         K.fVerbose = pPars->fVerbose;
                         if ( Cec_GiaKind(p->pGia, &K) != 1 ) Result = -1;
                         if ( pPars->fVerbose )
-                            Abc_Print( 1, "IMC2: independent step and base check = %d.\n", Result );
+                            Abc_Print( 1, "IMC: independent step and base check = %d.\n", Result );
                     }
                     break;
                 }
@@ -983,12 +775,6 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
                 if ( p->nConflicts - ConfStart >= (word)nConflicts ) return -1;
                 p->nQueryConfLimit = nConflicts - (int)(p->nConflicts - ConfStart);
             }
-        }
-        if ( pSearch->fCostProbe && pSearch->nImages )
-        {
-            word Limit = 4 * p->nConflicts;
-            int Cap = (int)Abc_MinWord(100000, Abc_MaxWord(512, Limit));
-            if ( !p->nQueryConfLimit || Cap < p->nQueryConfLimit ) p->nQueryConfLimit = Cap;
         }
         {
             word Before = p->nConflicts;
@@ -1019,20 +805,10 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
             }
         }
         Queries++;
-        pSearch->nSteps++;
         if ( Status == l_Undef && p->Image.fPending )
         {
             if ( p->fAdaptive ) continue;
             return -1;
-        }
-        Gia_ManStopP( &pSearch->pDelta );
-        if ( pNext && pSearch->vHintCubes )
-            Imc_ManCollectHintCubes(pNext, pSearch->vHintCubes);
-        if ( pNext && p->pInvariant )
-        {
-            Gia_Man_t * pTemp = Imc_ManCombine( pNext, p->pInvariant, 2 );
-            Gia_ManStop( pNext );
-            pNext = pTemp;
         }
         if ( pPars->fVerbose )
         {
@@ -1042,13 +818,7 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
         Gia_ManStopP( &pSearch->pFront );
         pSearch->pFront = pNext;
         if ( Status == l_Undef )
-        {
-            if ( !p->fRefined ) break;
-            p->fRefined = 0;
-            pSearch->nFrames = 1;
-            pSearch->Stage = 0;
-            continue;
-        }
+            break;
         if ( Status == l_True )
         {
             if ( pSearch->nImages == 0 )
@@ -1093,7 +863,7 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
         }
         if ( (word)Gia_ManAndNum(pNext) >= 3 * (word)Gia_ManAndNum(p->pGia) &&
              !p->fShift && p->fProbed && !p->fAggregate && pSearch->nFrames >= 4 && pSearch->nFrames <= 8 &&
-             Gia_ManAndNum(pNext) >= 8192 && !p->pInvariant )
+             Gia_ManAndNum(pNext) >= 8192 )
             Imc_ManRetryTarget( pSearch, Gia_ManAndNum(p->pGia) <= 32768 );
     }
     pSearch->fDone = 1;
@@ -1102,7 +872,6 @@ int Imc_ManSearchRun( Imc_Search_t * pSearch, int nQueries, int nConflicts )
 }
 
 // Keep only the terminal result and diagnostic counters until the run ends.
-// The transition objects are borrowed from the run and are released there.
 /**Function*************************************************************
 
   Synopsis    [Releases the heavy state owned by a retained search.]
@@ -1123,19 +892,15 @@ static void Imc_ManSearchClear( Imc_Search_t * pSearch )
         ABC_FREE( pSearch->pBack );
     }
     Imc_ManUnrollStop( p );
-    Gia_ManStopP( &pSearch->pDelta );
     Vec_IntFreeP( &p->vSuffixClauses );
     Vec_IntFreeP( &p->vSuffixMap );
     Gia_ManStopP( &pSearch->pReached );
     Gia_ManStopP( &pSearch->pFront );
-    Gia_ManStopP( &p->pPred );
-    Gia_ManStopP( &p->pInvariant );
     Imc_ManImageStop( p );
     if ( p->Ind.pSat )
         sat_solver_delete( p->Ind.pSat );
     p->Ind.pSat = NULL;
     p->fIndPending = 0;
-    Vec_StrFreeP( &p->Ind.vLoaded );
     Vec_IntFreeP( &p->vMapB );
     Vec_IntFreeP( &p->vFrontVars );
     Vec_IntFreeP( &p->vFrontUsed );
@@ -1153,30 +918,22 @@ static void Imc_ManSearchClear( Imc_Search_t * pSearch )
     if ( p->pCnfB )
         Cnf_DataFree( p->pCnfB );
     p->pCnfB = NULL;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Releases a retained search and its manager.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-void Imc_ManSearchStop( Imc_Search_t * pSearch )
-{
-    Imc_ManSearchClear( pSearch );
-    ABC_FREE( pSearch );
+    if ( p->pCnf ) Cnf_DataFree( p->pCnf );
+    p->pCnf = NULL;
+    if ( p->pAig ) Aig_ManStop( p->pAig );
+    p->pAig = NULL;
+    Vec_IntFreeP( &p->vCnfStart );
+    Vec_IntFreeP( &p->vCnfCount );
+    Vec_IntFreeP( &p->vPis );
+    Vec_IntFreeP( &p->vRos );
+    Vec_IntFreeP( &p->vRis );
 }
 
 // Initialize a search once. Return 2 when its image loop is ready, or a
-// terminal result from initial-state checking and predicate induction.
+// terminal result from initial-state checking.
 /**Function*************************************************************
 
-  Synopsis    [Prepares a search and handles initial-state and predicate checks.]
+  Synopsis    [Prepares a search and handles initial-state checks.]
 
   Description []
 
@@ -1186,41 +943,25 @@ void Imc_ManSearchStop( Imc_Search_t * pSearch )
 
 ***********************************************************************/
 static int Imc_ManSearchStart( Imc_Search_t * pSearch, Gia_Man_t * pGia, Imc_Par_t * pPars,
-    abctime TimeStart, abctime TimeLimit, int iPredClass, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
+    abctime TimeStart, abctime TimeLimit, const Imc_Phase_t * pPhase )
 {
     Imc_Man_t * p = &pSearch->Man;
-    Imc_Trans_t * pTrans = &pRun->Trans[pGia == pRun->pDelayed];
     int Status, Result = -1;
-    abctime TimeSetup = Abc_Clock(), TimeHoud = 0;
-    pSearch->vHintCubes = pPhase->vHintCubes;
+    abctime TimeSetup = Abc_Clock();
     pSearch->nSliceConflicts = 4096;
     pSearch->Pars = *pPars;
     pPars = &pSearch->Pars;
-    pSearch->nFrames = pPhase->fResume ? Abc_MaxInt(1, pRun->nResumeFrames[pPars->fBackward]) : 1;
-    // Reset prefixes cover every shorter trace. Input-heavy transitions
-    // benefit from amortizing their encoding over a larger first bound.
-    if ( pPars->fPortfolio && !pPhase->fResume && pPars->fUseMiniSat && pPars->fBackward &&
-         pPars->fResetPrefix && !pPars->fAbstract && !iPredClass && Gia_ManAndNum(pGia) >= 16384 &&
-         (word)Gia_ManPiNum(pGia) > 4 * (word)Gia_ManRegNum(pGia) )
-        pSearch->nFrames = pPars->nFrameMax ? Abc_MinInt(8, pPars->nFrameMax) : 8;
-    // A spurious trace supplies the useful extension length in every
-    // class. Above depth eight, keep both the image count and the minimum
-    // quarter-depth step; large image chains can still double the bound.
-    pSearch->fFineFrames = pPars->fPortfolio && !pPars->fBackward;
-    pSearch->nFrontMax = pPhase->nFrontMax;
-    pSearch->fCostProbe = pPhase->fCostProbe;
+    pSearch->nFrames = 1;
     p->pGia = pGia;
-    // Chunked mapping pays off for larger transitions and recorded state.
+    // Chunked mapping pays off for larger transitions.
     // Compact unrollings retain whole-cone mapping across depth changes.
-    p->fExtendUnroll = iPredClass != 0 || Gia_ManAndNum(pGia) >= 16384;
+    p->fExtendUnroll = Gia_ManAndNum(pGia) >= 16384;
     p->pPars = pPars;
-    p->iPredClass = iPredClass;
     p->timeTotal = TimeStart;
     p->TimeStop = pPars->nTimeOut ? p->timeTotal + (abctime)pPars->nTimeOut * CLOCKS_PER_SEC : 0;
     if ( TimeLimit && (!p->TimeStop || TimeLimit < p->TimeStop) )
         p->TimeStop = TimeLimit;
     pPars->iFrame = -1;
-    pRun->fAbstractUsed = 0;
     Abc_CexFreeP( &pGia->pCexSeq );
     if ( Gia_ManPoNum(pGia) != 1 || pGia->nConstrs )
     {
@@ -1228,51 +969,16 @@ static int Imc_ManSearchStart( Imc_Search_t * pSearch, Gia_Man_t * pGia, Imc_Par
         return Result;
     }
     if ( pPars->fVerbose )
-        Abc_Print( 1, "IMC: Engine = %s %s, abstraction = %d, predicate class = %d.\n",
-            pPars->fBackward ? "backward" : "forward", pPars->fUseMiniSat ? "MiniSat" : "CaDiCaL",
-            pPars->fAbstract, iPredClass );
+        Abc_Print( 1, "IMC: Engine = %s %s.\n",
+            pPars->fBackward ? "backward" : "forward", pPars->fUseMiniSat ? "MiniSat" : "CaDiCaL" );
     p->fDirect = pPhase->fDirect;
     p->fAdaptive = pPhase->fDirect && !pPhase->fFineRetry;
-    if ( pPhase->fFineRetry ) pSearch->fFineFrames = 1;
-    Imc_ManPrepareTrans( pTrans, pGia, p->fAdaptive );
-    // Phase managers borrow immutable transition data from the run cache.
-    p->pAig = pTrans->pAig;
-    p->pCnf = pTrans->pCnf;
-    p->vCnfStart = pTrans->vStart;
-    p->vCnfCount = pTrans->vCount;
-    p->vPis = pTrans->vPis;
-    p->vRos = pTrans->vRos;
-    p->vRis = pTrans->vRis;
-    p->iBad = pTrans->iBad;
-    if ( pPars->fPredicates || pPars->fAbstract )
-    {
-        p->pPred = Imc_ManFindPredicates( pGia, p->TimeStop, pPars->fAbstract, iPredClass, pRun->fPredAfterInit );
-        if ( pPars->fVerbose && p->pPred )
-            Abc_Print( 1, "IMC: Exposing %d shared state predicates.\n", Gia_ManCoNum(p->pPred) );
-        pRun->fAbstractUsed = pPars->fAbstract && (!pPars->fBackward || pPars->fResetPrefix) && p->pPred != NULL;
-        // Linear templates are useful with a compact word vocabulary.
-        // End this abstraction phase when its vocabulary is too large.
-        if ( pPars->fAbstract && p->pPred && Gia_ManCoNum(p->pPred) > 256 && iPredClass == 2 )
-            return Result;
-        // Account for transition cost as well as vocabulary size. The full
-        // abstraction phase can still use an expensive predicate set.
-        if ( pPhase->fHoudOnly && p->pPred &&
-             (word)Abc_MaxInt(1, Gia_ManAndNum(pGia)) * Gia_ManCoNum(p->pPred) > (1u << 20) )
-            return Result;
-    }
-    if ( pPhase->fLimitAbstract && pRun->fAbstractUsed && p->TimeStop )
-    {
-        abctime Now = Abc_Clock();
-        abctime Remaining = p->TimeStop > Now ? p->TimeStop - Now : 0;
-        p->TimeStop = Now + (Remaining / 2 < 30 * (abctime)CLOCKS_PER_SEC ? Remaining / 2 : 30 * (abctime)CLOCKS_PER_SEC);
-        if ( pPars->fVerbose )
-            Abc_Print( 1, "IMC: Abstract slice budget = %.6f s.\n", (double)(p->TimeStop - Now) / CLOCKS_PER_SEC );
-    }
+    pSearch->fFineFrames = pPhase->fFineRetry;
+    Imc_ManPrepareTrans( p, pGia, p->fAdaptive );
     TimeSetup = Abc_Clock() - TimeSetup;
     if ( pPars->fVerbose )
-        Abc_Print( 1, "IMC: Setup wall = %.6f s; abstract interface = %d.\n", (double)TimeSetup / CLOCKS_PER_SEC, pRun->fAbstractUsed );
-    Status = pTrans->fInitialUnsat ? l_False : Imc_ManCheckInitial( p );
-    pTrans->fInitialUnsat = Status == l_False;
+        Abc_Print( 1, "IMC: Setup wall = %.6f s.\n", (double)TimeSetup / CLOCKS_PER_SEC );
+    Status = Imc_ManCheckInitial( p );
     if ( Status == l_True )
     {
         pPars->iFrame = 0;
@@ -1287,40 +993,6 @@ static int Imc_ManSearchStart( Imc_Search_t * pSearch, Gia_Man_t * pGia, Imc_Par
         Result = 1;
         return Result;
     }
-    // Full predicate induction also needs a structural work gate. A large
-    // transition can spend its entire search allowance on cheap conflicts
-    // without producing a restriction strong enough to prove safety.
-    if ( pPars->fAbstract && p->pPred && (!pPars->fPortfolio ||
-         (word)Gia_ManAndNum(pGia) * Gia_ManCoNum(p->pPred) <= (1u << 22)) )
-    {
-        int fSafe = 0;
-        Gia_Man_t * pInvariant;
-        TimeHoud = Abc_Clock();
-        p->nHouConfMax = !pPhase->fHoudOnly && !pPhase->nProbeQueries ? 0 :
-            (word)Gia_ManAndNum(pGia) * Gia_ManCoNum(p->pPred) <= (1u << 20) ? 100000 : 32768;
-        pInvariant = Imc_ManPredicateInvariant( p, &fSafe );
-        TimeHoud = Abc_Clock() - TimeHoud;
-        if ( pPars->fVerbose )
-            Abc_Print( 1, "IMC: Houdini wall = %.6f s; safe = %d.\n", (double)TimeHoud / CLOCKS_PER_SEC, fSafe );
-        if ( pInvariant )
-        {
-            int fBackward = pPars->fBackward;
-            pPars->fBackward = 0;
-            if ( fSafe )
-                Result = Imc_ManCheckInvariant( p, pInvariant ) ? 1 : -1;
-            else if ( Imc_ManCheckInductive(p, pInvariant) )
-            {
-                p->pInvariant = pInvariant;
-                pInvariant = NULL;
-            }
-            pPars->fBackward = fBackward;
-            Gia_ManStopP( &pInvariant );
-            if ( Result == 1 )
-                return Result;
-        }
-    }
-    if ( pPhase->fHoudOnly )
-        return Result;
     return 2;
 }
 
@@ -1336,46 +1008,30 @@ static int Imc_ManSearchStart( Imc_Search_t * pSearch, Gia_Man_t * pGia, Imc_Par
 
 ***********************************************************************/
 static int Imc_ManPerformInt( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart,
-    abctime TimeLimit, int iPredClass, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
+    abctime TimeLimit, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
 {
-    Imc_Search_t * pSearch = pPhase->fResume ? pRun->pSearch[pPars->fBackward] : NULL;
+    Imc_Search_t * pSearch = pRun->pSearch;
     Imc_Par_t * pReport = pPars;
     Imc_Man_t * p;
     int Result = 2, fSearched = 0, nSliceQueries = 4;
-    if ( pSearch && !Imc_ManSearchCompatible(pSearch, pGia, pPars) )
-    {
-        if ( pPars->fVerbose )
-            Abc_Print( 1, "IMC: Restarting retained search after source or settings changed.\n" );
-        Imc_ManSearchStop( pSearch );
-        pRun->pSearch[pPars->fBackward] = pSearch = NULL;
-    }
     if ( pSearch == NULL )
     {
-        pSearch = ABC_CALLOC( Imc_Search_t, 1 );
-        Result = Imc_ManSearchStart(pSearch, pGia, pPars, TimeStart, TimeLimit, iPredClass, pRun, pPhase);
+        pRun->pSearch = pSearch = ABC_CALLOC( Imc_Search_t, 1 );
+        Result = Imc_ManSearchStart(pSearch, pGia, pPars, TimeStart, TimeLimit, pPhase);
     }
     else if ( pPars->fVerbose )
         Abc_Print( 1, "IMC: Resuming %s at depth %d, image %d, stage %d.\n",
             pPars->fBackward ? "backward" : "forward", pSearch->nFrames, pSearch->nImages, pSearch->Stage );
     p = &pSearch->Man;
     pPars = &pSearch->Pars;
-    pSearch->nFrontMax = pPhase->nFrontMax;
-    pSearch->fCostProbe = pPhase->fCostProbe;
     pPars->fVerbose = pReport->fVerbose;
     p->TimeSliceStop = pPhase->TimeSliceStop;
     if ( Result == 2 )
     {
         word Before = p->nConflicts;
         fSearched = 1;
-        // Forward word/state searches often have many inexpensive images.
-        // Their conflict budget still bounds each turn while allowing several
-        // such images before handing control to the other direction.
-        // A tail has no frontier cutoff, but a large class-0 image must
-        // still yield after a short batch. Use the forward probe's
-        // structural work gate instead of treating an unlimited search
-        // as permission to run a long batch of expensive image queries.
-        if ( !pPars->fBackward && (iPredClass || (pSearch->nImages >= 8 &&
-             pSearch->pFront && Gia_ManAndNum(pSearch->pFront) <= Imc_ManFrontierWorkLimit(pGia))) )
+        if ( !pPars->fBackward && pSearch->nImages >= 8 &&
+             pSearch->pFront && Gia_ManAndNum(pSearch->pFront) <= Imc_ManFrontierWorkLimit(pGia) )
             nSliceQueries = 16;
         Result = Imc_ManSearchRun( pSearch, pPhase->nProbeQueries ? pPhase->nProbeQueries :
             pPhase->fResume ? nSliceQueries : 0,
@@ -1383,8 +1039,6 @@ static int Imc_ManPerformInt( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeS
         if ( pPhase->pnConflicts )
             *pPhase->pnConflicts += p->nConflicts - Before;
     }
-    if ( !pPars->fAbstract && !pPars->fPredicates )
-        pRun->nResumeFrames[pPars->fBackward] = Abc_MaxInt(pRun->nResumeFrames[pPars->fBackward], pSearch->nFrames);
     pReport->iFrame = pPars->iFrame;
     if ( pPars->fVerbose )
     {
@@ -1405,10 +1059,7 @@ static int Imc_ManPerformInt( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeS
         if ( !fPending ) pSearch->nSliceConflicts = 4096;
         else if ( !pPhase->nProbeQueries )
             pSearch->nSliceConflicts = Imc_ManSearchGrowBudget( pSearch->nSliceConflicts );
-        pRun->pSearch[pPars->fBackward] = pSearch;
     }
-    else
-        Imc_ManSearchStop( pSearch );
     return Result;
 }
 
@@ -1425,7 +1076,7 @@ static int Imc_ManPerformInt( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeS
   SeeAlso     []
 
 ***********************************************************************/
-static int Imc_ManPerformCoreRun( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime TimeLimit, int iPredClass, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
+static int Imc_ManPerformCoreRun( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime TimeLimit, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
 {
     Gia_Man_t * pNew;
     Gia_Obj_t * pObj;
@@ -1435,17 +1086,10 @@ static int Imc_ManPerformCoreRun( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime T
     pPars->iFrame = -1;
     if ( Imc_ManCheckStop(TimeLimit) )
         return -1;
-    if ( pRun->pSource != pGia )
-    {
-        Imc_ManClearRun( pRun );
-        pRun->pSource = pGia;
-        pRun->fBadInputs = Gia_ManPoNum(pGia) == 1 && Imc_ManBadHasInputs(pGia);
-    }
-    if ( !pPars->fBackward || Gia_ManPoNum(pGia) != 1 || pGia->nConstrs )
-        return Imc_ManPerformInt( pGia, pPars, TimeStart, TimeLimit, iPredClass, pRun, pPhase );
+    if ( !pRun->pSearch && pPars->fBackward )
+        pRun->fBadInputs = Imc_ManBadHasInputs( pGia );
     if ( !pRun->fBadInputs )
-        return Imc_ManPerformInt( pGia, pPars, TimeStart, TimeLimit, iPredClass, pRun, pPhase );
-    Abc_CexFreeP( &pGia->pCexSeq );
+        return Imc_ManPerformInt( pGia, pPars, TimeStart, TimeLimit, pRun, pPhase );
     pNew = pRun->pDelayed;
     if ( pNew == NULL )
     {
@@ -1463,7 +1107,7 @@ static int Imc_ManPerformCoreRun( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime T
         Gia_ManSetRegNum( pNew, Gia_ManRegNum(pGia) + 1 );
         pRun->pDelayed = pNew;
     }
-    Result = Imc_ManPerformInt( pNew, pPars, TimeStart, TimeLimit, iPredClass, pRun, pPhase );
+    Result = Imc_ManPerformInt( pNew, pPars, TimeStart, TimeLimit, pRun, pPhase );
     if ( Result == 0 )
     {
         assert( pNew->pCexSeq && pNew->pCexSeq->iFrame > 0 );
@@ -1500,460 +1144,11 @@ static int Imc_ManPerformCoreRun( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime T
   SeeAlso     []
 
 ***********************************************************************/
-static int Imc_ManPerformCore( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime TimeLimit, int iPredClass, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
+static int Imc_ManPerformCore( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime TimeLimit, Imc_Run_t * pRun, const Imc_Phase_t * pPhase )
 {
     int iFrame = pPars->iFrame;
-    int Result = Imc_ManPerformCoreRun( pGia, pPars, TimeStart, TimeLimit, iPredClass, pRun, pPhase );
+    int Result = Imc_ManPerformCoreRun( pGia, pPars, TimeStart, TimeLimit, pRun, pPhase );
     pPars->iFrame = Abc_MaxInt( iFrame, pPars->iFrame );
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Reports phase timing and records the phase that solved the property.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static int Imc_ManPhaseReport( Imc_Par_t * pPars, Imc_Run_t * pRun, const char * pName, abctime Start, int Result )
-{
-    if ( pPars->fVerbose )
-        Abc_Print( 1, "IMC: Phase %s wall = %.6f s; result = %d.\n", pName, (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC, Result );
-    if ( Result >= 0 )
-        pRun->pSolvedPhase = pName;
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs and reports one named interpolation phase.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static int Imc_ManPhaseCore( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime TimeLimit, int iPredClass, Imc_Run_t * pRun, const Imc_Phase_t * pPhase, const char * pName )
-{
-    abctime Start = Abc_Clock();
-    int Result;
-    if ( pPars->fVerbose )
-        Abc_Print( 1, "IMC: Beginning phase %s.\n", pName );
-    Result = Imc_ManPerformCore( pGia, pPars, TimeStart, TimeLimit, iPredClass, pRun, pPhase );
-    return Imc_ManPhaseReport( pPars, pRun, pName, Start, Result );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs guided simulation using the cached transition encoding.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static int Imc_ManRunWalk( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, Imc_Run_t * pRun, abctime Budget )
-{
-    if ( pRun->pSource != pGia )
-    {
-        Imc_ManClearRun( pRun );
-        pRun->pSource = pGia;
-        pRun->fBadInputs = Imc_ManBadHasInputs( pGia );
-    }
-    Imc_ManPrepareTrans( &pRun->Trans[0], pGia, 0 );
-    {
-        abctime Start = Abc_Clock();
-        int Result = Imc_ManWalkCached( pGia, pPars, TimeStart, Budget, pRun->Trans[0].pAig, pRun->Trans[0].pCnf );
-        Imc_ManPhaseReport( pPars, pRun, "walk", Start, Result ? 0 : -1 );
-        return Result;
-    }
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Passes clauses from a bounded forward search to a concrete PDR run.]
-
-  Description [The forward interpolants may describe only a bounded
-  prefix. PDR therefore treats their clauses as candidates. Both engines
-  use the same register interface, deadline and cancellation request.]
-
-***********************************************************************/
-static int Imc_ManRunHintPdr( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime Start,
-    abctime Stop, int iPredClass, Imc_Run_t * pRun )
-{
-    Imc_Par_t Probe = *pPars;
-    Imc_Phase_t Phase;
-    Vec_Wec_t * vCubes = Vec_WecAlloc(100);
-    abctime ProbeTime = (Stop - Start) / 8;
-    int Result, Frame = -1;
-    if ( ProbeTime > 12 * (abctime)CLOCKS_PER_SEC )
-        ProbeTime = 12 * (abctime)CLOCKS_PER_SEC;
-    Probe.fAbstract = Probe.fPredicates = Probe.fBackward = 0;
-    Probe.fUseMiniSat = 1;
-    Probe.fInductive = iPredClass == 1;
-    Imc_ManPhaseSet(&Phase, 0, 0, 0);
-    Phase.vHintCubes = vCubes;
-    Result = Imc_ManPhaseCore(pGia, &Probe, Start, Start + ProbeTime, iPredClass, pRun, &Phase, "hint-forward");
-    pPars->iFrame = Abc_MaxInt(pPars->iFrame, Probe.iFrame);
-    if ( Result < 0 && !Imc_ManCheckStop(Stop) )
-    {
-        abctime PdrStart = Abc_Clock();
-        Aig_Man_t * pAig = Gia_ManToAigSimple(pGia);
-        if ( pPars->fPdrFrames )
-            Result = Imc_ManSolvePdrFrames(pAig, vCubes, Stop, &Frame, pPars);
-        else
-            Result = Pdr2_ManSolveHints(pAig, vCubes, Stop, Imc_ManStopId, &Frame, pPars->fVerbose);
-        if ( Result == 0 && pAig->pSeqModel && Gia_ManVerifyCex(pGia, pAig->pSeqModel, 0) )
-        {
-            Abc_CexFreeP(&pGia->pCexSeq);
-            pGia->pCexSeq = pAig->pSeqModel;
-            pAig->pSeqModel = NULL;
-            pPars->iFrame = pGia->pCexSeq->iFrame;
-        }
-        else
-        {
-            if ( Result == 0 ) Result = -1;
-            pPars->iFrame = Abc_MaxInt(pPars->iFrame, Frame);
-        }
-        Aig_ManStop(pAig);
-        Imc_ManPhaseReport(pPars, pRun, "pdr-after-interpolation", PdrStart, Result);
-    }
-    Vec_WecFree(vCubes);
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Schedules simulation, preprocessing, and retained interpolation searches.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static int Imc_ManPerformRun( Gia_Man_t * pGia, Imc_Par_t * pPars, Imc_Run_t * pRun )
-{
-    abctime TimeStart = Abc_Clock(), PhaseStart;
-    abctime TimeStop = pPars->nTimeOut ? TimeStart + (abctime)pPars->nTimeOut * CLOCKS_PER_SEC : 0;
-    abctime ForwardStop = (pPars->fForwardFirst || pPars->fShortProbe || pPars->fPdrHints || pPars->fPdrFrames) && TimeStop ?
-        TimeStart + (TimeStop - TimeStart) * 2 / 3 : 0;
-    Gia_Man_t * pNew = NULL, * pWork = pGia;
-    Imc_Par_t Probe = *pPars;
-    Imc_Phase_t Phase;
-    Imc_Sched_t Schedule = { {0, 0}, -1, 0 };
-    int iPredClass = 0, i, Round, Result = -1;
-    int fWalk = pPars->fPortfolio && pPars->fSimulate && Gia_ManPiNum(pGia) > Gia_ManRegNum(pGia) && Gia_ManRegNum(pGia);
-    Imc_ManPhaseSet(&Phase, 0, 0, 0);
-    Abc_CexFreeP( &pGia->pCexSeq );
-    pPars->iFrame = -1;
-    if ( Gia_ManXorNum(pGia) || Gia_ManMuxNum(pGia) || Gia_ManBufNum(pGia) )
-    {
-        Abc_Print( -1, "IMC requires an AND-inverter graph without explicit XOR, MUX, or buffer nodes.\n" );
-        return -1;
-    }
-    if ( Gia_ManPoNum(pGia) != 1 || pGia->nConstrs )
-        return Imc_ManPhaseCore( pGia, pPars, TimeStart, 0, iPredClass, pRun, &Phase, "direct" );
-    if ( pPars->fAbstract || pPars->fPredicates )
-        iPredClass = Imc_ManPredicateClass( pGia, &pRun->fPredAfterInit );
-    if ( (pPars->fPdrHints || pPars->fPdrFrames) && pPars->fPortfolio && TimeStop && Gia_ManRegNum(pGia) )
-    {
-        Result = Imc_ManRunHintPdr(pGia, pPars, TimeStart, TimeStop, iPredClass, pRun);
-        if ( Result >= 0 || Imc_ManCheckStop(TimeStop) ) goto finish;
-    }
-    if ( pPars->fShortProbe && pPars->fPortfolio && TimeStop && Gia_ManRegNum(pGia) )
-    {
-        abctime ProbeTime = (TimeStop - TimeStart) / 12;
-        if ( ProbeTime > 4 * (abctime)CLOCKS_PER_SEC )
-            ProbeTime = 4 * (abctime)CLOCKS_PER_SEC;
-        Probe.fAbstract = Probe.fPredicates = 0;
-        Probe.fUseMiniSat = Probe.fBackward = Probe.fInductive = 1;
-        Imc_ManPhaseSet( &Phase, 32, 2048, 0 );
-        Result = Imc_ManPhaseCore( pGia, &Probe, TimeStart, TimeStart + ProbeTime,
-            iPredClass, pRun, &Phase, "timed-backward" );
-        pPars->iFrame = Abc_MaxInt( pPars->iFrame, Probe.iFrame );
-        if ( Result >= 0 ) goto finish;
-        goto portfolio_tail;
-    }
-    if ( pPars->fSimulate )
-    {
-        Imc_Par_t Sim = *pPars;
-        if ( pPars->fPortfolio && (!Sim.nFrameMax || Sim.nFrameMax > 15) ) Sim.nFrameMax = 15;
-        PhaseStart = Abc_Clock();
-        Result = Imc_ManSimulate( pGia, &Sim, pPars->fPortfolio ? TimeStart : PhaseStart, pPars->fPortfolio ? 0 : CLOCKS_PER_SEC / 10 ) ? 0 : -1;
-        pPars->iFrame = Abc_MaxInt(pPars->iFrame, Sim.iFrame);
-        Imc_ManPhaseReport( pPars, pRun, "simulation", PhaseStart, Result );
-        if ( Result >= 0 ) goto finish;
-    }
-    if ( pPars->fPortfolio )
-    {
-        Probe.fAbstract = Probe.fPredicates = 0;
-        Probe.fBackward = 0;
-        Probe.fUseMiniSat = 1;
-        Probe.fInductive = iPredClass == 1;
-        Imc_ManPhaseSet( &Phase, Gia_ManAndNum(pGia) < 16384 ? 64 : 16, 256, 512 );
-        Phase.fResume = 1;
-        Result = Imc_ManPhaseCore( pGia, &Probe, TimeStart, TimeStop, iPredClass, pRun, &Phase, "quick-forward" );
-        pPars->iFrame = Abc_MaxInt(pPars->iFrame, Probe.iFrame);
-        if ( Result >= 0 ) goto finish;
-        if ( pPars->fSimulate )
-        {
-            PhaseStart = Abc_Clock();
-            Result = Imc_ManSimulate( pGia, pPars, TimeStart, 0 ) ? 0 : -1;
-            Imc_ManPhaseReport( pPars, pRun, "deep-simulation", PhaseStart, Result );
-            if ( Result >= 0 ) goto finish;
-        }
-    }
-    if ( fWalk && Gia_ManAndNum(pGia) / Gia_ManRegNum(pGia) > 128 )
-    {
-        fWalk = 0;
-        if ( Imc_ManRunWalk(pGia, pPars, TimeStart, pRun, 0) )
-        {
-            Result = 0;
-            goto finish;
-        }
-    }
-    // Try the short backward probe before paying for a sequential sweep.
-    if ( pPars->fPortfolio )
-    {
-        Probe = *pPars;
-        Probe.fAbstract = Probe.fPredicates = 0;
-        Probe.fUseMiniSat = 0;
-        Probe.fPudlak = Probe.fPreprocess = !iPredClass && Gia_ManAndNum(pGia) < 16384;
-        Imc_ManPhaseSet( &Phase, 16, 512, 0 );
-        Result = Imc_ManPhaseCore( pGia, &Probe, TimeStart, TimeStop, iPredClass, pRun, &Phase, "backward-cadical-probe" );
-        pPars->iFrame = Abc_MaxInt(pPars->iFrame, Probe.iFrame);
-        if ( Result >= 0 ) goto finish;
-    }
-    if ( pPars->fSeqSweep && Gia_ManRegNum(pGia) && !pPars->fPortfolio )
-    {
-        PhaseStart = Abc_Clock();
-        pNew = Imc_ManSeqSweep( pGia, pPars, TimeStart );
-        pWork = pNew ? pNew : pGia;
-        Imc_ManPhaseReport( pPars, pRun, "sequential-sweep", PhaseStart, -1 );
-    }
-    if ( pPars->fPortfolio )
-    {
-        if ( pPars->fAbstract && iPredClass == 1 )
-        {
-            Imc_ManPhaseSet( &Phase, 16, 512, 0 );
-            Phase.fHoudOnly = 1;
-            Result = Imc_ManPhaseCore( pWork, pPars, TimeStart,
-                TimeStop, iPredClass, pRun, &Phase, "early-houdini" );
-            if ( Result >= 0 ) goto finish;
-        }
-        Probe.fBackward = 0;
-        Probe.fUseMiniSat = 1;
-        Probe.fPudlak = Probe.fPreprocess = 0;
-        Probe.fInductive = iPredClass == 1;
-        Imc_ManPhaseSet( &Phase, Gia_ManAndNum(pWork) >= 65536 ? 16 : 128,
-            Gia_ManAndNum(pWork) >= 65536 ? 512 : 4096,
-            Imc_ManFrontierWorkLimit(pWork) );
-        Phase.fCostProbe = 1;
-        Phase.fResume = 1;
-        Result = Imc_ManPhaseCore( pWork, &Probe, TimeStart, TimeStop, iPredClass, pRun, &Phase, "forward-minisat-probe" );
-        // Continue a paused probe whose frontier still fits its work gate
-        // before paying for another engine or predicate discovery.
-        if ( Result < 0 && Imc_ManSearchCanContinue(pRun->pSearch[0]) )
-        {
-            Phase.nProbeConflicts *= 2;
-            Result = Imc_ManPhaseCore( pWork, &Probe, TimeStart, TimeStop, iPredClass, pRun, &Phase, "forward-chain-probe" );
-        }
-        pPars->iFrame = Abc_MaxInt(pPars->iFrame, Probe.iFrame);
-        if ( Result >= 0 ) goto finish;
-        // Preserve predicate vocabularies until the original transition
-        // has been tried by induction and both interpolation directions.
-        if ( pPars->fSeqSweep && !iPredClass && Gia_ManRegNum(pGia) && Gia_ManAndNum(pGia) < 65536 )
-        {
-            PhaseStart = Abc_Clock();
-            pNew = Imc_ManSeqSweep( pGia, pPars, TimeStart );
-            pWork = pNew ? pNew : pGia;
-            Imc_ManPhaseReport( pPars, pRun, "sequential-sweep", PhaseStart, -1 );
-        }
-        Probe.fBackward = 1;
-        Probe.fInductive = 1;
-        Imc_ManPhaseSet( &Phase, 64, 2048, 0 );
-        Phase.fCostProbe = 1;
-        Result = Imc_ManPhaseCore( pWork, &Probe, TimeStart, TimeStop, iPredClass, pRun, &Phase, "backward-minisat-probe" );
-        pPars->iFrame = Abc_MaxInt(pPars->iFrame, Probe.iFrame);
-        if ( Result >= 0 ) goto finish;
-        if ( pPars->fAbstract && iPredClass )
-        {
-            Imc_ManPhaseSet( &Phase, 64, 16384, 0 );
-            Result = Imc_ManPhaseCore( pWork, pPars, TimeStart, TimeStop, iPredClass, pRun, &Phase, "predicate-abstraction" );
-            if ( Result >= 0 ) goto finish;
-        }
-        if ( fWalk && Imc_ManRunWalk(pWork, pPars, TimeStart, pRun, 0) )
-        {
-            Result = 0;
-            goto finish;
-        }
-        if ( pPars->fSeqSweep && !iPredClass && Gia_ManRegNum(pGia) && Gia_ManAndNum(pGia) >= 65536 )
-        {
-            PhaseStart = Abc_Clock();
-            pNew = Imc_ManSeqSweep( pGia, pPars, TimeStart );
-            pWork = pNew ? pNew : pGia;
-            Imc_ManPhaseReport( pPars, pRun, "sequential-sweep", PhaseStart, -1 );
-        }
-    }
-portfolio_tail:
-    if ( pPars->fPortfolio )
-    {
-        // Retain each frontier, unrolling and solver across cooperative
-        // slices. Only the global deadline interrupts proof construction.
-        Imc_ManPhaseSet( &Phase, 0, 0, 0 );
-        Phase.fResume = 1;
-        for ( Round = 0; !Imc_ManCheckStop(TimeStop); Round++ )
-        {
-            Imc_Search_t * pSearch;
-            int Frames, Images, Front;
-            if ( pRun->pSource && pRun->pSource != pWork )
-            {
-                Imc_ManClearRun(pRun);
-                memset(&Schedule, 0, sizeof(Schedule));
-                Schedule.Last = -1;
-            }
-            Probe = *pPars;
-            Probe.fAbstract = Probe.fPredicates = 0;
-            Probe.fBackward = Imc_ManScheduleNext(&Schedule, iPredClass == 0,
-                pRun->pSearch[0] && pRun->pSearch[0]->fDone,
-                pRun->pSearch[1] && pRun->pSearch[1]->fDone);
-            if ( Probe.fBackward < 0 ) break;
-            if ( ForwardStop && Abc_Clock() < ForwardStop && !(pRun->pSearch[0] && pRun->pSearch[0]->fDone) )
-                Probe.fBackward = 0;
-            pSearch = pRun->pSearch[Probe.fBackward];
-            Frames = pSearch ? pSearch->nFrames : 0;
-            Images = pSearch ? pSearch->nImages : 0;
-            Front = pSearch && pSearch->pFront ? Gia_ManAndNum(pSearch->pFront) : 0;
-            Probe.fUseMiniSat = !Probe.fBackward;
-            Probe.fPudlak = Probe.fPreprocess = Probe.fBackward;
-            // Both Pudlak polarities can have different AIG sizes. Keep
-            // both without paying for the McMillan folds on each image.
-            Probe.fAutoItp = Probe.fBackward ? 2 : 0;
-            Probe.fCompose = Probe.fBackward && !iPredClass && Gia_ManAndNum(pWork) < 16384;
-            // The backward probe tries transition induction. The tail uses
-            // containment, retaining a distinct search configuration.
-            Probe.fInductive = !Probe.fBackward && iPredClass == 1;
-            Result = Imc_ManPhaseCore( pWork, &Probe, TimeStart, TimeStop, iPredClass, pRun, &Phase,
-                Probe.fBackward ? "tail-backward-pudlak" : "tail-forward" );
-            Imc_ManScheduleUpdate(&Schedule, Probe.fBackward, pRun->pSearch[Probe.fBackward], Frames, Images, Front);
-            pPars->iFrame = Abc_MaxInt(pPars->iFrame, Probe.iFrame);
-            if ( Result >= 0 ) goto finish;
-            if ( Round == 1 && iPredClass && pPars->fSeqSweep && Gia_ManRegNum(pGia) )
-            {
-                PhaseStart = Abc_Clock();
-                pNew = Imc_ManSeqSweep( pGia, pPars, TimeStart );
-                pWork = pNew ? pNew : pGia;
-                Imc_ManPhaseReport( pPars, pRun, "sequential-sweep", PhaseStart, -1 );
-            }
-        }
-        goto finish;
-    }
-    // Explicit options retain the selected backend and direction. Split
-    // a finite budget only after an actual abstract interface is built.
-    Imc_ManPhaseSet( &Phase, 0, 0, 0 );
-    Phase.fLimitAbstract = 1;
-    pRun->fAbstractUsed = 0;
-    Result = Imc_ManPhaseCore( pWork, pPars, TimeStart, 0, iPredClass, pRun, &Phase, "main" );
-    if ( Result < 0 && pRun->fAbstractUsed )
-    {
-        pPars->fAbstract = 0;
-        Result = Imc_ManPhaseCore( pWork, pPars, TimeStart, 0, iPredClass, pRun, &Phase, "concrete-fallback" );
-    }
-finish:
-    if ( pNew && Result == 0 )
-    {
-        Abc_Cex_t * pCex = Abc_CexAlloc( Gia_ManRegNum(pGia), Gia_ManPiNum(pGia), pNew->pCexSeq->iFrame + 1 );
-        pCex->iPo = 0;
-        pCex->iFrame = pNew->pCexSeq->iFrame;
-        assert( pCex->nPis == pNew->pCexSeq->nPis );
-        for ( i = 0; i < pCex->nPis * (pCex->iFrame + 1); i++ )
-            if ( Imc_CexHasBit(pNew->pCexSeq->pData, pNew->pCexSeq->nRegs + i) )
-                Imc_CexSetBit( pCex->pData, pCex->nRegs + i );
-        if ( Gia_ManVerifyCex(pGia, pCex, 0) )
-            pGia->pCexSeq = pCex;
-        else
-        {
-            Abc_Print( -1, "IMC: Counterexample verification after preprocessing failed.\n" );
-            Abc_CexFree( pCex );
-            Result = -1;
-        }
-    }
-    Gia_ManStopP( &pNew );
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Rejects unsupported combinations of interpolation options.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Imc_ManCheckParams( Imc_Par_t * p )
-{
-    if ( (p->fUseMiniSat && (p->fPudlak || p->fIncremental || p->fPreprocess || p->fAutoItp || p->fMinimize)) ||
-         (p->fIncremental && (p->fAutoItp || p->fMinimize)) )
-    {
-        Abc_Print( -1, "IMC: Unsupported options: -m excludes -p/-l/-u/-a/-j; -l excludes -a/-j.\n" );
-        return 0;
-    }
-    return 1;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks one safety property and reports a verified result or undecided.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static int Imc_ManPerformEntry( Gia_Man_t * pGia, Imc_Par_t * pPars )
-{
-    Imc_Par_t Pars = *pPars;
-    Imc_Run_t Run;
-    abctime TimeStart = Abc_Clock();
-    int Result;
-    memset( &Run, 0, sizeof(Run) );
-    if ( !Imc_ManCheckParams(&Pars) )
-    {
-        pPars->iFrame = -1;
-        return -1;
-    }
-    // Honor explicit algorithm choices from C callers as well as the CLI.
-    if ( Pars.fUseMiniSat || !Pars.fBackward || Pars.fDual || Pars.fInductive || Pars.fPudlak ||
-         Pars.fUseDelta || !Pars.fGrowFrames || Pars.fSweep || Pars.fAutoItp || Pars.fCompose ||
-         Pars.fPreprocess || Pars.fIncremental || !Pars.fResetPrefix || Pars.fMinimize ||
-         Pars.fWeaken || Pars.fPredicates || !Pars.fAbstract || Pars.nFrameMax || Pars.nConfLimit || Pars.nBddMax )
-        Pars.fPortfolio = 0;
-    Result = Imc_ManPerformRun( pGia, &Pars, &Run );
-    if ( Result >= 0 && Pars.fVerbose && Run.pSolvedPhase )
-        Abc_Print( 1, "IMC: Solved by phase %s.\n", Run.pSolvedPhase );
-    Imc_ManClearRun( &Run );
-    pPars->iFrame = Pars.iFrame;
-    if ( !pPars->fSilent )
-    {
-        Abc_Print( 1, "IMC: %s.  ",
-            Result == 1 ? "Property proved" : Result == 0 ? "Property disproved" : "Undecided" );
-        Abc_PrintTime( 1, "Time", Abc_Clock() - TimeStart );
-    }
     return Result;
 }
 
@@ -1987,7 +1182,7 @@ static int Imc_ManTryShort( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime Stop )
     if ( Imc_ManStopActive() ) Bmc.pFuncStop = Imc_ManStopId;
     Result = Saig_ManBmcScalable( pAig, &Bmc );
     if ( pPars->fVerbose )
-        Abc_Print( 1, "IMC2: short prefix result %d after %.6f s.\n", Result, (double)(Abc_Clock()-Start) / CLOCKS_PER_SEC );
+        Abc_Print( 1, "IMC: short prefix result %d after %.6f s.\n", Result, (double)(Abc_Clock()-Start) / CLOCKS_PER_SEC );
     if ( Result == 0 && pAig->pSeqModel && Gia_ManVerifyCex(pGia, pAig->pSeqModel, 0) )
     {
         Abc_CexFreeP( &pGia->pCexSeq );
@@ -2001,14 +1196,15 @@ static int Imc_ManTryShort( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime Stop )
 
 /**Function*************************************************************
 
-  Synopsis    [Runs incremental interpolation with a fixed forward cut.]
+  Synopsis    [Runs forward interpolation within the caller's limits.]
 
   Description [Returns 1 for a proof, 0 for a checked counterexample and -1
-  for an inconclusive search. A backward search can share the time limit.]
+  for an inconclusive search. The checked MiniSat mode retains its search
+  state between image queries.]
 
   SideEffects [Updates the frame count and replaces the counterexample.]
 
-  SeeAlso     [Imc_ManPerform]
+  SeeAlso     [Imc_ManPerform2]
 
 ***********************************************************************/
 static int Imc_ManPerform2Entry( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeLimit, int nConfLimit )
@@ -2018,40 +1214,44 @@ static int Imc_ManPerform2Entry( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime Ti
     Imc_Par_t Pars;
     abctime Start = Abc_Clock();
     abctime Stop = pPars->nTimeOut ? Start + (abctime)pPars->nTimeOut * CLOCKS_PER_SEC : 0;
+    int fRetain = pPars->fUseMiniSat && pPars->fCheckInvariant && !nConfLimit;
     int Result;
     if ( TimeLimit && (!Stop || TimeLimit < Stop) )
         Stop = TimeLimit;
     memset( &Run, 0, sizeof(Run) );
-    Imc_ManPhaseSet( &Phase, nConfLimit > 0 ? 128 : 0, nConfLimit, 0 );
-    Phase.fDirect = 1;
+    Imc_ManPhaseSet( &Phase, nConfLimit > 0 ? 128 : 0, nConfLimit );
+    Phase.fDirect = !fRetain;
+    Phase.fFineRetry = Phase.fResume = fRetain;
     Imc_ManSetDefaultParams( &Pars );
     Pars.nTimeOut = pPars->nTimeOut;
     Pars.nFrameMax = pPars->nFrameMax;
     Pars.fSilent = pPars->fSilent;
     Pars.fCheck = pPars->fCheck;
+    Pars.fCheckInvariant = pPars->fCheckInvariant;
     Pars.fVerbose = pPars->fVerbose;
     pPars->iFrame = -1;
     Abc_CexFreeP( &pGia->pCexSeq );
-    Pars.fPortfolio = Pars.fBackward = Pars.fAbstract = 0;
-    Pars.fSimulate = Pars.fSeqSweep = 0;
-    Pars.fIncremental = 1;
-    if ( !Imc_ManCheckParams(&Pars) ||
-         Gia_ManPoNum(pGia) != 1 || pGia->nConstrs || Gia_ManXorNum(pGia) ||
+    Pars.fUseMiniSat = fRetain;
+    if ( Gia_ManPoNum(pGia) != 1 || pGia->nConstrs || Gia_ManXorNum(pGia) ||
          Gia_ManMuxNum(pGia) || Gia_ManBufNum(pGia) )
     {
-        Abc_Print( -1, "IMC2 requires a standard single-property AIG and concrete forward search.\n" );
+        Abc_Print( -1, "IMC requires a standard single-property AIG and concrete forward search.\n" );
         return -1;
     }
     if ( Imc_ManSimulateFrames(pGia, &Pars, Start, 0, 4) || Imc_ManTryShort(pGia, &Pars, Stop) ||
          (Gia_ManObjNum(pGia) > 2000000 && Imc_ManBudgetPrefix(pGia, &Pars, Stop, 4, 0, 1536)) )
         Result = 0;
     else
-        Result = Imc_ManPerformCore( pGia, &Pars, Start, Stop, 0, &Run, &Phase );
+    {
+        do
+            Result = Imc_ManPerformCore( pGia, &Pars, Start, Stop, &Run, &Phase );
+        while ( fRetain && Result < 0 && Run.pSearch && !Run.pSearch->fDone && !Imc_ManCheckStop(Stop) );
+    }
     pPars->iFrame = Pars.iFrame;
     Imc_ManClearRun( &Run );
     if ( !pPars->fSilent )
     {
-        Abc_Print( 1, "IMC2: %s.  ", Result == 1 ? "Property proved" :
+        Abc_Print( 1, "IMC: %s.  ", Result == 1 ? "Property proved" :
             Result == 0 ? "Property disproved" : "Undecided" );
         Abc_PrintTime( 1, "Time", Abc_Clock() - Start );
     }
@@ -2093,7 +1293,7 @@ static ABC_THREAD_LOCAL Imc_Stop_t * s_pImcStop = NULL;
 
   SideEffects []
 
-  SeeAlso     [Imc_ManPerformWithStop]
+  SeeAlso     [Imc_ManPerform2WithStop]
 
 ***********************************************************************/
 int Imc_ManCheckStop( abctime TimeStop )
@@ -2156,10 +1356,10 @@ int Imc_ManStopId( int RunId )
 
   SideEffects [Updates the verification result and counterexample.]
 
-  SeeAlso     [Imc_ManPerform]
+  SeeAlso     [Imc_ManPerform2]
 
 ***********************************************************************/
-static int Imc_ManPerformScoped( Gia_Man_t * pGia, Imc_Par_t * pPars, int fIncremental,
+int Imc_ManPerform2WithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
     abctime TimeLimit, int (*pFuncStop)(void *), void * pStopData )
 {
     int Result;
@@ -2176,65 +1376,12 @@ static int Imc_ManPerformScoped( Gia_Man_t * pGia, Imc_Par_t * pPars, int fIncre
         pPars->iFrame = -1;
         Result = -1;
     }
-    else if ( fIncremental )
-        Result = Imc_ManPerform2Entry( pGia, pPars, TimeLimit, pPars->nConfLimit );
     else
-        Result = Imc_ManPerformEntry( pGia, pPars );
+        Result = Imc_ManPerform2Entry( pGia, pPars, TimeLimit, pPars->nConfLimit );
 #if ABC_HAS_THREAD_LOCAL
     s_pImcStop = pPrevious;
 #endif
     return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs incremental interpolation within the caller's deadline.]
-
-  Description [TimeLimit is an absolute ABC clock value, or zero.
-  A positive conflict budget also limits a probe to 128 image queries.]
-
-  SideEffects [Updates the verification result and counterexample.]
-
-  SeeAlso     [Imc_ManPerform2]
-
-***********************************************************************/
-int Imc_ManPerform2WithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
-    abctime TimeLimit, int (*pFuncStop)(void *), void * pStopData )
-{
-    return Imc_ManPerformScoped( pGia, pPars, 1, TimeLimit, pFuncStop, pStopData );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs the original interpolation engine with cancellation.]
-
-  Description []
-
-  SideEffects [Updates the verification result and counterexample.]
-
-  SeeAlso     [Imc_ManPerform]
-
-***********************************************************************/
-int Imc_ManPerformWithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
-    int (*pFuncStop)(void *), void * pStopData )
-{
-    return Imc_ManPerformScoped( pGia, pPars, 0, 0, pFuncStop, pStopData );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs interpolation with the established standalone settings.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     [Imc_ManPerformWithStop]
-
-***********************************************************************/
-int Imc_ManPerform( Gia_Man_t * pGia, Imc_Par_t * pPars )
-{
-    return Imc_ManPerformWithStop( pGia, pPars, NULL, NULL );
 }
 
 /**Function*************************************************************
@@ -2261,7 +1408,7 @@ int Imc_ManFindCexWithStop( Gia_Man_t * pGia, Imc_Par_t * pPars,
     {
         abctime Slice = (Mode & 2) ? Budget/4 : Budget;
         if ( (Mode & 2) && Slice > CLOCKS_PER_SEC/10 ) Slice = CLOCKS_PER_SEC/10;
-        if ( Slice > 0 ) Result = Imc_ManSimulate(pGia, pPars, Start, Slice);
+        if ( Slice > 0 ) Result = Imc_ManSimulateFrames(pGia, pPars, Start, Slice, 0);
     }
     if ( !Result && !Imc_ManCheckStop(Deadline) && (Mode & 2) )
         Result = Imc_ManWalk(pGia, pPars, Start, Deadline-Abc_Clock());

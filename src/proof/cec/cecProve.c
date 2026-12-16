@@ -1059,7 +1059,8 @@ int Cec_GiaProveOne( Gia_Man_t * p, int iEngine, int nTimeOut, int fVerbose, Par
         Abs_Par_t Pars, * pPars = &Pars;
         Abs_ParSetDefaults( pPars );
         pPars->nTimeOut = nTimeOut;
-        pPars->fCallProver = 1; // emulate "&gla -q"
+        pPars->fCallProver = 1;
+        pPars->fUseClassicPdr = 1;
         pPars->fVerbose = 0;
         pPars->fVeryVerbose = 0;
         pPars->RunId = 0;

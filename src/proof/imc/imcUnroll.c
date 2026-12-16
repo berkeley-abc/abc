@@ -383,7 +383,6 @@ int Imc_ManExtendSuffix( Imc_Man_t * p, int nFrames )
         Vec_IntFreeP( &p->vSharedUsed );
         for ( i = Vec_IntSize(p->vMapB); i < p->pCnfB->nVars; i++ )
             Vec_IntPush( p->vMapB, p->pCnf->nVars + i );
-        p->vPrefix = Vec_IntAlloc( Gia_ManRegNum(p->pGia) );
         p->vSharedUsed = Vec_IntAlloc( Gia_ManRegNum(p->pGia) );
         // Only the original register variables at the boundary can be shared.
         for ( pLit = p->pCnfB->pClauses[nOldClauses]; pLit < p->pCnfB->pClauses[p->pCnfB->nClauses]; pLit++ )
@@ -392,7 +391,6 @@ int Imc_ManExtendSuffix( Imc_Man_t * p, int nFrames )
         for ( i = 0; i < Gia_ManRegNum(p->pGia); i++ )
         {
             Var = Abc_Lit2Var(Vec_IntEntry(pUnroll->vVars, Gia_ObjId(pUnroll->pGia, Gia_ManCi(pUnroll->pGia, i))));
-            Vec_IntPush( p->vPrefix, Var );
             Vec_IntWriteEntry( p->vMapB, Var, Vec_IntEntry(p->vRis, i) );
             if ( Vec_StrEntry(pUnroll->vBoundaryUsed, Var) ) Vec_IntPush( p->vSharedUsed, i );
         }

@@ -56,7 +56,7 @@ static word Imc_SimRandom( word * pSeed )
   SeeAlso     []
 
 ***********************************************************************/
-word Imc_ManSimInput( int iPi, int iFrame, int iWord, word * pSeed )
+static word Imc_ManSimInput( int iPi, int iFrame, int iWord, word * pSeed )
 {
     word Result = 0;
     int k, nBits = iWord < 2 ? 32 : 64;
@@ -234,22 +234,6 @@ finish:
     ABC_FREE( pSim );
     ABC_FREE( pHistory );
     return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Simulates the standard portfolio's work-limited prefix.]
-
-  Description []
-
-  SideEffects [Stores a verified counterexample on success.]
-
-  SeeAlso     [Imc_ManSimulateFrames]
-
-***********************************************************************/
-int Imc_ManSimulate( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget )
-{
-    return Imc_ManSimulateFrames( pGia, pPars, TimeStart, Budget, 0 );
 }
 
 ////////////////////////////////////////////////////////////////////////

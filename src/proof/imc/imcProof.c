@@ -64,7 +64,7 @@ struct Imc_Prf_t_
 {
     Gia_Man_t * pGia;
     Mem_Flex_t * pRootsMem, * pDerivedMem;
-    Vec_Int_t * vSteps;     // recorded resolution pivots for every labeling
+    Vec_Int_t * vSteps;     // recorded resolution pivots
     Vec_Ptr_t * vClauses;   // original and derived clauses, indexed by LRAT ID
     Vec_Ptr_t * vPending;   // original clauses awaiting their LIDRUP IDs
     Vec_Int_t * vGlobal;    // SAT variable to interpolant input
@@ -72,12 +72,7 @@ struct Imc_Prf_t_
     Vec_Str_t * vVarSet;    // partition frozen by declaration or first use
     Vec_Int_t * vTrail;     // RUP assignments, including negated target clause
     Vec_Int_t * vSeen;      // marks to clear after resolution
-    int nRoots;
-    int fDual;
-    int fPudlak;
     int fIncremental;
-    int fMinimized;
-    int fRead;              // nonincremental reader has been used
     int fFailed;            // incomplete incremental stream cannot be resumed
     int iConcluded;         // refutation ID from the in-memory tracer
     ABC_INT64_T ProofOffset;
@@ -140,7 +135,7 @@ FILE * Imc_ProofFile( void )
   SeeAlso     []
 
 ***********************************************************************/
-int Imc_ProofSeek( FILE * pFile, ABC_INT64_T Offset, int Origin )
+static int Imc_ProofSeek( FILE * pFile, ABC_INT64_T Offset, int Origin )
 {
 #ifdef _WIN32
     return _fseeki64( pFile, Offset, Origin );
@@ -180,35 +175,25 @@ ABC_INT64_T Imc_ProofTell( FILE * pFile )
   SeeAlso     []
 
 ***********************************************************************/
-Imc_Prf_t * Imc_PrfStart( Vec_Int_t * vGlobals, int nVarsA, int nVars, int fDual, int fPudlak, int fIncremental )
+Imc_Prf_t * Imc_PrfStart( Vec_Int_t * vGlobals, int nVars, int fIncremental )
 {
     Imc_Prf_t * p = ABC_CALLOC( Imc_Prf_t, 1 );
-    int i, Var;
+    int i;
     p->pRootsMem = Mem_FlexStart();
     p->pDerivedMem = Mem_FlexStart();
     p->vSteps = Vec_IntAlloc( 128 );
-    p->fDual = fDual;
-    p->fPudlak = fPudlak;
     p->fIncremental = fIncremental;
     p->pGia = Gia_ManStart( 1000 );
     p->pGia->fAddStrash = 1;
     Gia_ManHashStart( p->pGia );
-    Vec_IntForEachEntry( vGlobals, Var, i )
+    for ( i = 0; i < Vec_IntSize(vGlobals); i++ )
         Gia_ManAppendCi( p->pGia );
     p->vClauses = Vec_PtrAlloc( 1000 );
     p->vPending = Vec_PtrAlloc( 16 );
     Vec_PtrPush( p->vClauses, NULL );
     p->vGlobal = Vec_IntInvert( vGlobals, -1 );
-    p->vPartA = Vec_IntAlloc( nVars );
+    p->vPartA = Vec_IntStart( nVars );
     p->vVarSet = Vec_StrStart( nVars );
-    Vec_IntFill( p->vPartA, nVars, fDual );
-    for ( i = 0; i < nVarsA; i++ )
-    {
-        Vec_IntWriteEntry( p->vPartA, i, !fDual );
-        Vec_StrWriteEntry( p->vVarSet, i, 1 );
-    }
-    Vec_IntForEachEntry( vGlobals, Var, i )
-        Vec_IntWriteEntry( p->vPartA, Var, 0 );
     p->vTrail = Vec_IntAlloc( 1000 );
     p->vSeen = Vec_IntAlloc( 1000 );
     return p;
@@ -258,12 +243,12 @@ void Imc_PrfStop( Imc_Prf_t * p )
 void Imc_PrfSetVar( Imc_Prf_t * p, int Var, int fPartA )
 {
     assert( Var >= 0 );
-    Vec_IntFillExtra( p->vPartA, Var + 1, p->fDual );
+    Vec_IntFillExtra( p->vPartA, Var + 1, 0 );
     Vec_StrFillExtra( p->vVarSet, Var + 1, 0 );
     assert( !p->fIncremental || !Vec_StrEntry(p->vVarSet, Var) ||
-        Vec_IntEntry(p->vPartA, Var) == (fPartA ^ p->fDual) );
+        Vec_IntEntry(p->vPartA, Var) == fPartA );
     Vec_StrWriteEntry( p->vVarSet, Var, 1 );
-    Vec_IntWriteEntry( p->vPartA, Var, fPartA ^ p->fDual );
+    Vec_IntWriteEntry( p->vPartA, Var, fPartA );
 }
 
 /**Function*************************************************************
@@ -327,11 +312,6 @@ static Imc_Cls_t * Imc_PrfClause( Imc_Prf_t * p, int * pLits, int nLits, int iIn
 void Imc_PrfAddMapped( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
 {
     int i, Var, Global, Lit, Label = 0;
-    if ( !p->fIncremental || p->fDual || p->fPudlak )
-    {
-        Imc_PrfAddRoot( p, pLits, nLits, fPartA );
-        return;
-    }
     if ( p->fFailed ) return;
     for ( i = 0; i < nLits; i++ )
     {
@@ -349,7 +329,6 @@ void Imc_PrfAddMapped( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
         Label = Gia_ManHashOr( p->pGia, Label, Lit );
     }
     Vec_PtrPush( p->vPending, Imc_PrfClause(p, pLits, nLits, Label ^ !fPartA, fPartA, NULL, 0) );
-    p->nRoots++;
 }
 
 /**Function*************************************************************
@@ -365,7 +344,7 @@ void Imc_PrfAddMapped( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
 ***********************************************************************/
 int Imc_PrfAddRoot( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
 {
-    int i, Var, iGlobal, iInter = (fPartA ^ p->fDual) ? 0 : 1;
+    int i, Var, iGlobal, iInter = fPartA ? 0 : 1;
     if ( p->fFailed )
         return -1;
     if ( p->fIncremental )
@@ -376,7 +355,7 @@ int Imc_PrfAddRoot( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
             // Persistent labels require every local literal of an original
             // clause to belong to that clause's side, including release builds.
             if ( Var >= Vec_IntSize(p->vPartA) ||
-                 (iGlobal < 0 && Vec_IntEntry(p->vPartA, Var) != (fPartA ^ p->fDual)) )
+                 (iGlobal < 0 && Vec_IntEntry(p->vPartA, Var) != fPartA) )
             {
                 p->fFailed = 1;
                 return -1;
@@ -384,7 +363,7 @@ int Imc_PrfAddRoot( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
             Vec_StrFillExtra( p->vVarSet, Var + 1, 0 );
             Vec_StrWriteEntry( p->vVarSet, Var, 1 );
         }
-    if ( !p->fPudlak && (fPartA ^ p->fDual) )
+    if ( fPartA )
         for ( i = 0; i < nLits; i++ )
         {
             Var = Abc_Lit2Var(pLits[i]);
@@ -393,7 +372,6 @@ int Imc_PrfAddRoot( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
                 iInter = Gia_ManHashOr( p->pGia, iInter, Abc_Var2Lit(Gia_ObjId(p->pGia, Gia_ManCi(p->pGia, iGlobal)), Abc_LitIsCompl(pLits[i])) );
         }
     Vec_PtrPush( p->fIncremental ? p->vPending : p->vClauses, Imc_PrfClause(p, pLits, nLits, iInter, fPartA, NULL, 0) );
-    p->nRoots++;
     return Vec_PtrSize(p->vClauses) - 1;
 }
 
@@ -409,7 +387,7 @@ int Imc_PrfAddRoot( Imc_Prf_t * p, int * pLits, int nLits, int fPartA )
   SeeAlso     []
 
 ***********************************************************************/
-int Imc_PrfCheck( Imc_Prf_t * p, Gia_Man_t * pImage, Vec_Int_t * vGlobals, int nVars, int LitA, int LitB, int nConfLimit, abctime TimeStop )
+int Imc_PrfCheck( Imc_Prf_t * p, Gia_Man_t * pImage, Vec_Int_t * vGlobals, int nVars, int LitA, int LitB, abctime TimeStop )
 {
     Imc_Cls_t * pCls;
     int i, Part, Lit, Status;
@@ -431,7 +409,7 @@ int Imc_PrfCheck( Imc_Prf_t * p, Gia_Man_t * pImage, Vec_Int_t * vGlobals, int n
         Lit = Part ? LitA : LitB;
         Imc_SatAddClause( &Sat, &Lit, 1, 0 );
         Lit = Imc_SatAddGia( &Sat, pImage, vGlobals, 0 ) ^ Part;
-        Status = Sat.fUnsat ? l_False : sat_solver_solve(Sat.pSat, &Lit, &Lit + 1, nConfLimit, 0, 0, 0);
+        Status = Sat.fUnsat ? l_False : sat_solver_solve(Sat.pSat, &Lit, &Lit + 1, 0, 0, 0, 0);
         sat_solver_delete( Sat.pSat );
         if ( Status != l_False )
         {
@@ -472,8 +450,8 @@ void Imc_PrfRestart( Imc_Prf_t * p )
         pCls = (Imc_Cls_t *)Vec_PtrEntry( p->vClauses, i );
         if ( pCls == NULL || pCls->fPartA < 0 )
             continue;
-        pCls->iInter = (pCls->fPartA ^ p->fDual) ? 0 : 1;
-        if ( p->fPudlak || !(pCls->fPartA ^ p->fDual) )
+        pCls->iInter = pCls->fPartA ? 0 : 1;
+        if ( !pCls->fPartA )
             continue;
         for ( k = 0; k < pCls->nLits; k++ )
         {
@@ -569,7 +547,7 @@ Gia_Man_t * Imc_PrfReadSat( Imc_Prf_t * p, sat_solver2 * pSat, abctime TimeStop 
         pNode->Id = iInter + 1;
     }
     pNode = (Imc_Res_t *)Vec_SetEntry( pSat->pPrf1, pSat->hProofLast );
-    Gia_ManAppendCo( p->pGia, (pNode->Id - 1) ^ p->fDual );
+    Gia_ManAppendCo( p->pGia, pNode->Id - 1 );
     pResult = Gia_ManCleanup( p->pGia );
 finish:
     Vec_IntForEachEntry( vUsed, h, i )
@@ -702,7 +680,6 @@ finish:
     return fConflict;
 }
 
-// Fold the same resolution sequence under any McMillan/Pudlak labeling.
 /**Function*************************************************************
 
   Synopsis    [Evaluates one interpolation labeling over a recorded resolution chain.]
@@ -714,27 +691,21 @@ finish:
   SeeAlso     []
 
 ***********************************************************************/
-static int Imc_PrfFold( Imc_Prf_t * p, Gia_Man_t * pGia, int fDual, int fPudlak,
-    Vec_Int_t * vLabels, Vec_Int_t * vOrder )
+static int Imc_PrfFold( Imc_Prf_t * p )
 {
-    int i, Id = Vec_IntEntry(p->vSteps, 0), Pivot, Var, Global, Lit, Label;
-    int Inter = vLabels ? Vec_IntEntry(vLabels, Vec_IntEntry(vOrder, Id)) : Imc_PrfLookup(p, Id)->iInter;
+    int i, Id = Vec_IntEntry(p->vSteps, 0), Pivot, Var, Global, Label;
+    int Inter = Imc_PrfLookup(p, Id)->iInter;
     for ( i = 1; i < Vec_IntSize(p->vSteps); i += 2 )
     {
         Pivot = Vec_IntEntry(p->vSteps, i);
         Var = Abc_Lit2Var(Pivot);
         Id = Vec_IntEntry(p->vSteps, i + 1);
-        Label = vLabels ? Vec_IntEntry(vLabels, Vec_IntEntry(vOrder, Id)) : Imc_PrfLookup(p, Id)->iInter;
+        Label = Imc_PrfLookup(p, Id)->iInter;
         Global = Var < Vec_IntSize(p->vGlobal) ? Vec_IntEntry(p->vGlobal, Var) : -1;
-        if ( fPudlak && Global >= 0 )
-        {
-            Lit = Gia_Obj2Lit(pGia, Gia_ManCi(pGia, Global)) ^ Abc_LitIsCompl(Pivot);
-            Inter = Gia_ManHashAnd( pGia, Gia_ManHashOr(pGia, Inter, Lit), Gia_ManHashOr(pGia, Label, Lit ^ 1) );
-        }
-        else if ( Global < 0 && (Vec_IntEntry(p->vPartA, Var) ^ p->fDual ^ fDual) )
-            Inter = Gia_ManHashOr( pGia, Inter, Label );
+        if ( Global < 0 && Vec_IntEntry(p->vPartA, Var) )
+            Inter = Gia_ManHashOr( p->pGia, Inter, Label );
         else
-            Inter = Gia_ManHashAnd( pGia, Inter, Label );
+            Inter = Gia_ManHashAnd( p->pGia, Inter, Label );
     }
     return Inter;
 }
@@ -752,7 +723,7 @@ static int Imc_PrfFold( Imc_Prf_t * p, Gia_Man_t * pGia, int fDual, int fPudlak,
 ***********************************************************************/
 static int Imc_PrfReplay( Imc_Prf_t * p, Vec_Int_t * vLits, Vec_Int_t * vChain )
 {
-    return Imc_PrfTrace(p, vLits, vChain) ? Imc_PrfFold(p, p->pGia, p->fDual, p->fPudlak, NULL, NULL) : -1;
+    return Imc_PrfTrace(p, vLits, vChain) ? Imc_PrfFold(p) : -1;
 }
 
 // Copy one label cone iteratively, retaining all shared input positions.
@@ -860,312 +831,6 @@ static int Imc_PrfReadNum( Imc_Read_t * pRead, int * pNum )
         return 0;
     *pNum = (Value & 1) ? -(int)(Value >> 1) : (int)(Value >> 1);
     return 1;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Checks the proof-minimization deadline.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static int Imc_PrfMinimizeStop( void * pData )
-{
-    return Imc_ManCheckStop(*(abctime *)pData);
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Re-solves the used proof core to seek a smaller interpolant.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static Gia_Man_t * Imc_PrfMinimize( Imc_Prf_t * p, int nVars, abctime TimeStop )
-{
-    Imc_Sat_t Sat;
-    Vec_Int_t * vGlobals;
-    Imc_Prf_t * pMini;
-    Imc_Cls_t * pCls;
-    Gia_Man_t * pResult = NULL;
-    CCaDiCaL * pCad;
-    FILE * pFile;
-    abctime TimeMini = TimeStop;
-    int i, Var, nRoots = 0;
-    Vec_PtrForEachEntry( Imc_Cls_t *, p->vClauses, pCls, i )
-        nRoots += pCls && pCls->fPartA >= 0 && pCls->fUsed;
-    if ( nRoots < 64 || nRoots * 2 > p->nRoots )
-        return NULL;
-    if ( Imc_PrfMinimizeStop(&TimeMini) )
-        return NULL;
-    pFile = Imc_ProofFile();
-    if ( pFile == NULL )
-        return NULL;
-    vGlobals = Vec_IntStartFull( Gia_ManCiNum(p->pGia) );
-    Vec_IntForEachEntry( p->vGlobal, Var, i )
-        if ( Var >= 0 )
-            Vec_IntWriteEntry( vGlobals, Var, i );
-    pMini = Imc_PrfStart( vGlobals, 0, nVars, p->fDual, p->fPudlak, 0 );
-    Vec_IntFree( pMini->vPartA );
-    pMini->vPartA = Vec_IntDup( p->vPartA );
-    Vec_IntFree( vGlobals );
-    pCad = ccadical_init();
-    memset( &Sat, 0, sizeof(Sat) );
-    Sat.pCad = pCad;
-    Sat.pPrf = pMini;
-    Sat.nVars = nVars;
-    ccadical_set_option( pCad, "quiet", 1 );
-    ccadical_set_option( pCad, "congruence", 0 );
-    ccadical_set_option( pCad, "lrat", 1 );
-    ccadical_set_option( pCad, "binary", 1 );
-    ccadical_set_option( pCad, "factor", 0 );
-    ccadical_set_option( pCad, "condition", 0 );
-    ccadical_limit( pCad, "conflicts", 5000 );
-    ccadical_set_terminate( pCad, &TimeMini, Imc_PrfMinimizeStop );
-    if ( !ccadical_trace_proof(pCad, pFile, "imc-core-lrat") )
-        goto finish;
-    // The used original clauses form an UNSAT subset. Interpolating a
-    // refutation of this subset also interpolates the original pair.
-    Vec_PtrForEachEntry( Imc_Cls_t *, p->vClauses, pCls, i )
-        if ( pCls && pCls->fPartA >= 0 && pCls->fUsed )
-        {
-            Imc_SatAddClause( &Sat, pCls->pLits, pCls->nLits, pCls->fPartA );
-        }
-    if ( ccadical_solve(pCad) == 20 )
-    {
-        ccadical_close_proof( pCad );
-        fflush( pFile );
-        pResult = Imc_PrfRead( pMini, pFile, Sat.nVars, 0, 0, TimeMini );
-    }
-finish:
-    ccadical_release( pCad );
-    Imc_PrfStop( pMini );
-    fclose( pFile );
-    return pResult;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Reports whether proof-core minimization improved the interpolant.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Imc_PrfWasMinimized( Imc_Prf_t * p )
-{
-    return p->fMinimized;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Adds an ABC-literal clause to a plain CaDiCaL solver.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static void Imc_PrfAddPlain( CCaDiCaL * pCad, int * pLits, int nLits )
-{
-    int i;
-    for ( i = 0; i < nLits; i++ )
-        ccadical_add( pCad, (Abc_Lit2Var(pLits[i]) + 1) * (Abc_LitIsCompl(pLits[i]) ? -1 : 1) );
-    ccadical_add( pCad, 0 );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Weakens an interpolant using an UNSAT assumption core.]
-
-  Description [A monotone AND/OR encoding keeps the two polarities of a
-  shared internal node separate. Each internal formula can be replaced
-  by true by releasing its selector. An UNSAT core selects the formulas
-  needed to contradict B. Replacing the others by true weakens I, so A
-  still implies the result. The query proves that it still contradicts B.]
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-Gia_Man_t * Imc_PrfWeaken( Imc_Prf_t * p, Gia_Man_t * pImage, Vec_Int_t * vGlobals, int nVars, int LitB, abctime TimeStop )
-{
-    Vec_Int_t * vStack = NULL, * vMap = NULL, * vSelect = NULL, * vCopy = NULL;
-    Vec_Str_t * vUsed = NULL;
-    Gia_Man_t * pNew = NULL, * pResult = NULL;
-    CCaDiCaL * pCad = NULL;
-    Gia_Obj_t * pObj;
-    Imc_Cls_t * pCls;
-    abctime TimeCore = TimeStop;
-    int i, k, Lit, Lit0, Lit1, Out, Sel, Lits[4];
-    int Root = Gia_ObjFaninLit0p(pImage, Gia_ManPo(pImage, 0));
-    int nLits = 2 * Gia_ManObjNum(pImage), nRemoved = 0;
-    if ( Gia_ManAndNum(pImage) < 64 || Gia_ManAndNum(pImage) > 200000 || p->nRoots > 200000 )
-        return NULL;
-    if ( Imc_PrfMinimizeStop(&TimeCore) )
-        return NULL;
-    vStack = Vec_IntAlloc( 32 );
-    vUsed = Vec_StrStart( nLits );
-    vMap = Vec_IntStartFull( nLits );
-    vSelect = Vec_IntStartFull( nLits );
-    Vec_IntPush( vStack, Root );
-    while ( Vec_IntSize(vStack) )
-    {
-        Lit = Vec_IntPop( vStack );
-        if ( Vec_StrEntry(vUsed, Lit) )
-            continue;
-        Vec_StrWriteEntry( vUsed, Lit, 1 );
-        pObj = Gia_ManObj( pImage, Abc_Lit2Var(Lit) );
-        if ( Gia_ObjIsAnd(pObj) )
-        {
-            Vec_IntPush( vStack, Gia_ObjFaninLit0p(pImage, pObj) ^ Abc_LitIsCompl(Lit) );
-            Vec_IntPush( vStack, Gia_ObjFaninLit1p(pImage, pObj) ^ Abc_LitIsCompl(Lit) );
-        }
-    }
-    pCad = ccadical_init();
-    ccadical_set_option( pCad, "quiet", 1 );
-    ccadical_set_option( pCad, "congruence", 0 );
-    ccadical_set_option( pCad, "inprocessing", 0 );
-    ccadical_set_terminate( pCad, &TimeCore, Imc_PrfMinimizeStop );
-    Vec_PtrForEachEntry( Imc_Cls_t *, p->vClauses, pCls, i )
-    {
-        if ( (i & 1023) == 0 && Imc_PrfMinimizeStop(&TimeCore) )
-            goto finish;
-        if ( pCls && pCls->fPartA == 0 )
-            Imc_PrfAddPlain( pCad, pCls->pLits, pCls->nLits );
-    }
-    Imc_PrfAddPlain( pCad, &LitB, 1 );
-    Lit = Abc_Var2Lit( nVars++, 0 );
-    Vec_IntWriteEntry( vMap, 0, Lit );
-    Vec_IntWriteEntry( vMap, 1, Lit ^ 1 );
-    Lit ^= 1;
-    Imc_PrfAddPlain( pCad, &Lit, 1 );
-    Gia_ManForEachCi( pImage, pObj, i )
-    {
-        for ( k = 0; k < 2; k++ )
-        {
-            Lit = Gia_Obj2Lit( pImage, pObj ) ^ k;
-            if ( !Vec_StrEntry(vUsed, Lit) )
-                continue;
-            Out = Abc_Var2Lit( nVars++, 0 );
-            Sel = Abc_Var2Lit( nVars++, 0 );
-            Vec_IntWriteEntry( vMap, Lit, Out );
-            Vec_IntWriteEntry( vSelect, Lit, Sel );
-            Lits[0] = Out ^ 1;
-            Lits[1] = Sel ^ 1;
-            Lits[2] = Abc_Var2Lit( Vec_IntEntry(vGlobals, i), k );
-            Imc_PrfAddPlain( pCad, Lits, 3 );
-        }
-    }
-    Gia_ManForEachAnd( pImage, pObj, i )
-    {
-        if ( (i & 1023) == 0 && Imc_PrfMinimizeStop(&TimeCore) )
-            goto finish;
-        for ( k = 0; k < 2; k++ )
-        {
-            Lit = Abc_Var2Lit( i, k );
-            if ( !Vec_StrEntry(vUsed, Lit) )
-                continue;
-            Out = Abc_Var2Lit( nVars++, 0 );
-            Sel = Abc_Var2Lit( nVars++, 0 );
-            Vec_IntWriteEntry( vMap, Lit, Out );
-            Vec_IntWriteEntry( vSelect, Lit, Sel );
-            Lit0 = Vec_IntEntry( vMap, Gia_ObjFaninLit0p(pImage, pObj) ^ k );
-            Lit1 = Vec_IntEntry( vMap, Gia_ObjFaninLit1p(pImage, pObj) ^ k );
-            assert( Lit0 >= 0 && Lit1 >= 0 );
-            // Only the forward implication is needed in this monotone
-            // encoding: output true implies its enabled AND/OR formula.
-            Lits[0] = Out ^ 1;
-            Lits[1] = Sel ^ 1;
-            Lits[2] = Lit0;
-            if ( k )
-            {
-                Lits[3] = Lit1;
-                Imc_PrfAddPlain( pCad, Lits, 4 );
-            }
-            else
-            {
-                Imc_PrfAddPlain( pCad, Lits, 3 );
-                Lits[2] = Lit1;
-                Imc_PrfAddPlain( pCad, Lits, 3 );
-            }
-        }
-    }
-    Lit = Vec_IntEntry( vMap, Root );
-    Imc_PrfAddPlain( pCad, &Lit, 1 );
-    Vec_IntForEachEntry( vSelect, Sel, i )
-        if ( Sel >= 0 )
-            ccadical_assume( pCad, Abc_Lit2Var(Sel) + 1 );
-    ccadical_limit( pCad, "conflicts", 3000 );
-    if ( ccadical_solve(pCad) != 20 )
-        goto finish;
-    Vec_IntForEachEntry( vSelect, Sel, i )
-        if ( Sel >= 0 && !ccadical_failed(pCad, Abc_Lit2Var(Sel) + 1) )
-            nRemoved++;
-    if ( nRemoved == 0 )
-        goto finish;
-    pNew = Gia_ManStart( Gia_ManObjNum(pImage) );
-    Gia_ManHashStart( pNew );
-    vCopy = Vec_IntStartFull( nLits );
-    Vec_IntWriteEntry( vCopy, 0, 0 );
-    Vec_IntWriteEntry( vCopy, 1, 1 );
-    Gia_ManForEachCi( pImage, pObj, i )
-    {
-        Lit = Gia_Obj2Lit( pImage, pObj );
-        Out = Gia_ManAppendCi( pNew );
-        for ( k = 0; k < 2; k++ )
-        {
-            Sel = Vec_IntEntry( vSelect, Lit ^ k );
-            Vec_IntWriteEntry( vCopy, Lit ^ k,
-                Sel >= 0 && ccadical_failed(pCad, Abc_Lit2Var(Sel) + 1) ? Out ^ k : 1 );
-        }
-    }
-    Gia_ManForEachAnd( pImage, pObj, i )
-        for ( k = 0; k < 2; k++ )
-        {
-            Lit = Abc_Var2Lit( i, k );
-            Sel = Vec_IntEntry( vSelect, Lit );
-            if ( Sel < 0 )
-                continue;
-            Out = 1;
-            if ( ccadical_failed(pCad, Abc_Lit2Var(Sel) + 1) )
-            {
-                Lit0 = Vec_IntEntry( vCopy, Gia_ObjFaninLit0p(pImage, pObj) ^ k );
-                Lit1 = Vec_IntEntry( vCopy, Gia_ObjFaninLit1p(pImage, pObj) ^ k );
-                assert( Lit0 >= 0 && Lit1 >= 0 );
-                Out = k ? Gia_ManHashOr(pNew, Lit0, Lit1) : Gia_ManHashAnd(pNew, Lit0, Lit1);
-            }
-            Vec_IntWriteEntry( vCopy, Lit, Out );
-        }
-    Gia_ManAppendCo( pNew, Vec_IntEntry(vCopy, Root) );
-    Gia_ManHashStop( pNew );
-    pResult = Gia_ManCleanup( pNew );
-    if ( Gia_ManAndNum(pResult) >= Gia_ManAndNum(pImage) )
-        Gia_ManStopP( &pResult );
-finish:
-    if ( pCad )
-        ccadical_release( pCad );
-    Gia_ManStopP( &pNew );
-    Vec_IntFreeP( &vStack );
-    Vec_IntFreeP( &vMap );
-    Vec_IntFreeP( &vSelect );
-    Vec_IntFreeP( &vCopy );
-    Vec_StrFreeP( &vUsed );
-    return pResult;
 }
 
 // Clause IDs are monotonic but may have small gaps (hidden conclusions).
@@ -1295,256 +960,6 @@ void Imc_PrfConnect( Imc_Prf_t * p, CCaDiCaL * pCad )
     ccadical_connect_proof( pCad, p, Imc_PrfEvent );
 }
 
-// Replay propagation once per reachable clause, then fold every distinct
-// labeling over the recorded pivots in the same topological pass. Plain
-// and dual Pudlak agree as functions but can have different AIG sizes.
-/**Function*************************************************************
-
-  Synopsis    [Folds the selected labelings over the reachable proof and chooses the smallest.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-static Gia_Man_t * Imc_PrfInterpolate( Imc_Prf_t * p, Vec_Int_t * vUsed, int Root, int fAuto, abctime TimeStop )
-{
-    Gia_Man_t * Gias[4] = { p->pGia, NULL, NULL, NULL }, * pResult = NULL, * pCandidate;
-    Vec_Int_t * Labels[4] = { NULL, NULL, NULL, NULL }, * vOrder = NULL;
-    int Modes[4][2], Choices[4][2] = { {0, 0}, {1, 0}, {0, 1}, {1, 1} };
-    int nModes = 1, i, k, m, Id, Var, Global, Label;
-    Imc_Cls_t * pCls;
-    Modes[0][0] = p->fDual;
-    Modes[0][1] = p->fPudlak;
-    for ( k = 0; fAuto && k < 4; k++ )
-        if ( (fAuto != 2 || Choices[k][1] == p->fPudlak) &&
-             (Choices[k][0] != p->fDual || Choices[k][1] != p->fPudlak) )
-        {
-            Modes[nModes][0] = Choices[k][0];
-            Modes[nModes++][1] = Choices[k][1];
-        }
-    if ( nModes > 1 )
-    {
-        vOrder = Vec_IntStartFull( Vec_PtrSize(p->vClauses) );
-        Vec_IntForEachEntry( vUsed, Id, i )
-            Vec_IntWriteEntry( vOrder, Id, i );
-        for ( m = 0; m < nModes; m++ )
-        {
-            Labels[m] = Vec_IntStartFull( Vec_IntSize(vUsed) );
-            if ( m == 0 )
-                continue;
-            Gias[m] = Gia_ManStart( 1000 );
-            Gias[m]->fAddStrash = 1;
-            Gia_ManHashStart( Gias[m] );
-            for ( i = 0; i < Gia_ManCiNum(p->pGia); i++ )
-                Gia_ManAppendCi( Gias[m] );
-        }
-    }
-    Vec_IntForEachEntry( vUsed, Id, i )
-    {
-        if ( (i & 255) == 0 && Imc_ManCheckStop(TimeStop) )
-            goto finish;
-        pCls = Imc_PrfLookup( p, Id );
-        if ( pCls->fPartA < 0 )
-        {
-            Vec_Int_t Lits = { pCls->nLits, pCls->nLits, pCls->pLits };
-            Vec_Int_t Chain = { pCls->nHints, pCls->nHints, pCls->pLits + pCls->nLits };
-            if ( !Imc_PrfTrace(p, &Lits, &Chain) )
-                goto finish;
-        }
-        for ( m = 0; m < nModes; m++ )
-        {
-            if ( pCls->fPartA < 0 )
-                Label = Imc_PrfFold( p, Gias[m], Modes[m][0], Modes[m][1], Labels[m], vOrder );
-            else
-            {
-                Label = (pCls->fPartA ^ Modes[m][0]) ? 0 : 1;
-                if ( !Modes[m][1] && !Label )
-                    for ( k = 0; k < pCls->nLits; k++ )
-                    {
-                        Var = Abc_Lit2Var(pCls->pLits[k]);
-                        Global = Var < Vec_IntSize(p->vGlobal) ? Vec_IntEntry(p->vGlobal, Var) : -1;
-                        if ( Global >= 0 )
-                            Label = Gia_ManHashOr( Gias[m], Label,
-                                Gia_Obj2Lit(Gias[m], Gia_ManCi(Gias[m], Global)) ^ Abc_LitIsCompl(pCls->pLits[k]) );
-                    }
-            }
-            if ( Labels[m] )
-                Vec_IntWriteEntry( Labels[m], i, Label );
-            if ( m == 0 )
-                pCls->iInter = Label;
-        }
-    }
-    for ( m = 0; m < nModes; m++ )
-    {
-        Label = Labels[m] ? Vec_IntEntry(Labels[m], Vec_IntEntry(vOrder, Root)) : Imc_PrfLookup(p, Root)->iInter;
-        pCandidate = Imc_PrfExtract( Gias[m], Label ^ Modes[m][0] );
-        if ( pResult == NULL || Gia_ManAndNum(pCandidate) < Gia_ManAndNum(pResult) )
-        {
-            Gia_ManStopP( &pResult );
-            pResult = pCandidate;
-        }
-        else
-            Gia_ManStop( pCandidate );
-    }
-finish:
-    for ( m = 0; m < nModes; m++ )
-    {
-        Vec_IntFreeP( &Labels[m] );
-        if ( m ) Gia_ManStopP( &Gias[m] );
-    }
-    Vec_IntFreeP( &vOrder );
-    return pResult;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Reads a binary LRAT refutation and constructs its interpolant.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-Gia_Man_t * Imc_PrfRead( Imc_Prf_t * p, FILE * pFile, int nVars, int fAutoItp, int fMinimize, abctime TimeStop )
-{
-    Imc_Read_t Read;
-    Vec_Int_t * vLits = Vec_IntAlloc( 32 );
-    Vec_Int_t * vChain = Vec_IntAlloc( 100 );
-    Vec_Int_t * vUsed = Vec_IntAlloc( 1000 );
-    Gia_Man_t * pResult = NULL;
-    Imc_Cls_t * pCls, * pNext;
-    int c, Id = 0, Num, i, k, iRoot = -1, nRecords = 0;
-    if ( p->fRead )
-    {
-        Mem_FlexRestart( p->pDerivedMem );
-        Vec_PtrShrink( p->vClauses, p->nRoots + 1 );
-        Imc_PrfRestart( p );
-    }
-    p->fRead = 1;
-    p->fMinimized = 0;
-    Vec_PtrForEachEntry( Imc_Cls_t *, p->vClauses, pCls, i )
-        if ( pCls )
-            pCls->fUsed = 0;
-    ABC_FREE( p->pValues );
-    ABC_FREE( p->pReasons );
-    ABC_FREE( p->pSeen );
-    p->pValues = ABC_ALLOC( int, nVars );
-    memset( p->pValues, 0xff, sizeof(int) * nVars );
-    p->pReasons = ABC_CALLOC( int, nVars );
-    p->pSeen = ABC_CALLOC( unsigned char, nVars );
-    Vec_IntFillExtra( p->vPartA, nVars, p->fDual );
-    rewind( pFile );
-    memset( &Read, 0, sizeof(Read) );
-    Read.Buffer = ABC_ALLOC( unsigned char, 65536 );
-    Read.pFile = pFile;
-    while ( (c = Imc_PrfByte(&Read)) != EOF )
-    {
-        if ( (nRecords++ & 1023) == 0 && Imc_ManCheckStop(TimeStop) )
-            goto finish;
-        if ( c == 'd' )
-        {
-            for ( ; ; )
-            {
-                if ( !Imc_PrfReadNum(&Read, &Num) )
-                    goto invalid;
-                if ( Num == 0 )
-                    break;
-            }
-            continue;
-        }
-        if ( c != 'a' || !Imc_PrfReadNum(&Read, &Id) || !Imc_PrfValidId(p, Id) )
-            goto invalid;
-        Vec_IntClear( vLits );
-        Vec_IntClear( vChain );
-        for ( ; ; )
-        {
-            if ( !Imc_PrfReadNum(&Read, &Num) )
-                goto invalid;
-            if ( Num == 0 )
-                break;
-            if ( Abc_AbsInt(Num) > nVars )
-                goto invalid;
-            Vec_IntPush( vLits, Abc_Var2Lit(Abc_AbsInt(Num)-1, Num < 0) );
-        }
-        for ( ; ; )
-        {
-            if ( !Imc_PrfReadNum(&Read, &Num) || Num < 0 )
-                goto invalid;
-            if ( Num == 0 )
-                break;
-            if ( Num >= Id || Imc_PrfLookup(p, Num) == NULL )
-                goto invalid;
-            Vec_IntPush( vChain, Num );
-        }
-        if ( Imc_PrfLookup(p, Id) )
-            goto invalid;
-        Vec_PtrFillExtra( p->vClauses, Id + 1, NULL );
-        Vec_PtrWriteEntry( p->vClauses, Id, Imc_PrfClause(p, Vec_IntArray(vLits), Vec_IntSize(vLits), -1, -1, Vec_IntArray(vChain), Vec_IntSize(vChain)) );
-        if ( Vec_IntSize(vLits) == 0 )
-        {
-            iRoot = Id;
-            break;
-        }
-    }
-    if ( iRoot < 0 )
-        goto finish;
-    // Trim the proof before constructing any derived interpolants. LRAT
-    // hints already describe the dependency DAG, so this needs no SAT
-    // replay for clauses that do not contribute to the refutation.
-    Vec_IntPush( vUsed, iRoot );
-    Imc_PrfLookup(p, iRoot)->fUsed = 1;
-    Vec_IntForEachEntry( vUsed, Id, i )
-    {
-        if ( (i & 1023) == 0 && Imc_ManCheckStop(TimeStop) )
-            goto finish;
-        pCls = Imc_PrfLookup( p, Id );
-        for ( k = 0; k < pCls->nHints; k++ )
-        {
-            Num = pCls->pLits[pCls->nLits + k];
-            pNext = Imc_PrfLookup( p, Num );
-            if ( pNext->fUsed )
-                continue;
-            pNext->fUsed = 1;
-            Vec_IntPush( vUsed, Num );
-        }
-    }
-    Vec_IntSort( vUsed, 0 );
-    pResult = Imc_PrfInterpolate( p, vUsed, iRoot, fAutoItp, TimeStop );
-    if ( pResult == NULL )
-    {
-        if ( Imc_ManCheckStop(TimeStop) )
-            goto finish;
-        goto invalid;
-    }
-    if ( fMinimize && pResult && Gia_ManAndNum(pResult) >= 128 )
-    {
-        Gia_Man_t * pMini = Imc_PrfMinimize( p, nVars, TimeStop );
-        if ( pMini && Gia_ManAndNum(pMini) < Gia_ManAndNum(pResult) )
-        {
-            Gia_ManStop( pResult );
-            pResult = pMini;
-            p->fMinimized = 1;
-        }
-        else
-            Gia_ManStopP( &pMini );
-    }
-    goto finish;
-invalid:
-    Gia_ManStopP( &pResult );
-    Abc_Print( -1, "IMC: Could not replay LRAT clause %d.\n", Id );
-finish:
-    ABC_FREE( Read.Buffer );
-    Vec_IntFree( vLits );
-    Vec_IntFree( vChain );
-    Vec_IntFree( vUsed );
-    return pResult;
-}
-
 /**Function*************************************************************
 
   Synopsis    [Decodes and validates an unsigned LIDRUP identifier.]
@@ -1597,7 +1012,7 @@ Gia_Man_t * Imc_PrfReadIncremental( Imc_Prf_t * p, FILE * pFile, int nVars, int 
     memset( p->pValues, 0xff, sizeof(int) * nVars );
     p->pReasons = ABC_CALLOC( int, nVars );
     p->pSeen = ABC_CALLOC( unsigned char, nVars );
-    Vec_IntFillExtra( p->vPartA, nVars, p->fDual );
+    Vec_IntFillExtra( p->vPartA, nVars, 0 );
     if ( !pFile )
     {
         if ( Vec_PtrSize(p->vPending) ) goto invalid;
@@ -1777,7 +1192,7 @@ interpolate:
     Lit = Imc_PrfReplay( p, vLits, vChain );
     if ( Lit < 0 )
         goto invalid;
-    pResult = Imc_PrfExtract( p->pGia, Lit ^ p->fDual );
+    pResult = Imc_PrfExtract( p->pGia, Lit );
     goto finish;
 invalid:
     Abc_Print( -1, "IMC: Invalid incremental proof record '%c', clause %d, offset %lld.\n", c, Id, (long long)(Read.Offset + Read.Pos) );

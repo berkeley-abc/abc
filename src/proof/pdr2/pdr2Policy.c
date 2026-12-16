@@ -29,7 +29,8 @@ ABC_NAMESPACE_IMPL_START
 ///                         BASIC TYPES                              ///
 ////////////////////////////////////////////////////////////////////////
 
-enum { PDR2_STAGE_DIRECT, PDR2_STAGE_WITNESS, PDR2_STAGE_STRIDE, PDR2_STAGE_RESET, PDR2_STAGE_SEARCH, PDR2_STAGE_TERNARY };
+enum { PDR2_STAGE_UNCHECKED = -1, PDR2_STAGE_DIRECT, PDR2_STAGE_WITNESS, PDR2_STAGE_STRIDE,
+       PDR2_STAGE_RESET, PDR2_STAGE_SEARCH, PDR2_STAGE_TERNARY };
 typedef struct Pdr2_PolicyStage_t_ Pdr2_PolicyStage_t;
 typedef struct Pdr2_Policy_t_ Pdr2_Policy_t;
 struct Pdr2_PolicyStage_t_
@@ -437,6 +438,7 @@ static void Pdr2_PolicyTail( Pdr2_Policy_t * p, int Seconds, int Depth, int fRef
 static void Pdr2_PolicySplit( Pdr2_Policy_t * p, int Seconds, int Depth, int Width, int Maximum, int fIso )
 {
     Pdr2_PolicyStage_t * s = Pdr2_PolicyAdd(p, "decompose", Seconds, NULL);
+    s->Checked = PDR2_STAGE_UNCHECKED;
     Pdr2_PolicyOption(s, "PDR2_SPLIT", Seconds);
     Pdr2_PolicyOption(s, "PDR2_SPLIT_MAX", Maximum);
     Pdr2_PolicyOption(s, "PDR2_SPLIT_WIDTH", Width);
@@ -790,6 +792,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, in
     if ( 0 < nRegs && nRegs <= 64 && nAnds < 30000 )
     {
         s = Pdr2_PolicyAdd(p, "bdd-square", 2, NULL);
+        s->Checked = PDR2_STAGE_UNCHECKED;
         Pdr2_PolicyOption(s, "PDR2_BDDSQUARE", 2); Pdr2_PolicyOption(s, "PDR2_BDD_ONLY", 1);
         if ( nConeRegs >= .8*nRegs && nTerms0 >= 64 ) Pdr2_PolicySplit(p, 80, 0, 2, 1024, 1);
     }
@@ -821,6 +824,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, in
     if ( 256 < nRegs && nRegs <= 1024 && nPis > 256 && nTerms2 >= 64 && nConeRegs < nRegs/2 )
     {
         s = Pdr2_PolicyAdd(p, "induction-prefix", 3, NULL);
+        s->Checked = PDR2_STAGE_UNCHECKED;
         Pdr2_PolicyOption(s, "PDR2_KIND_PREFIX", 3); Pdr2_PolicyOption(s, "PDR2_KIND_DEPTH", 64);
         Pdr2_PolicyOption(s, "PDR2_KIND_ONLY", 1);
     }
@@ -828,6 +832,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, in
          ((nConeRegs <= 8 && nWidth0 <= 2) || (nWidth0 == 1 && nTerms0 >= .8*nRegs) || (nRegs <= 64 && nPis >= 32)) )
     {
         s = Pdr2_PolicyAdd(p, "reverse", 45, NULL);
+        s->Checked = PDR2_STAGE_UNCHECKED;
         Pdr2_PolicyOption(s, "PDR2_REVERSE", 45); Pdr2_PolicyOption(s, "PDR2_REVERSE_INIT", 1);
         Pdr2_PolicyOption(s, "PDR2_REVERSE_SEED", 2); Pdr2_PolicyOption(s, "PDR2_REVERSE_ONLY", 1);
         if ( (nConeRegs <= 4 && nTerms2 > 16) || nRegs <= 64 )
@@ -840,6 +845,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, in
     if ( 64 < nRegs && nRegs <= 512 && nPis <= 128 && nTerms2 <= 2 && nWidth2 <= 4 && nAnds < 30000 )
     {
         s = Pdr2_PolicyAdd(p, "partitioned-reachability", 180, NULL);
+        s->Checked = PDR2_STAGE_UNCHECKED;
         Pdr2_PolicyOption(s, "PDR2_PARTBDD", 180); Pdr2_PolicyOption(s, "PDR2_PARTBDD_ONLY", 1);
         Pdr2_PolicyOption(s, "PDR2_PARTBDD_MEM", 512); Pdr2_PolicyOption(s, "PDR2_PARTBDD_REGS", 512);
         Pdr2_PolicyOption(s, "PDR2_PARTBDD_PIS", 1024);
@@ -869,7 +875,11 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, in
         Pdr2_PolicyAbs(p, 200, 0); Pdr2_PolicyAbs(p, 900, 1);
     }
     if ( 1000 <= nRegs && nRegs <= 2000 && nAnds > 100*nRegs && nPis >= 4*nRegs )
-        Pdr2_PolicyOption(Pdr2_PolicyAdd(p, "rewrite", 850, NULL), "PDR2_REWRITE", 5);
+    {
+        s = Pdr2_PolicyAdd(p, "rewrite", 850, NULL);
+        s->Checked = PDR2_STAGE_UNCHECKED;
+        Pdr2_PolicyOption(s, "PDR2_REWRITE", 5);
+    }
     if ( 1000 <= nRegs && nRegs <= 2000 && nPis > 4*nRegs && nAnds < 100*nRegs && nTerms2 <= 8 ) Pdr2_PolicyZero(p, 900);
     if ( 64 <= nRegs && nRegs < 256 && nPis > 4*nRegs && nTerms2 >= 64 ) Pdr2_PolicyZero(p, 900);
     if ( 128 <= nRegs && nRegs <= 1024 && 1.5*nRegs <= nPis && nPis <= 4*nRegs )
@@ -890,7 +900,7 @@ static void Pdr2_PolicyBuild( Pdr2_Policy_t * p, int * pFeatures, int fTuned, in
     if ( nPis <= 64 && nRegs >= 64 )
     {
         if ( nRegs <= 256 && nTerms0 == 2 && nTerms2 <= 2 && nWidth2 >= 16 ) Pdr2_PolicyAbs(p, 900, 1);
-        Pdr2_PolicyAdd(p, "correspondence", 600, "-g -B 0 -q -P 30");
+        Pdr2_PolicyAdd(p, "correspondence", 600, "-g -B 0 -q -P 30")->Checked = PDR2_STAGE_UNCHECKED;
     }
     if ( 5000 <= nRegs && nRegs < 10000 )
     {
@@ -1139,6 +1149,25 @@ done:
 
 /**Function*************************************************************
 
+  Synopsis    [Keeps native stages that can run with complete invariant checking.]
+
+***********************************************************************/
+static void Pdr2_PolicyKeepChecked( Pdr2_Policy_t * p )
+{
+    int i, n = 0;
+    for ( i = 0; i < p->nStages; ++i )
+    {
+        Pdr2_PolicyStage_t * s = &p->Stages[i];
+        if ( s->Checked == PDR2_STAGE_UNCHECKED ) continue;
+        if ( s->pCommand && s->Checked == PDR2_STAGE_DIRECT && strcmp(s->pCommand, "imc") ) continue;
+        if ( n != i ) p->Stages[n] = *s;
+        n++;
+    }
+    p->nStages = n;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Writes the measured features and selected stages as JSON.]
 
   Description []
@@ -1148,16 +1177,19 @@ done:
   SeeAlso     [Pdr2_ManSolvePolicy]
 
 ***********************************************************************/
-void Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int Schedule )
+void Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars )
 {
     Pdr2_Policy_t * p = ABC_CALLOC(Pdr2_Policy_t, 1);
+    int Schedule = pPars->iSchedule;
+    int fFullChecked = Schedule == PDR2_SCHED_AMPDR && pPars->fVerify && pPars->fVerifyComplete;
     int Count, Mode = Gip_OptionGet("PDR2_JOINT_MONITOR") ? atoi(Gip_OptionGet("PDR2_JOINT_MONITOR")) : 0;
     Aig_Man_t * pFirst = Mode == 1 ? Pdr2_PolicyFirstFail(pAig, vInit, &Count) : NULL;
     int F[12], fValid = Pdr2_PolicyFeatures(pFirst ? pFirst : pAig, F), i, k;
-    int fAmpdr = Schedule == PDR2_SCHED_AMPDR;
+    int fAmpdr = Schedule == PDR2_SCHED_AMPDR || Schedule == PDR2_SCHED_AMPDR_CHECKED;
     Pdr2_PolicyBuild(p, fValid ? F : NULL, fAmpdr || Schedule == PDR2_SCHED_TUNED, fAmpdr);
     if ( fValid && fAmpdr ) Pdr2_PolicyPrecheck(p, pFirst ? pFirst : pAig, F);
-    if ( fValid ) Pdr2_PolicyMuxFirst(p, pFirst ? pFirst : pAig, NULL, 0);
+    if ( fValid && !fFullChecked ) Pdr2_PolicyMuxFirst(p, pFirst ? pFirst : pAig, NULL, 0);
+    if ( fFullChecked ) Pdr2_PolicyKeepChecked(p);
     Abc_Print(1, "PDR2_PLAN {\"features\":");
     Pdr2_PolicyPrintFeatures(fValid ? F : NULL);
     Abc_Print(1, ",\"stages\":[");
@@ -1170,7 +1202,7 @@ void Pdr2_ManPrintPolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, int Schedule )
             Abc_Print(1, "%s\"%s\":\"%s\"", k ? "," : "", s->pKeys[k], s->Values[k]);
         Abc_Print(1, "}");
         if ( s->pCommand ) Abc_Print(1, ",\"command\":\"%s\"", s->pCommand);
-        if ( fAmpdr && s->pCommand && !strcmp(s->pCommand, "tail") )
+        if ( fAmpdr && !pPars->fVerifyComplete && s->pCommand && !strcmp(s->pCommand, "tail") )
             Abc_Print(1, ",\"reset_guards\":true");
         Abc_Print(1, "}");
     }
@@ -2102,6 +2134,7 @@ static int Pdr2_PolicyInterpolate( Aig_Man_t * pAig, Pdr2_Par_t * pPars, Gia_Man
     Imc_ManSetDefaultParams(&Pars);
     Pars.nTimeOut = pPars->nTimeOut;
     Pars.nConfLimit = 65536;
+    Pars.fCheckInvariant = pPars->fVerifyComplete;
     Pars.fSilent = 1;
     Result = Imc_ManPerform2WithStop(pGia, &Pars, pPars->timePolicyStop,
         pPars->pFuncStop ? Pdr2_PolicyStop : NULL, pPars);
@@ -2135,19 +2168,39 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
     const char * Keys[40], * Values[40];
     const char * pJftrDefault = NULL;
     abctime Start = Abc_Clock(), Deadline = pPars->nTimeOut ? Start + (abctime)pPars->nTimeOut * CLOCKS_PER_SEC : 0;
-    int fChecked = pPars->iSchedule == PDR2_SCHED_CHECKED, fTried = 0;
+    int fChecked = pPars->iSchedule == PDR2_SCHED_CHECKED || pPars->iSchedule == PDR2_SCHED_AMPDR_CHECKED;
+    int fTried = 0;
     int Count, Mode = !fChecked && Gip_OptionGet("PDR2_JOINT_MONITOR") ? atoi(Gip_OptionGet("PDR2_JOINT_MONITOR")) : 0;
     Aig_Man_t * pFirst = Mode ? Pdr2_PolicyFirstFail(pAig, vInit, &Count) : NULL;
     Aig_Man_t * pModel = pFirst ? pFirst : pAig;
     int F[12], fValid = Pdr2_PolicyFeatures(Mode == 2 ? pAig : pModel, F), i, k, nOptions, Budget, Result = -1;
     int fPrintParams = Gip_OptionGet("PDR2_POLICY_PARAMS") != NULL;
-    int fAmpdr = pPars->iSchedule == PDR2_SCHED_AMPDR;
+    int fAmpdr = pPars->iSchedule == PDR2_SCHED_AMPDR || pPars->iSchedule == PDR2_SCHED_AMPDR_CHECKED;
+    int fFullChecked = fAmpdr && !fChecked && pPars->fVerify && pPars->fVerifyComplete;
+    int iOrdinary = 0;
+    abctime PreludeStop = 0;
     Pdr2_PolicyBuild(p, fValid ? F : NULL, fAmpdr || fChecked || pPars->iSchedule == PDR2_SCHED_TUNED, fAmpdr);
     if ( pPars->timePolicyStop > 0 && (!Deadline || pPars->timePolicyStop < Deadline) )
         Deadline = pPars->timePolicyStop;
     if ( fValid && fAmpdr ) Pdr2_PolicyPrecheck(p, pModel, F);
-    if ( fValid && !fChecked ) Pdr2_PolicyMuxFirst(p, Mode == 2 ? pAig : pModel, pPars, Deadline);
-    if ( fAmpdr || pPars->iSchedule == PDR2_SCHED_TUNED )
+    if ( fValid && !fChecked && !fFullChecked ) Pdr2_PolicyMuxFirst(p, Mode == 2 ? pAig : pModel, pPars, Deadline);
+    if ( fFullChecked )
+    {
+        Pdr2_PolicyKeepChecked(p);
+        if ( pPars->nPreludeTimeMax > 0 )
+            for ( i = 0; i < p->nStages; ++i )
+                if ( !strcmp(p->Stages[i].pName, "ordinary") )
+                {
+                    int Seconds = pPars->nPreludeTimeMax;
+                    if ( i == 2 && p->Stages[0].nSeconds > 0 && p->Stages[0].Checked == PDR2_STAGE_STRIDE &&
+                         p->Stages[1].Checked == PDR2_STAGE_STRIDE )
+                        Seconds = Abc_MinInt( Seconds, p->Stages[0].nSeconds );
+                    iOrdinary = i;
+                    PreludeStop = Start + (abctime)Seconds * CLOCKS_PER_SEC;
+                    break;
+                }
+    }
+    if ( p->nStages && (fAmpdr || pPars->iSchedule == PDR2_SCHED_TUNED) )
     {
         // Skip preliminary stages that do not use JFTR.
         int First = 0;
@@ -2157,6 +2210,7 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         pOpening = p->Stages[First].pName;
         pJftrDefault = (!strcmp(pOpening, "abstraction") || !strcmp(pOpening, "dynamic-abstraction")) ? "0" : "8";
     }
+    if ( fAmpdr && pPars->fDisableJftr ) pJftrDefault = "0";
     if ( pFirst && fValid && pPars->fVerbose )
         Abc_Print(1, "First-failure cofactor: %d monitor flops, bad cone %d flops and %d nodes.\n", Count, F[3], F[5]);
     pPars->nPhasesRun = pPars->nRestartsRun = pPars->fBmcDecided = 0;
@@ -2166,19 +2220,24 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
     {
         Pdr2_PolicyStage_t * s = &p->Stages[i];
         Aig_Man_t * pWork;
-        abctime StageStart = Abc_Clock(), StageStop;
+        abctime StageStart = Abc_Clock(), StageStop, StageLimit = Deadline;
         int fLast = i == p->nStages - 1;
         // The GIA entry point already tried the simulation before conversion.
         if ( s->pCommand && !strcmp(s->pCommand, "burst") ) continue;
         if ( pPars->pFuncStop && pPars->pFuncStop(pPars->RunId) ) break;
-        if ( fChecked && (!s->Checked || (pPars->nPropLimit &&
+        if ( fChecked && (s->Checked <= PDR2_STAGE_DIRECT || (pPars->nPropLimit &&
              (s->Checked == PDR2_STAGE_STRIDE || s->Checked == PDR2_STAGE_WITNESS))) ) continue;
         if ( fChecked && s->Checked == PDR2_STAGE_TERNARY && (pPars->fUseAbs || pPars->nLiftSim == 2) )
             continue;
         Budget = s->nSeconds;
-        if ( Deadline )
+        if ( i < iOrdinary )
         {
-            abctime Left = Deadline - StageStart;
+            if ( StageStart >= PreludeStop ) continue;
+            if ( !StageLimit || PreludeStop < StageLimit ) StageLimit = PreludeStop;
+        }
+        if ( StageLimit )
+        {
+            abctime Left = StageLimit - StageStart;
             int Seconds;
             if ( Left <= 0 ) break;
             Seconds = 1 + (int)((Left - 1) / CLOCKS_PER_SEC);
@@ -2188,7 +2247,7 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         else if ( fLast && !fChecked ) Budget = 0;
         if ( fChecked ) Budget = Abc_MinInt(Budget, s->Checked == PDR2_STAGE_SEARCH ? 30 : 90);
         StageStop = Budget ? StageStart + (abctime)Budget * CLOCKS_PER_SEC : 0;
-        if ( Deadline && (!StageStop || StageStop > Deadline) ) StageStop = Deadline;
+        if ( StageLimit && (!StageStop || StageStop > StageLimit) ) StageStop = StageLimit;
         // Stage values precede defaults, so an explicit scheduled BMC budget
         // overrides the common zero budget without touching the environment.
         nOptions = 0;
@@ -2218,6 +2277,7 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
             Abc_Print( 1, "POLICY_JFTR conflicts=%s\n", Gip_OptionGet("PDR2_JFTR_CONFS") );
         Pdr2_ManSetDefaultParams(&Child);
         Child.iSchedule = fAmpdr ? PDR2_SCHED_AMPDR_DIRECT : PDR2_SCHED_DIRECT;
+        Child.fDisableJftr = pPars->fDisableJftr;
         Child.nRandomSeed = pPars->nRandomSeed;
         Child.nTimeOut = Budget;
         Child.timePolicyStop = StageStop;
@@ -2251,7 +2311,8 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         pWork = Aig_ManDupSimple(pModel);
         assert(Aig_ManCiNum(pWork) == Aig_ManCiNum(pAig) && Aig_ManCoNum(pWork) == Aig_ManCoNum(pAig));
         assert(Aig_ManRegNum(pWork) == Aig_ManRegNum(pAig));
-        if ( fChecked && (s->Checked == PDR2_STAGE_WITNESS || s->Checked == PDR2_STAGE_STRIDE) )
+        if ( (fChecked || (fAmpdr && pPars->fVerifyComplete)) &&
+             (s->Checked == PDR2_STAGE_WITNESS || s->Checked == PDR2_STAGE_STRIDE) )
             Result = Pdr2_ManCheckedProbe(pWork, vInit, &Child, s->Checked == PDR2_STAGE_STRIDE);
         else if ( s->pCommand && !strcmp(s->pCommand, "queue") )
             Result = Pdr2_PolicyQueue(pWork, &Child);
@@ -2270,7 +2331,8 @@ int Pdr2_ManSolvePolicy( Aig_Man_t * pAig, Vec_Int_t * vInit, Pdr2_Par_t * pPars
         else if ( s->pCommand && !strcmp(s->pCommand, "sample") )
             Result = Pdr2_ManSampleProperty(pWork, vInit, &Child, atoi(Gip_OptionGet("PDR2_SAMPLE")));
         else if ( s->pCommand && !strcmp(s->pCommand, "tail") )
-            Result = Pdr2_ManSolveTail(pWork, vInit, &Child, atoi(Gip_OptionGet("PDR2_TAIL_DEPTH")), fAmpdr);
+            Result = Pdr2_ManSolveTail(pWork, vInit, &Child, atoi(Gip_OptionGet("PDR2_TAIL_DEPTH")),
+                                       fAmpdr && !pPars->fVerifyComplete);
         else if ( s->pCommand && !strcmp(s->pCommand, "window") )
             Result = Pdr2_ManWindowBmc(pWork, vInit, &Child, Budget, atoi(Gip_OptionGet("PDR2_WINDOW")));
         else if ( s->pCommand && !strcmp(s->pCommand, "input-probe") ) Result = Pdr2_PolicyInputWitness(pWork, vInit, &Child);

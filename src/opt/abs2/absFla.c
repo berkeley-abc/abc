@@ -254,7 +254,8 @@ static void * Fla_ManProveThread( void * pData )
     int Result;
     s_pFlaWorker = p;
     Pdr2_ManSetDefaultParams( &Pars );
-    Pars.iSchedule = p->pPars->nProveMode ? PDR2_SCHED_DIRECT : PDR2_SCHED_CHECKED;
+    Pars.iSchedule = p->pPars->nProveMode ? PDR2_SCHED_DIRECT :
+        (p->pPars->fUseAmpdr ? PDR2_SCHED_AMPDR_CHECKED : PDR2_SCHED_CHECKED);
     Pars.timePolicyStop = p->clkStop;
     Pars.fSilent = 1;
     Pars.fVerify = 1;
@@ -264,7 +265,7 @@ static void * Fla_ManProveThread( void * pData )
         // The in-flight obligation may use one more slice before stopping.
         Pars.nPropLimit = (ABC_INT64_T)1000000 << p->nSlice;
     if ( !p->pPars->nProveMode && !p->fThreaded && (p->nSlice < 2 || (p->nSlice & 1)) )
-        Pars.iSchedule = PDR2_SCHED_TUNED_DIRECT;
+        Pars.iSchedule = p->pPars->fUseAmpdr ? PDR2_SCHED_AMPDR_DIRECT : PDR2_SCHED_TUNED_DIRECT;
     if ( p->pPars->nProveMode == 1 )
         Pars.fDynamic = Pars.fCtg = 0;
     else if ( p->pPars->nProveMode >= 2 )

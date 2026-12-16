@@ -1052,7 +1052,7 @@ int Ssw_RarSimulate( Aig_Man_t * pAig, Ssw_RarPars_t * pPars )
     int fMiter = 1;
     Ssw_RarMan_t * p;
     int r, f = -1;
-    abctime clk, clkTotal = Abc_Clock();
+    abctime clkTotal = Abc_Clock();
     abctime nTimeToStop = pPars->TimeOut ? pPars->TimeOut * CLOCKS_PER_SEC + Abc_Clock(): 0;
     abctime timeLastSolved = 0;
     int nNumRestart = 0;
@@ -1085,7 +1085,6 @@ int Ssw_RarSimulate( Aig_Man_t * pAig, Ssw_RarPars_t * pPars )
     {
         if ( pPars->pFuncProgress && pPars->pFuncProgress( pPars->pProgress, 0, (unsigned)r ) )
             goto finish;
-        clk = Abc_Clock();
         if ( fTryBmc )
         {
             Aig_Man_t * pNewAig = Saig_ManDupWithPhase( pAig, p->vInits );
@@ -1361,26 +1360,410 @@ static void Ssw_RarSimulateFast( Ssw_RarMan_t * p, Vec_Int_t * vInit, Vec_Int_t 
     }
 }
 
+
 /**Function*************************************************************
 
-  Synopsis    [Searches for a candidate trace using manager-owned random state.]
+  Synopsis    [Assigns simulation slots using the last use of each gate.]
 
-  Description [The caller owns the returned trace and must replay it before
-  accepting a result. The input graph and its counterexample are unchanged.
-  Retains legacy byte-pattern selection for bin settings 8 and 16 using only
-  256 counters per group. Counters saturate and inverse-square weights use
-  floating point. A found trace is
-  regenerated even if the search deadline expires during reconstruction.]
+  Description [Retains the original slots for inputs and outputs.]
+
+  SideEffects [Records the AND instruction boundary.]
+
+  SeeAlso     [Ssw_RarSimulatePairs]
+
+***********************************************************************/
+static Vec_Int_t * Ssw_RarPrepareLive( Ssw_RarMan_t * p, int * andSize )
+{
+    Aig_Man_t * g=p->pAig;
+    Aig_Obj_t * o;
+    int id, i, a, b, n = Aig_ManObjNumMax(g), w = p->pPars->nWords;
+    int * refs=ABC_CALLOC(int,n), * slots=ABC_ALLOC(int,n);
+    Vec_Int_t * spare=Vec_IntAlloc(Aig_ManNodeNum(g)), * ops=Vec_IntAlloc(3*Aig_ManNodeNum(g)+2*Aig_ManCoNum(g));
+    for ( i=0;i<n;i++ ) slots[i]=i;
+    Aig_ManForEachNodeReverse(g,o,i)
+    {
+        Vec_IntPush(spare,Aig_ObjId(o)); refs[Aig_ObjFaninId0(o)]++;refs[Aig_ObjFaninId1(o)]++;
+    }
+    Aig_ManForEachCo(g,o,i) refs[Aig_ObjFaninId0(o)]++;
+    Aig_ManForEachNode(g,o,i)
+    {
+        id=Aig_ObjId(o);a=Aig_ObjFaninId0(o);b=Aig_ObjFaninId1(o);
+        assert(Vec_IntSize(spare)>0);
+        slots[id] = Vec_IntPop(spare);
+        Vec_IntPush(ops,slots[id]*w);
+        Vec_IntPush(ops,Abc_Var2Lit(slots[a]*w,Aig_ObjFaninC0(o)));
+        Vec_IntPush(ops,Abc_Var2Lit(slots[b]*w,Aig_ObjFaninC1(o)));
+        if ( --refs[a]==0 && Aig_ObjIsNode(Aig_ManObj(g,a)) ) Vec_IntPush(spare,slots[a]);
+        if ( --refs[b]==0 && Aig_ObjIsNode(Aig_ManObj(g,b)) ) Vec_IntPush(spare,slots[b]);
+        if ( !refs[id] ) Vec_IntPush(spare,slots[id]);
+    }
+    *andSize=Vec_IntSize(ops);
+    Aig_ManForEachCo(g,o,i)
+    {
+        Vec_IntPush(ops,w*Aig_ObjId(o));
+        Vec_IntPush(ops,Abc_Var2Lit(slots[Aig_ObjFaninId0(o)]*w,Aig_ObjFaninC0(o)));
+    }
+    Vec_IntFree(spare);ABC_FREE(slots);ABC_FREE(refs);return ops;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__SSE2__) || defined(__ARM_NEON))
+typedef word Ssw_RarPair_t __attribute__((vector_size(16)));
+#endif
+
+/**Function*************************************************************
+
+  Synopsis    [Simulates one frame using paired words when available.]
+
+  Description []
+
+  SideEffects [Writes gate and output values into the simulation buffer.]
+
+  SeeAlso     [Ssw_RarPrepareLive]
+
+***********************************************************************/
+static void Ssw_RarSimulatePairs( Ssw_RarMan_t * p, Vec_Int_t * init, Vec_Int_t * ops, int andSize )
+{
+    int * ins=Vec_IntArray(ops), * end=ins+andSize, n=p->pPars->nWords, i;
+    word * data=p->pObjData;
+    if ( n==1 ) { Ssw_RarSimulateFast(p,init,ops,andSize);return; }
+    Ssw_RarManInitialize(p,init);
+    for ( ; ins<end;ins+=3 )
+    {
+        const word * x=data+(ins[1]>>1), * y=data+(ins[2]>>1);
+        word * z=data+ins[0],ax=-(word)(ins[1]&1),by=-(word)(ins[2]&1);
+        i=0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__SSE2__) || defined(__ARM_NEON))
+        {
+            Ssw_RarPair_t sign0={ax,ax},sign1={by,by};
+            for ( ; i+1<n;i+=2 )
+            {
+                Ssw_RarPair_t u,v;
+                memcpy(&u,x+i,16);memcpy(&v,y+i,16);
+                u=(u^sign0)&(v^sign1);memcpy(z+i,&u,16);
+            }
+        }
+#endif
+        for ( ;i<n;i++ ) z[i]=(x[i]^ax)&(y[i]^by);
+    }
+    end=Vec_IntLimit(ops);
+    for ( ;ins<end;ins+=2 )
+    {
+        const word * x=data+(ins[1]>>1);
+        word * z=data+ins[0],ax=-(word)(ins[1]&1);
+        i=0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__SSE2__) || defined(__ARM_NEON))
+        {
+            Ssw_RarPair_t sign={ax,ax};
+            for ( ;i+1<n;i+=2 )
+            {
+                Ssw_RarPair_t u;
+                memcpy(&u,x+i,16);u^=sign;memcpy(z+i,&u,16);
+            }
+        }
+#endif
+        for ( ;i<n;i++ ) z[i]=x[i]^ax;
+    }
+}
+
+typedef struct Ssw_RarGate_t_ {
+    int a, b, c;
+} Ssw_RarGate_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Builds instructions for AND, XOR and MUX simulation.]
+
+  Description [Reuses gate slots after their last use.]
+
+  SideEffects [Records the boundary between gates and output copies.]
+
+  SeeAlso     [Ssw_RarFusedSimulate]
+
+***********************************************************************/
+static Vec_Int_t * Ssw_RarFusedPrepare( Ssw_RarMan_t * p, int * end )
+{
+    Aig_Man_t * g = p->pAig;
+    Aig_Obj_t * o, * a, * b, * c;
+    int i, j, source, n = Aig_ManObjNumMax(g), words = p->pPars->nWords;
+    int * uses, * slots;
+    Ssw_RarGate_t * gates;
+    Vec_Int_t * spare, * ops;
+    int useXor, useMux;
+    uses=ABC_CALLOC(int,n); slots=ABC_ALLOC(int,n); gates=ABC_ALLOC(Ssw_RarGate_t,n);
+    spare=Vec_IntAlloc(Aig_ManNodeNum(g));
+    ops=Vec_IntAlloc(4*Aig_ManNodeNum(g)+2*Aig_ManCoNum(g));
+    for ( i=0; i<n; i++ ) slots[i]=i;
+    Aig_ManForEachCo(g,o,i) uses[Aig_ObjFaninId0(o)]++;
+    Aig_ManForEachNodeReverse(g,o,i)
+    {
+        int id=Aig_ObjId(o);
+        Vec_IntPush(spare,id);
+        if ( !uses[id] ) continue;
+        a=Aig_ObjChild0(o); b=Aig_ObjChild1(o); c=NULL;
+        useXor=useMux=0;
+        if ( Aig_ObjRefs(Aig_Regular(a))==1 || Aig_ObjRefs(Aig_Regular(b))==1 )
+        {
+            useXor=Aig_ObjRecognizeExor(o,&a,&b);
+            if ( !useXor && Aig_ObjIsMuxType(o) )
+            {
+                c=Aig_ObjRecognizeMux(o,&a,&b);
+                useMux=1;
+            }
+        }
+        gates[id].a=Aig_ObjToLit(a);
+        gates[id].b=Aig_ObjToLit(b);
+        gates[id].c=useMux ? Aig_ObjToLit(c) : useXor ? -2 : -1;
+        uses[Aig_ObjId(Aig_Regular(a))]++;
+        uses[Aig_ObjId(Aig_Regular(b))]++;
+        if ( c ) uses[Aig_ObjId(Aig_Regular(c))]++;
+    }
+    Aig_ManForEachNode(g,o,i)
+    {
+        int id=Aig_ObjId(o), lit[3], k;
+        if ( !uses[id] ) continue;
+        lit[0]=gates[id].a; lit[1]=gates[id].b; lit[2]=gates[id].c;
+        slots[id]=Vec_IntPop(spare);
+        Vec_IntPush(ops,slots[id]*words);
+        for ( k=0; k<3; k++ )
+        {
+            j=lit[k];
+            Vec_IntPush(ops,j<0 ? j : Abc_Var2Lit(slots[Abc_Lit2Var(j)]*words,Abc_LitIsCompl(j)));
+        }
+        for ( k=0; k<3 && lit[k]>=0; k++ )
+        {
+            source=Abc_Lit2Var(lit[k]);
+            if ( --uses[source]==0 && Aig_ObjIsNode(Aig_ManObj(g,source)) ) Vec_IntPush(spare,slots[source]);
+        }
+    }
+    *end=Vec_IntSize(ops);
+    Aig_ManForEachCo(g,o,i)
+    {
+        Vec_IntPush(ops,words*Aig_ObjId(o));
+        Vec_IntPush(ops,Abc_Var2Lit(slots[Aig_ObjFaninId0(o)]*words,Aig_ObjFaninC0(o)));
+    }
+    Vec_IntFree(spare); ABC_FREE(slots); ABC_FREE(uses); ABC_FREE(gates);
+    return ops;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__SSE2__) || defined(__ARM_NEON))
+/**Function*************************************************************
+
+  Synopsis    [Loads two simulation words without requiring vector alignment.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Ssw_RarStore]
+
+***********************************************************************/
+static inline Ssw_RarPair_t Ssw_RarLoad( const word * p )
+{
+    Ssw_RarPair_t data;
+    memcpy(&data,p,sizeof(data));
+    return data;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Stores two simulation words without requiring vector alignment.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Ssw_RarLoad]
+
+***********************************************************************/
+static inline void Ssw_RarStore( word * p, Ssw_RarPair_t data )
+{
+    memcpy(p,&data,sizeof(data));
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simulates a frame of AND, XOR and MUX gates in word pairs.]
+
+  Description [Handles a trailing single word when the width is odd.]
+
+  SideEffects [Updates the simulation buffer.]
+
+  SeeAlso     [Ssw_RarFusedPrepare]
+
+***********************************************************************/
+static void Ssw_RarFusedSimulate( Ssw_RarMan_t * p, Vec_Int_t * init, Vec_Int_t * ops, int end )
+{
+    int * ins=Vec_IntArray(ops), * stop=ins+end, n=p->pPars->nWords, k;
+    word * data=p->pObjData;
+    Ssw_RarManInitialize(p,init);
+    for ( ; ins<stop; ins+=4 )
+    {
+        word * dst=data+ins[0];
+        const word * a=data+(ins[1]>>1), * b=data+(ins[2]>>1);
+        word x=-(word)(ins[1]&1), y=-(word)(ins[2]&1);
+        Ssw_RarPair_t xx={x,x}, yy={y,y};
+        if ( ins[3]==-1 )
+        {
+            for ( k=0; k+1<n; k+=2 )
+                Ssw_RarStore(dst+k,(Ssw_RarLoad(a+k)^xx)&(Ssw_RarLoad(b+k)^yy));
+            if ( k<n ) dst[k]=(a[k]^x)&(b[k]^y);
+        }
+        else if ( ins[3]==-2 )
+        {
+            xx^=yy;
+            for ( k=0; k+1<n; k+=2 )
+                Ssw_RarStore(dst+k,Ssw_RarLoad(a+k)^Ssw_RarLoad(b+k)^xx);
+            if ( k<n ) dst[k]=a[k]^b[k]^x^y;
+        }
+        else
+        {
+            const word * s=data+(ins[3]>>1);
+            for ( k=0; k+1<n; k+=2 )
+            {
+                Ssw_RarPair_t select=Ssw_RarLoad(s+k);
+                Ssw_RarStore(dst+k,((Ssw_RarLoad(a+k)^xx)&select)|((Ssw_RarLoad(b+k)^yy)&~select));
+            }
+            if ( k<n ) dst[k]=((a[k]^x)&s[k])|((b[k]^y)&~s[k]);
+        }
+    }
+    for ( stop=Vec_IntLimit(ops); ins<stop; ins+=2 )
+    {
+        word * dst=data+ins[0], sign=-(word)(ins[1]&1);
+        const word * a=data+(ins[1]>>1);
+        Ssw_RarPair_t signs={sign,sign};
+        for ( k=0; k+1<n; k+=2 ) Ssw_RarStore(dst+k,Ssw_RarLoad(a+k)^signs);
+        if ( k<n ) dst[k]=a[k]^sign;
+    }
+}
+#else
+/**Function*************************************************************
+
+  Synopsis    [Simulates a frame of AND, XOR and MUX gates with scalar words.]
+
+  Description []
+
+  SideEffects [Updates the simulation buffer.]
+
+  SeeAlso     [Ssw_RarFusedPrepare]
+
+***********************************************************************/
+static void Ssw_RarFusedSimulate( Ssw_RarMan_t * p, Vec_Int_t * init, Vec_Int_t * ops, int end )
+{
+    int * ins = Vec_IntArray(ops), * stop = ins+end, n = p->pPars->nWords;
+    word * data = p->pObjData;
+    int k;
+    Ssw_RarManInitialize(p,init);
+    for ( ; ins<stop; ins+=4 )
+    {
+        word * dst=data+ins[0];
+        const word * a=data+(ins[1]>>1), * b=data+(ins[2]>>1);
+        word x=-(word)(ins[1]&1), y=-(word)(ins[2]&1);
+        if ( ins[3]==-1 )
+            for ( k=0; k<n; k++ ) dst[k]=(a[k]^x)&(b[k]^y);
+        else if ( ins[3]==-2 )
+            for ( k=0; k<n; k++ ) dst[k]=a[k]^b[k]^x^y;
+        else
+        {
+            const word * sel=data+(ins[3]>>1);
+            assert(!(ins[3]&1));
+            for ( k=0; k<n; k++ ) dst[k]=((a[k]^x)&sel[k])|((b[k]^y)&~sel[k]);
+        }
+    }
+    for ( stop=Vec_IntLimit(ops); ins<stop; ins+=2 )
+    {
+        word * dst=data+ins[0], sign=-(word)(ins[1]&1);
+        const word * a=data+(ins[1]>>1);
+        for ( k=0; k<n; k++ ) dst[k]=a[k]^sign;
+    }
+}
+#endif
+
+/**Function*************************************************************
+
+  Synopsis    [Selects the rarest patterns for the next simulation round.]
+
+  Description [Scores patterns in groups of eight partitions.]
+
+  SideEffects [Updates counts, selected pattern indices and input states.]
+
+  SeeAlso     [Ssw_RarFindCexGiaInt]
+
+***********************************************************************/
+static void Ssw_RarTransfer( Ssw_RarMan_t * p, Vec_Int_t * init )
+{
+    enum { groupTile=8 };
+    double weights[groupTile][256];
+    int chosen[256], nChosen=0, ng=p->nGroups, nWords=p->pPars->nWords, np=nWords*64;
+    int group, width, pat, i, k, j;
+    size_t stride=(size_t)p->nWordsReg*sizeof(word);
+    const unsigned char * data=(const unsigned char *)p->pPatData;
+    assert(nWords>=8 && nWords<=256 && p->fPrivateRandom && p->nBinShift==8);
+    Ssw_RarTranspose(p);
+    for ( pat=0; pat<np; pat++ ) p->pPatCosts[pat]=0.;
+    for ( group=0; group<ng; group+=groupTile )
+    {
+        width=Abc_MinInt(ng-group,groupTile);
+        for ( pat=0; pat<np; pat++ )
+        {
+            const unsigned char * row=data+(size_t)pat*stride+group;
+            for ( i=0; i<width; i++ )
+            {
+                int * counter=&p->pRarity[(group+i)*256+row[i]];
+                if ( *counter<INT_MAX ) (*counter)++;
+            }
+        }
+        for ( i=0; i<width; i++ )
+        {
+            const int * counts=p->pRarity+(group+i)*256;
+            for ( j=0; j<256; j++ )
+            {
+                double n=counts[j];
+                weights[i][j]=n ? 1./(n*n) : 0.;
+            }
+        }
+        for ( pat=0; pat<np; pat++ )
+        {
+            const unsigned char * row=data+(size_t)pat*stride+group;
+            double score=p->pPatCosts[pat];
+            for ( i=0; i<width; i++ ) score+=weights[i][row[i]];
+            p->pPatCosts[pat]=score;
+        }
+    }
+    for ( pat=0; pat<np; pat++ )
+    {
+        double score=p->pPatCosts[pat];
+        if ( nChosen==nWords && score<=p->pPatCosts[chosen[nChosen-1]] ) continue;
+        if ( nChosen<nWords ) nChosen++;
+        for ( i=nChosen-1; i>0 && score>p->pPatCosts[chosen[i-1]]; i-- )
+            chosen[i]=chosen[i-1];
+        chosen[i]=pat;
+    }
+    Vec_IntClear(init);
+    for ( i=0; i<nChosen; i++ )
+    {
+        unsigned * bits=(unsigned *)Ssw_RarPatSim(p,chosen[i]);
+        p->pPatCosts[chosen[i]]=-ABC_INFINITY;
+        for ( k=0; k<Aig_ManRegNum(p->pAig); k++ ) Vec_IntPush(init,Abc_InfoHasBit(bits,k));
+        Vec_IntPush(p->vPatBests,chosen[i]);
+    }
+    assert(nChosen==nWords && Vec_IntSize(init)==Aig_ManRegNum(p->pAig)*nWords);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs the private rarity search with the selected simulator.]
+
+  Description [Returns a candidate trace for replay by the caller.]
 
   SideEffects [Updates progress callbacks and the parameter result fields.]
 
-  SeeAlso     [Ssw_RarSimulateGia]
+  SeeAlso     [Ssw_RarFindCexGia Ssw_RarFindCexGiaMultiword]
 
 ***********************************************************************/
-Abc_Cex_t * Ssw_RarFindCexGia( Gia_Man_t * pGia, Ssw_RarPars_t * pPars )
+static Abc_Cex_t * Ssw_RarFindCexGiaInt( Gia_Man_t * pGia, Ssw_RarPars_t * pPars, int fMultiword )
 {
     Vec_Int_t * vOps;
-    int nAndOps;
+    int nAndOps, fFused;
     Ssw_RarMan_t * p;
     Aig_Man_t * pAig;
     Abc_Cex_t * pCex = NULL;
@@ -1399,7 +1782,13 @@ Abc_Cex_t * Ssw_RarFindCexGia( Gia_Man_t * pGia, Ssw_RarPars_t * pPars )
     pAig = Gia_ManToAigSimple( pGia );
     p = Ssw_RarManStart( pAig, pPars, 1 );
     p->vInits = Vec_IntStart( Aig_ManRegNum(pAig) * pPars->nWords );
-    vOps = Ssw_RarPrepareFast( p, &nAndOps );
+    fFused = fMultiword && pPars->nWords >= 8;
+    if ( fFused )
+        vOps = Ssw_RarFusedPrepare( p, &nAndOps );
+    else if ( fMultiword && pPars->nWords > 1 )
+        vOps = Ssw_RarPrepareLive( p, &nAndOps );
+    else
+        vOps = Ssw_RarPrepareFast( p, &nAndOps );
     Ssw_RarPrivateReset( p, Seed );
     for ( Round = 0; ; Round++ )
     {
@@ -1413,7 +1802,11 @@ Abc_Cex_t * Ssw_RarFindCexGia( Gia_Man_t * pGia, Ssw_RarPars_t * pPars )
             if ( pPars->pFuncProgress && pPars->pFuncProgress(pPars->pProgress, 0, (unsigned)Frame) )
                 goto finish;
             if ( Deadline && Abc_Clock() >= Deadline ) goto finish;
-            Ssw_RarSimulateFast( p, f ? NULL : p->vInits, vOps, nAndOps );
+            if ( fFused )
+                Ssw_RarFusedSimulate( p, f ? NULL : p->vInits, vOps, nAndOps );
+            else if ( fMultiword && pPars->nWords > 1 )
+                Ssw_RarSimulatePairs( p, f ? NULL : p->vInits, vOps, nAndOps );
+            else Ssw_RarSimulateFast( p, f ? NULL : p->vInits, vOps, nAndOps );
             if ( !Ssw_RarManCheckNonConstOutputs(p, Frame, Abc_Clock() - Start) ) continue;
             if ( (ABC_INT64_T)Saig_ManPiNum(pAig) * (Frame + 1) + Aig_ManRegNum(pAig) > INT_MAX - 32 )
                 goto finish;
@@ -1430,6 +1823,7 @@ Abc_Cex_t * Ssw_RarFindCexGia( Gia_Man_t * pGia, Ssw_RarPars_t * pPars )
             Vec_IntClear( p->vPatBests );
             Restarts++;
         }
+        else if ( fFused ) Ssw_RarTransfer( p, p->vInits );
         else Ssw_RarTransferPatterns( p, p->vInits );
     }
 finish:
@@ -1437,6 +1831,43 @@ finish:
     Ssw_RarManStop( p );
     Aig_ManStop( pAig );
     return pCex;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Searches for a candidate trace using manager-owned random state.]
+
+  Description [The caller owns the returned trace and must replay it before
+  accepting a result. The input graph and its counterexample are unchanged.
+  Retains legacy byte-pattern selection for bin settings 8 and 16 using only
+  256 counters per group. Counters saturate and inverse-square weights use
+  floating point. A found trace is
+  regenerated even if the search deadline expires during reconstruction.]
+
+  SideEffects [Updates progress callbacks and the parameter result fields.]
+
+  SeeAlso     [Ssw_RarSimulateGia]
+
+***********************************************************************/
+Abc_Cex_t * Ssw_RarFindCexGia( Gia_Man_t * pGia, Ssw_RarPars_t * pPars )
+{
+    return Ssw_RarFindCexGiaInt( pGia, pPars, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Searches for a candidate trace with multiword simulation.]
+
+  Description [The caller owns the returned trace and must replay it.]
+
+  SideEffects [Updates progress callbacks and the parameter result fields.]
+
+  SeeAlso     [Ssw_RarFindCexGia]
+
+***********************************************************************/
+Abc_Cex_t * Ssw_RarFindCexGiaMultiword( Gia_Man_t * pGia, Ssw_RarPars_t * pPars )
+{
+    return Ssw_RarFindCexGiaInt( pGia, pPars, 1 );
 }
 
 /**Function*************************************************************

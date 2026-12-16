@@ -31,6 +31,7 @@ struct Gip_Options_t_
     const Gip_Options_t * pOverrides;
 };
 extern const char * Gip_OptionGet( const char * pName );
+extern const char * Gip_OptionLookup( const char * pName, int fUseEnv );
 extern void Gip_OptionsPush( Gip_Options_t * p );
 extern void Gip_OptionsPop( Gip_Options_t * p );
 

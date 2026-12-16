@@ -56,7 +56,7 @@ static int Cnf_LeafCompare( Aig_Obj_t ** pp1, Aig_Obj_t ** pp2 )
 
 void Cnf_CollectLeaves_rec( Aig_Obj_t * pRoot, Aig_Obj_t * pObj, Vec_Ptr_t * vSuper, int fStopCompl )
 {
-    if ( pRoot != pObj && (pObj->fMarkA || (fStopCompl && Aig_IsComplement(pObj))) )
+    if ( pRoot != pObj && ((fStopCompl && Aig_IsComplement(pObj)) || pObj->fMarkA) )
     {
         if ( vSuper->nSize < CNF_LEAF_LINEAR_MAX )
             Vec_PtrPushUnique( vSuper, fStopCompl ? pObj : Aig_Regular(pObj) );
