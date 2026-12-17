@@ -424,13 +424,20 @@ static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint3
     if (model->cells[local].invalid)
         return false;
     bool sequential = sn_lib_cell_is_sequential(model, local);
+    // A macro may tie some outputs to constants and leave the others without a function; it is still unmodeled.
+    bool unmodeled_output = false;
     for (uint32_t i = 0; i < library->cells[cell].output_count; i++)
     {
         const sn_lib_pin_t* pin = &model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)];
-        if (pin->invalid || pin->three_state != SN_LIB_NONE || (!sequential && pin->function != SN_LIB_NONE))
+        if (pin->invalid || pin->three_state != SN_LIB_NONE)
             return false;
+        if (pin->function == SN_LIB_NONE)
+            unmodeled_output = true;
     }
-    return sequential ? sn_library_ff(library, cell) != NULL : allow_unmodeled;
+    // Multi-state sequential cells (statetable) have no single-FF model but can still be opaque in the explicit mode.
+    if (sequential)
+        return sn_library_ff(library, cell) != NULL || allow_unmodeled;
+    return allow_unmodeled && unmodeled_output;
 }
 
 // Cost and verification require a real flip-flop model.
