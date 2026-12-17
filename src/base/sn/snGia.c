@@ -80,11 +80,49 @@ Gia_Man_t * Sn_DesignToGia2( const sn_design_t * pDesign, sn_module_id_t Top,
     return Sn_DesignToGiaImpl(pDesign, Top, pOptions, pBoundary, pResult, 1, pReport);
 }
 
+// Name set for duplicate detection; Abc_Nam_t uses 32-bit offsets and overflows
+// once the names of a large flat design exceed 2 GB.
+typedef struct Sn_NameSet_t_ { char ** pSlots; size_t nCap, nUsed; } Sn_NameSet_t;
+static size_t Sn_NameHash( const char * pStr )
+{
+    uint64_t h = UINT64_C(1469598103934665603);
+    for ( ; *pStr; pStr++ )
+        h = (h ^ (unsigned char)*pStr) * UINT64_C(1099511628211);
+    return (size_t)(h ^ (h >> 32));
+}
+static void Sn_NameSetInsertRaw( Sn_NameSet_t * p, char * pStr )
+{
+    size_t i = Sn_NameHash(pStr) & (p->nCap - 1);
+    while ( p->pSlots[i] ) i = (i + 1) & (p->nCap - 1);
+    p->pSlots[i] = pStr;
+}
+// Returns 1 when an equal name is already stored; otherwise stores pStr (not copied).
+static int Sn_NameSetFindOrAdd( Sn_NameSet_t * p, char * pStr )
+{
+    size_t i;
+    if ( p->nUsed * 2 >= p->nCap )
+    {
+        char ** pOld = p->pSlots;
+        size_t nOld = p->nCap, k;
+        p->nCap = nOld ? nOld * 2 : 1024;
+        p->pSlots = ABC_CALLOC( char *, p->nCap );
+        for ( k = 0; k < nOld; k++ )
+            if ( pOld[k] ) Sn_NameSetInsertRaw( p, pOld[k] );
+        ABC_FREE( pOld );
+    }
+    for ( i = Sn_NameHash(pStr) & (p->nCap - 1); p->pSlots[i]; i = (i + 1) & (p->nCap - 1) )
+        if ( !strcmp(p->pSlots[i], pStr) )
+            return 1;
+    p->pSlots[i] = pStr;
+    p->nUsed++;
+    return 0;
+}
+
 void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
                      sn_module_id_t Top, const sn_blast_boundary_t * pBoundary, int fOmitLoops,
                             int * pNonCanonical, int * pDuplicates )
 {
-    Abc_Nam_t * pNam = Abc_NamStart( (int)(pBoundary->cis.size + pBoundary->cos.size) + 16, 32 );
+    Sn_NameSet_t Names = {0};
     int nNonCanonical = 0, nDuplicates = 0;
     size_t i;
     assert( pGia && (fOmitLoops || (size_t)Gia_ManCiNum(pGia) == pBoundary->cis.size) );
@@ -105,30 +143,26 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
             continue;
         bool fCanonical = true;
         char * pName = sn_blast_boundary_bit_name( pDesign, pBoundary, pBit, &fCanonical );
-        int fFound = 0, nSuffix = 1;
-        Abc_NamStrFindOrAdd( pNam, pName, &fFound );
-        if ( fFound )
+        int nSuffix = 1;
+        char * pCopy = Abc_UtilStrsav( pName );
+        free( pName );
+        pName = pCopy;
+        if ( Sn_NameSetFindOrAdd( &Names, pName ) )
         {
             size_t Length = strlen( pName );
             char * pUnique = ABC_ALLOC( char, Length + 24 );
             do
                 snprintf( pUnique, Length + 24, "%s#%d", pName, ++nSuffix );
-            while ( Abc_NamStrFindOrAdd(pNam, pUnique, &fFound), fFound );
-            free( pName );
-            pName = Abc_UtilStrsav( pUnique );
-            ABC_FREE( pUnique );
+            while ( Sn_NameSetFindOrAdd( &Names, pUnique ) );
+            // pUnique is now owned by the set and the name vector
+            ABC_FREE( pName );
+            pName = pUnique;
             nDuplicates++;
-        }
-        else
-        {
-            char * pCopy = Abc_UtilStrsav( pName );
-            free( pName );
-            pName = pCopy;
         }
         nNonCanonical += !fCanonical;
         Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, pName );
     }
-    Abc_NamStop( pNam );
+    ABC_FREE( Names.pSlots );
     assert( Vec_PtrSize(pGia->vNamesIn) == Gia_ManCiNum(pGia) );
     assert( Vec_PtrSize(pGia->vNamesOut) == Gia_ManCoNum(pGia) );
     ABC_FREE( pGia->pName );
