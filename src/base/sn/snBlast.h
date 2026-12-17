@@ -33,6 +33,98 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// MiniAIG does not simplify, so a flat design with many tie-offs and constant
+// shift/mux operands would otherwise exhaust the node limit. Fold trivial
+// cases here before creating nodes.
+typedef struct sn_blast_hash_entry_t { int lo, hi, lit; } sn_blast_hash_entry_t;
+static sn_blast_hash_entry_t* sn_blast_hash_table;
+static size_t sn_blast_hash_cap, sn_blast_hash_used;
+
+static inline size_t sn_blast_hash_slot(int lo, int hi, size_t mask)
+{
+    uint64_t h = ((uint64_t)(uint32_t)lo << 32 | (uint32_t)hi) * UINT64_C(0x9E3779B97F4A7C15);
+    return (size_t)(h >> 29) & mask;
+}
+static inline void sn_blast_hash_insert(int lo, int hi, int lit)
+{
+    size_t mask = sn_blast_hash_cap - 1, i = sn_blast_hash_slot(lo, hi, mask);
+    while (sn_blast_hash_table[i].lit >= 0) i = (i + 1) & mask;
+    sn_blast_hash_table[i] = (sn_blast_hash_entry_t){lo, hi, lit};
+}
+static inline int sn_blast_mini_and(Mini_Aig_t* p, int x, int y)
+{
+    if (x == 0 || y == 0 || x == (y ^ 1)) return 0;
+    if (x == 1) return y;
+    if (y == 1 || x == y) return x;
+    int lo = x < y ? x : y, hi = x < y ? y : x;
+    // Structural hashing; each hit is verified against this AIG's own fanins,
+    // so entries left by another AIG are harmless.
+    if (sn_blast_hash_used * 2 >= sn_blast_hash_cap)
+    {
+        sn_blast_hash_entry_t* old = sn_blast_hash_table;
+        size_t old_cap = sn_blast_hash_cap;
+        sn_blast_hash_cap = old_cap ? old_cap * 2 : 1u << 16;
+        sn_blast_hash_table = (sn_blast_hash_entry_t*)malloc(sn_blast_hash_cap * sizeof(sn_blast_hash_entry_t));
+        assert(sn_blast_hash_table);
+        for (size_t i = 0; i < sn_blast_hash_cap; i++) sn_blast_hash_table[i].lit = -1;
+        for (size_t i = 0; i < old_cap; i++)
+            if (old[i].lit >= 0) sn_blast_hash_insert(old[i].lo, old[i].hi, old[i].lit);
+        free(old);
+    }
+    size_t mask = sn_blast_hash_cap - 1, i = sn_blast_hash_slot(lo, hi, mask);
+    for (; sn_blast_hash_table[i].lit >= 0; i = (i + 1) & mask)
+    {
+        const sn_blast_hash_entry_t* e = &sn_blast_hash_table[i];
+        if (e->lo == lo && e->hi == hi && e->lit + 1 < p->nSize && p->pArray[e->lit] == lo &&
+            p->pArray[e->lit + 1] == hi)
+            return e->lit;
+    }
+    int lit = Mini_AigAnd(p, lo, hi);
+    sn_blast_hash_table[i] = (sn_blast_hash_entry_t){lo, hi, lit};
+    sn_blast_hash_used++;
+    return lit;
+}
+static inline int sn_blast_mini_or(Mini_Aig_t* p, int x, int y)
+{
+    return sn_blast_mini_and(p, x ^ 1, y ^ 1) ^ 1;
+}
+static inline int sn_blast_mini_mux(Mini_Aig_t* p, int c, int hi, int lo)
+{
+    if (c == 1 || hi == lo) return hi;
+    if (c == 0) return lo;
+    return sn_blast_mini_or(p, sn_blast_mini_and(p, c, hi), sn_blast_mini_and(p, c ^ 1, lo));
+}
+static inline int sn_blast_mini_xor(Mini_Aig_t* p, int x, int y)
+{
+    if (x == 0) return y;
+    if (y == 0) return x;
+    if (x == 1) return y ^ 1;
+    if (y == 1) return x ^ 1;
+    if (x == y) return 0;
+    if (x == (y ^ 1)) return 1;
+    return sn_blast_mini_mux(p, x, y ^ 1, y);
+}
+#define Mini_AigAnd sn_blast_mini_and
+#define Mini_AigOr sn_blast_mini_or
+#define Mini_AigMux sn_blast_mini_mux
+#define Mini_AigXor sn_blast_mini_xor
+
+static inline int sn_blast_mini_and_multi(Mini_Aig_t* p, int* lits, int count)
+{
+    assert(count > 0);
+    while (count > 1)
+    {
+        int i;
+        for (i = 0; i < count / 2; i++)
+            lits[i] = sn_blast_mini_and(p, lits[2 * i], lits[2 * i + 1]);
+        if (count & 1)
+            lits[i++] = lits[count - 1];
+        count = i;
+    }
+    return lits[0];
+}
+#define Mini_AigAndMulti sn_blast_mini_and_multi
+
 ABC_NAMESPACE_HEADER_START
 
 typedef enum sn_blast_mul_mode_t
