@@ -203,6 +203,17 @@ fail:
     return NULL;
 }
 
+// Writers that cannot be mapped to distinct words are lowered with priority:
+// the highest-numbered port wins when several write the same word. This needs
+// every port on one clock.
+static inline bool sn_lower_mem_same_write_clock(const sn_module_t* m, sn_obj_id_t mem)
+{
+    sn_obj_id_t clock = sn_obj_fanin(m, sn_obj_mem_write(m, mem, 0), SN_MEM_WRITE_CLOCK);
+    for (uint32_t i = 1; i < sn_obj_mem_write_count(m, mem); i++)
+        if (sn_obj_fanin(m, sn_obj_mem_write(m, mem, i), SN_MEM_WRITE_CLOCK) != clock) return false;
+    return true;
+}
+
 // One writer, or validated disjoint constant writers, has unambiguous NBA
 // semantics. Each address becomes a word register;
 // a clocked read adds a separate enabled register and observes pre-write data.
@@ -215,11 +226,17 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
     uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
     uint32_t write_count = sn_obj_mem_write_count(m, mem);
     sn_obj_id_t* writers = NULL;
+    bool priority = false;
     *error = NULL;
     if (write_count > 1)
     {
         writers = sn_lower_mem_writer_map(m, mem, error);
-        if (!writers) return false;
+        if (!writers)
+        {
+            if (!sn_lower_mem_same_write_clock(m, mem)) return false;
+            *error = NULL;
+            priority = true;
+        }
     }
     sn_obj_id_t in = sn_mem_in(m, mem), data = sn_obj_mem_init_data(m, mem);
     sn_obj_id_t mask = sn_obj_mem_init_mask(m, mem);
@@ -287,7 +304,20 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
             free(identity);
         }
         sn_obj_id_t enable = zero, next = reg.out;
-        if (word_write != SN_INVALID_ID)
+        if (priority)
+        {
+            enable = zero;
+            for (uint32_t j = 0; j < write_count; j++)
+            {
+                sn_obj_id_t w = sn_obj_mem_write(m, mem, j);
+                sn_obj_id_t sel = sn_lower_mem_decode(m, sn_obj_fanin(m, w, SN_MEM_WRITE_ADDRESS), i);
+                sn_obj_id_t we = sn_obj_fanin(m, w, SN_MEM_WRITE_ENABLE);
+                if (we != SN_INVALID_ID) sel = sn_lower_mem_op2(m, SN_BIT_AND, 1, sel, we);
+                enable = sn_lower_mem_op2(m, SN_BIT_OR, 1, enable, sel);
+                next = sn_module_add_mux(m, sel, sn_obj_fanin(m, w, SN_MEM_WRITE_DATA), next, NULL);
+            }
+        }
+        else if (word_write != SN_INVALID_ID)
         {
             enable = sn_lower_mem_decode(m, sn_obj_fanin(m, word_write, SN_MEM_WRITE_ADDRESS), i);
             sn_obj_id_t we = sn_obj_fanin(m, word_write, SN_MEM_WRITE_ENABLE);
@@ -367,6 +397,28 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
         uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
         uint64_t bits = (uint64_t)width * depth;
         char* full = sn_lower_mem_path(path, m, mem);
+        const char* error = NULL;
+        if (sn_lower_mem_selected(ctx, full, bits))
+        {
+            error = bits > UINT32_MAX ? "storage width exceeds supported limit" : NULL;
+            if (!error && sn_obj_mem_write_count(m, mem) > 1)
+            {
+                error = "multiple write ports; -c supports disjoint constant addresses on one clock";
+                if (ctx->constant_writers)
+                {
+                    sn_obj_id_t* writers = sn_lower_mem_writer_map(m, mem, &error);
+                    free(writers);
+                    if (error && sn_lower_mem_same_write_clock(m, mem)) error = NULL;
+                }
+            }
+            if (error && ctx->all)
+            {
+                // Bulk selection leaves memories it cannot lower unchanged.
+                if (ctx->preview) fprintf(ctx->out, "Skipping %s: %s.\n", full, error);
+                free(full);
+                continue;
+            }
+        }
         if (sn_lower_mem_selected(ctx, full, bits))
         {
             chosen[i] = 1;
@@ -383,16 +435,6 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
                     if (sn_obj_fanin(m, read, SN_MEM_READ_MEMORY) != mem) continue;
                     ctx->mux_bits += (uint64_t)width * depth;
                     if (sn_obj_fanin(m, read, SN_MEM_READ_CLOCK) != SN_INVALID_ID) ctx->read_reg_bits += width;
-                }
-                const char* error = bits > UINT32_MAX ? "storage width exceeds supported limit" : NULL;
-                if (!error && sn_obj_mem_write_count(m, mem) > 1)
-                {
-                    error = "multiple write ports; -c supports disjoint constant addresses on one clock";
-                    if (ctx->constant_writers)
-                    {
-                        sn_obj_id_t* writers = sn_lower_mem_writer_map(m, mem, &error);
-                        free(writers);
-                    }
                 }
                 if (error)
                 {
