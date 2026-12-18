@@ -1089,6 +1089,23 @@ void Abc_SclDumpGenlib( char * pFileName, SC_Lib * p, float SlewInit, float Gain
     fclose( pFile );
     printf( "Written GENLIB library with %d gates into file \"%s\".\n", nCellCount, FileName );
 }
+typedef enum {
+    SCL_GENLIB_INSTALL, // read_lib / read_scl: warn, no genlib is installed
+    SCL_GENLIB_MAP      // map: error, mapping cannot proceed
+} Scl_GenlibUse_t;
+
+// mappers need at least 3 cell classes (buffer, inverter, logic gate)
+static int Abc_SclCheckGenlibClasses( SC_Lib * p, Scl_GenlibUse_t Use )
+{
+    int nClasses = Abc_SclLibClassNum( p );
+    if ( nClasses >= 3 )
+        return 1;
+    if ( Use == SCL_GENLIB_MAP )
+        Abc_Print( -1, "The genlib of the current library has only %d cell classes (at least 3 are needed), so it is unusable.\n", nClasses );
+    else
+        Abc_Print( 0, "The genlib of the current library has only %d cell classes (at least 3 are needed), so it is unusable; no genlib is installed.\n", nClasses );
+    return 0;
+}
 Mio_Library_t * Abc_SclDeriveGenlib( void * pScl, void * pMio, float SlewInit, float Gain, int nGatesMin, int fVerbose )
 {
     int nCellCount = 0;
@@ -1096,6 +1113,8 @@ Mio_Library_t * Abc_SclDeriveGenlib( void * pScl, void * pMio, float SlewInit, f
     float Slew = (SlewInit == 0) ? Abc_SclComputeAverageSlew(p) : SlewInit;
     Vec_Str_t * vStr;
     Mio_Library_t * pLib;
+    if ( !Abc_SclCheckGenlibClasses( p, SCL_GENLIB_MAP ) )
+        return NULL;
     if ( pMio == NULL )
         vStr = Abc_SclProduceGenlibStr( p, Slew, Gain, nGatesMin, 0, &nCellCount );
     else
@@ -1120,12 +1139,18 @@ Mio_Library_t * Abc_SclDeriveGenlib( void * pScl, void * pMio, float SlewInit, f
   SeeAlso     []
 
 ***********************************************************************/
-void Abc_SclInstallGenlib( void * pScl, float SlewInit, float Gain, int fUseAll, int nGatesMin )
+int Abc_SclInstallGenlib( void * pScl, float SlewInit, float Gain, int fUseAll, int nGatesMin )
 {
     SC_Lib * p = (SC_Lib *)pScl;
     Vec_Str_t * vStr, * vStr2;
-    float Slew = (SlewInit == 0) ? Abc_SclComputeAverageSlew(p) : SlewInit;
+    float Slew;
     int RetValue, nGateCount = SC_LibCellNum(p);
+    if ( !Abc_SclCheckGenlibClasses( p, SCL_GENLIB_INSTALL ) )
+    {
+        Mio_UpdateGenlib( NULL );
+        return 0;
+    }
+    Slew = (SlewInit == 0) ? Abc_SclComputeAverageSlew(p) : SlewInit;
     if ( Gain == 0 )
         vStr = Abc_SclProduceGenlibStrSimple(p);
     else
@@ -1140,6 +1165,7 @@ void Abc_SclInstallGenlib( void * pScl, float SlewInit, float Gain, int fUseAll,
         printf( "Derived GENLIB library \"%s\" with %d gates using slew %.2f ps and gain %.2f.\n", p->pName, nGateCount, Slew, Gain );
 //    else
 //        printf( "Derived unit-delay GENLIB library \"%s\" with %d gates.\n", p->pName, nGateCount );
+    return RetValue;
 }
 
 ////////////////////////////////////////////////////////////////////////
