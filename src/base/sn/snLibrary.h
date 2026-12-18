@@ -413,8 +413,16 @@ static inline const sn_lib_state_t* sn_library_ff(const sn_library_t* library, u
     return result;
 }
 
-// Only the explicit opaque mode can also cut cells that have no model.
-// A malformed or unsupported function must still fail the extraction.
+/**Function*************************************************************
+
+  Synopsis    [Checks whether a scalar cell can be kept opaque.]
+
+  Description [Cost and verification require a flip-flop model. Explicit opaque
+               mode also accepts state tables and combinational cells missing any
+               output function. Invalid cells and three-state outputs remain
+               unsupported.]
+
+***********************************************************************/
 static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint32_t cell, bool allow_unmodeled)
 {
     if (!sn_library_scalar_cell(library, cell) || !library->cells[cell].output_count)
@@ -424,13 +432,20 @@ static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint3
     if (model->cells[local].invalid)
         return false;
     bool sequential = sn_lib_cell_is_sequential(model, local);
+    // A macro with both tie-offs and unspecified outputs needs one cut for the whole cell.
+    bool unmodeled_output = false;
     for (uint32_t i = 0; i < library->cells[cell].output_count; i++)
     {
         const sn_lib_pin_t* pin = &model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)];
-        if (pin->invalid || pin->three_state != SN_LIB_NONE || (!sequential && pin->function != SN_LIB_NONE))
+        if (pin->invalid || pin->three_state != SN_LIB_NONE)
             return false;
+        if (pin->function == SN_LIB_NONE)
+            unmodeled_output = true;
     }
-    return sequential ? sn_library_ff(library, cell) != NULL : allow_unmodeled;
+    // A state table need not describe a single FF. Keep the FF-only predicate strict.
+    if (sequential)
+        return sn_library_ff(library, cell) != NULL || (allow_unmodeled && model->cells[local].statetable_count);
+    return allow_unmodeled && unmodeled_output;
 }
 
 // Cost and verification require a real flip-flop model.

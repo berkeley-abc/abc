@@ -21,8 +21,8 @@
 #ifndef SN_BLAST_H
 #define SN_BLAST_H
 
-// Flat combinational SN-to-MiniAIG bit blaster. MiniAIG is not structurally
-// hashed; arithmetic helpers fold local constants. Mini_AigerWrite() emits AIGER.
+// Ordinary SN extraction shares one structural hash across instance frames.
+// Custom operator lowering manages its own MiniAIG nodes.
 
 #include "sn.h"
 #include "aig/miniaig/miniaig.h"
@@ -78,7 +78,7 @@ typedef struct sn_blast_options_t
     bool abstract_instances;
     bool expose_register_controls;
     sn_blast_mode_t mode;
-    // Treat scalar Liberty flip-flops and cells without functional models as opaque boundaries.
+    // Cut scalar Liberty FFs, state tables and cells with missing output functions.
     // Their pins become ordinary CIs/COs, so @put can re-instantiate them unchanged.
     bool opaque_sequential_gates;
     // Analysis-only comb extraction: expose clocks and async controls as
@@ -162,6 +162,14 @@ static inline sn_module_id_t sn_design_find_reachable_latch(const sn_design_t* d
     return SN_INVALID_ID;
 }
 
+typedef struct sn_blast_hash_t
+{
+    int* slots;
+    sn_vec_t map; // Reusable remapping scratch for one product.
+    size_t capacity, used;
+    bool failed;
+} sn_blast_hash_t;
+
 struct sn_blast_ctx_t
 {
     const sn_module_t* module;
@@ -175,6 +183,7 @@ struct sn_blast_ctx_t
     bool* failed;
     sn_blast_special_eval_fn special_eval;
     void* special_data;
+    sn_blast_hash_t* hash; // Shared by all occurrence frames of one ordinary extraction.
 };
 
 static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object);
@@ -234,54 +243,216 @@ static inline int* sn_blast_extend(sn_blast_ctx_t* ctx, sn_obj_id_t object, uint
     return result;
 }
 
-static inline int sn_blast_or(Mini_Aig_t* aig, const int* bits, uint32_t width)
+/**Function*************************************************************
+
+  Synopsis    [Finds an AND or a free slot for its sorted input literals.]
+
+  Description [Slots hold positive AND literals. Their fanins in the MiniAIG
+               supply the keys even when Mini_AigPush moves the backing array.]
+
+***********************************************************************/
+static inline size_t sn_blast_hash_slot(const sn_blast_hash_t* hash, Mini_Aig_t* aig, int lo, int hi)
+{
+    uint64_t key = ((uint64_t)(uint32_t)lo << 32) | (uint32_t)hi;
+    size_t mask = hash->capacity - 1;
+    size_t i = (size_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & mask;
+    while (hash->slots[i])
+    {
+        int lit = hash->slots[i];
+        if (aig->pArray[lit] == lo && aig->pArray[lit + 1] == hi) break;
+        i = (i + 1) & mask;
+    }
+    return i;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Rehashes the ANDs, keeping the old table if allocation fails.]
+
+***********************************************************************/
+static inline bool sn_blast_hash_grow(sn_blast_hash_t* hash, Mini_Aig_t* aig)
+{
+    size_t old_size = hash->capacity;
+    int* old = hash->slots;
+    if (old_size > SIZE_MAX / (2 * sizeof(int))) return false;
+    size_t size = old_size ? 2 * old_size : 256;
+    int* slots = (int*)calloc(size, sizeof(int));
+    if (!slots) return false;
+    hash->slots = slots;
+    hash->capacity = size;
+    for (size_t i = 0; i < old_size; i++)
+    {
+        int lit = old[i];
+        if (lit)
+            slots[sn_blast_hash_slot(hash, aig, aig->pArray[lit], aig->pArray[lit + 1])] = lit;
+    }
+    free(old);
+    return true;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simplifies and shares ANDs when the context has a hash table.]
+
+***********************************************************************/
+static inline int sn_blast_and_lit(sn_blast_ctx_t* ctx, int a, int b)
+{
+    sn_blast_hash_t* hash = ctx->hash;
+    // Custom lowering (including @blast2) owns its raw trial and rollback.
+    if (!hash) return Mini_AigAnd(ctx->aig, a, b);
+    if (a < 2 || b < 2 || (a >> 1) == (b >> 1))
+        return Mini_AigAndProp(ctx->aig, a, b);
+    if (a > b) { int tmp = a; a = b; b = tmp; }
+    if (hash->failed) return 0;
+    if (hash->used >= hash->capacity * 2 / 3 && !sn_blast_hash_grow(hash, ctx->aig))
+    {
+        fprintf(stderr, "SN blast: cannot allocate the structural hash table.\n");
+        hash->failed = true;
+        return 0;
+    }
+    size_t i = sn_blast_hash_slot(hash, ctx->aig, a, b);
+    if (!hash->slots[i])
+    {
+        hash->slots[i] = Mini_AigAnd(ctx->aig, a, b);
+        hash->used++;
+    }
+    return hash->slots[i];
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Replays a product AND in the extraction context.]
+
+***********************************************************************/
+static inline int sn_blast_import_and(void* context, int a, int b)
+{
+    return sn_blast_and_lit((sn_blast_ctx_t*)context, a, b);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds an OR using complemented AND inputs and output.]
+
+***********************************************************************/
+static inline int sn_blast_or_lit(sn_blast_ctx_t* ctx, int a, int b)
+{
+    return sn_blast_and_lit(ctx, a ^ 1, b ^ 1) ^ 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Folds constants and equal mux branches before building ANDs.]
+
+***********************************************************************/
+static inline int sn_blast_mux_simplified(sn_blast_ctx_t* ctx, int select, int one, int zero)
+{
+    if (one == zero) return one;
+    if (select < 2) return select ? one : zero;
+    if (one < 2 && zero < 2) return select ^ zero;
+    if (!zero) return sn_blast_and_lit(ctx, select, one);
+    if (!one) return sn_blast_and_lit(ctx, select ^ 1, zero);
+    if (one == 1) return sn_blast_or_lit(ctx, select, zero);
+    if (zero == 1) return sn_blast_or_lit(ctx, select ^ 1, one);
+    int a = sn_blast_and_lit(ctx, select, one);
+    int b = sn_blast_and_lit(ctx, select ^ 1, zero);
+    return sn_blast_or_lit(ctx, a, b);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Selects simplified or raw mux construction for this context.]
+
+***********************************************************************/
+static inline int sn_blast_mux_lit(sn_blast_ctx_t* ctx, int select, int one, int zero)
+{
+    return ctx->hash ? sn_blast_mux_simplified(ctx, select, one, zero)
+                     : Mini_AigMux(ctx->aig, select, one, zero);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds an XOR as a mux with complementary data inputs.]
+
+***********************************************************************/
+static inline int sn_blast_xor_lit(sn_blast_ctx_t* ctx, int a, int b)
+{
+    return sn_blast_mux_lit(ctx, a, b ^ 1, b);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reduces a nonempty literal array in place by AND or XOR.]
+
+***********************************************************************/
+static inline int sn_blast_reduce(sn_blast_ctx_t* ctx, int* bits, uint32_t count, bool parity)
+{
+    assert(count);
+    while (count > 1)
+    {
+        uint32_t i;
+        for (i = 0; i < count / 2; i++)
+            bits[i] = parity ? sn_blast_xor_lit(ctx, bits[2 * i], bits[2 * i + 1])
+                             : sn_blast_and_lit(ctx, bits[2 * i], bits[2 * i + 1]);
+        if (count & 1) bits[i++] = bits[count - 1];
+        count = i;
+    }
+    return bits[0];
+}
+
+static inline int sn_blast_or(sn_blast_ctx_t* ctx, const int* bits, uint32_t width)
 {
     assert(width);
     assert(width <= INT_MAX);
     int* temp = sn_blast_alloc_bits(width);
     for (uint32_t i = 0; i < width; i++)
         temp[i] = Mini_AigLitNot(bits[i]);
-    int result = Mini_AigLitNot(Mini_AigAndMulti(aig, temp, (int)width));
+    int result = Mini_AigLitNot(sn_blast_reduce(ctx, temp, width, false));
     free(temp);
     return result;
 }
 
-static inline int sn_blast_and(Mini_Aig_t* aig, const int* bits, uint32_t width)
+static inline int sn_blast_and(sn_blast_ctx_t* ctx, const int* bits, uint32_t width)
 {
     assert(width);
     assert(width <= INT_MAX);
     int* temp = sn_blast_alloc_bits(width);
     sn_blast_copy(temp, bits, width);
-    int result = Mini_AigAndMulti(aig, temp, (int)width);
+    int result = sn_blast_reduce(ctx, temp, width, false);
     free(temp);
     return result;
 }
 
-static inline int sn_blast_xor(Mini_Aig_t* aig, const int* bits, uint32_t width)
+static inline int sn_blast_xor(sn_blast_ctx_t* ctx, const int* bits, uint32_t width)
 {
     assert(width);
     assert(width <= INT_MAX);
     int* temp = sn_blast_alloc_bits(width);
     sn_blast_copy(temp, bits, width);
-    int result = Mini_AigXorMulti(aig, temp, (int)width);
+    int result = sn_blast_reduce(ctx, temp, width, true);
     free(temp);
     return result;
 }
 
-static inline int sn_blast_lut_rec(Mini_Aig_t* aig, const int* inputs, uint32_t count, uint64_t truth)
+static inline int sn_blast_lut_rec(sn_blast_ctx_t* ctx, const int* inputs, uint32_t count, uint64_t truth)
 {
     if (count == 0)
         return (truth & 1) ? Mini_AigLitConst1() : Mini_AigLitConst0();
     uint32_t half = UINT32_C(1) << (count - 1);
     uint64_t mask = half == 32 ? UINT32_MAX : (UINT64_C(1) << half) - 1;
-    int zero = sn_blast_lut_rec(aig, inputs, count - 1, truth & mask);
-    int one = sn_blast_lut_rec(aig, inputs, count - 1, truth >> half);
-    return Mini_AigMux(aig, inputs[count - 1], one, zero);
+    int zero = sn_blast_lut_rec(ctx, inputs, count - 1, truth & mask);
+    int one = sn_blast_lut_rec(ctx, inputs, count - 1, truth >> half);
+    return sn_blast_mux_lit(ctx, inputs[count - 1], one, zero);
 }
 
-// Seven-node full adder from Wlc_BlastFullAdder(). Complement propagation handles a constant-one input without
-// introducing avoidable logic. The generic construction creates exactly seven unstrashed MiniAIG AND nodes.
-static inline void sn_blast_full_adder(Mini_Aig_t* aig, int a, int b, int c, int* carry, int* sum)
+/**Function*************************************************************
+
+  Synopsis    [Builds the seven-AND adder from Wlc_BlastFullAdder().]
+
+  Description [Propagating complements simplifies the case of a constant-one
+               input. Three independent inputs use seven AND nodes.]
+
+***********************************************************************/
+static inline void sn_blast_build_full_adder(sn_blast_ctx_t* ctx, int a, int b, int c, int* carry, int* sum)
 {
     bool complement = a == Mini_AigLitConst1() || b == Mini_AigLitConst1() || c == Mini_AigLitConst1();
     if (complement)
@@ -290,13 +461,13 @@ static inline void sn_blast_full_adder(Mini_Aig_t* aig, int a, int b, int c, int
         b = Mini_AigLitNot(b);
         c = Mini_AigLitNot(c);
     }
-    int and1 = Mini_AigAnd(aig, a, b);
-    int and1n = Mini_AigAnd(aig, Mini_AigLitNot(a), Mini_AigLitNot(b));
-    int x_ab = Mini_AigAnd(aig, Mini_AigLitNot(and1), Mini_AigLitNot(and1n));
-    int and2 = Mini_AigAnd(aig, c, x_ab);
-    int and2n = Mini_AigAnd(aig, Mini_AigLitNot(c), Mini_AigLitNot(x_ab));
-    *sum = Mini_AigAnd(aig, Mini_AigLitNot(and2), Mini_AigLitNot(and2n));
-    *carry = Mini_AigOr(aig, and1, and2);
+    int and1 = sn_blast_and_lit(ctx, a, b);
+    int and1n = sn_blast_and_lit(ctx, Mini_AigLitNot(a), Mini_AigLitNot(b));
+    int x_ab = sn_blast_and_lit(ctx, Mini_AigLitNot(and1), Mini_AigLitNot(and1n));
+    int and2 = sn_blast_and_lit(ctx, c, x_ab);
+    int and2n = sn_blast_and_lit(ctx, Mini_AigLitNot(c), Mini_AigLitNot(x_ab));
+    *sum = sn_blast_and_lit(ctx, Mini_AigLitNot(and2), Mini_AigLitNot(and2n));
+    *carry = sn_blast_or_lit(ctx, and1, and2);
     if (complement)
     {
         *sum = Mini_AigLitNot(*sum);
@@ -304,28 +475,28 @@ static inline void sn_blast_full_adder(Mini_Aig_t* aig, int a, int b, int c, int
     }
 }
 
-static inline void sn_blast_add_inplace_ripple(Mini_Aig_t* aig, int* dst, const int* add, uint32_t width,
+static inline void sn_blast_add_inplace_ripple(sn_blast_ctx_t* ctx, int* dst, const int* add, uint32_t width,
                                                bool subtract)
 {
     int carry = subtract ? Mini_AigLitConst1() : Mini_AigLitConst0();
     for (uint32_t i = 0; i < width; i++)
     {
         int value = subtract ? Mini_AigLitNot(add[i]) : add[i];
-        sn_blast_full_adder(aig, dst[i], value, carry, &carry, &dst[i]);
+        sn_blast_build_full_adder(ctx, dst[i], value, carry, &carry, &dst[i]);
     }
 }
 
 // XOR using an existing a & b node. This is the polarity used by Wlc_BlastFullAdder() and saves one AIG node
 // whenever an adder generate or propagate-carry term is already available.
-static inline int sn_blast_xor_with_and(Mini_Aig_t* aig, int a, int b, int and_ab)
+static inline int sn_blast_xor_with_and(sn_blast_ctx_t* ctx, int a, int b, int and_ab)
 {
-    int and_neither = Mini_AigAnd(aig, Mini_AigLitNot(a), Mini_AigLitNot(b));
-    return Mini_AigAnd(aig, Mini_AigLitNot(and_ab), Mini_AigLitNot(and_neither));
+    int and_neither = sn_blast_and_lit(ctx, Mini_AigLitNot(a), Mini_AigLitNot(b));
+    return sn_blast_and_lit(ctx, Mini_AigLitNot(and_ab), Mini_AigLitNot(and_neither));
 }
 
 // Brent-Kung parallel-prefix addition. The prefix pairs are (propagate, generate), and the two sweeps follow the
 // topology used by ABC's &genadder -b. Inputs and results remain in SN's LSB-first significance order.
-static inline void sn_blast_add_inplace_brent_kung(Mini_Aig_t* aig, int* dst, const int* add, uint32_t width,
+static inline void sn_blast_add_inplace_brent_kung(sn_blast_ctx_t* ctx, int* dst, const int* add, uint32_t width,
                                                    bool subtract)
 {
     // The prefix schedule needs up to two entries per bit. Check both the
@@ -345,14 +516,14 @@ static inline void sn_blast_add_inplace_brent_kung(Mini_Aig_t* aig, int* dst, co
         int value = carry_in ? Mini_AigLitNot(add[i]) : add[i];
         if (i < prefix_width)
         {
-            int generate = Mini_AigAnd(aig, dst[i], value);
-            props[i] = sn_blast_xor_with_and(aig, dst[i], value, generate);
+            int generate = sn_blast_and_lit(ctx, dst[i], value);
+            props[i] = sn_blast_xor_with_and(ctx, dst[i], value, generate);
             group_props[i] = props[i];
-            group_gens[i] = i == 0 && carry_in ? Mini_AigOr(aig, dst[i], value) : generate;
+            group_gens[i] = i == 0 && carry_in ? sn_blast_or_lit(ctx, dst[i], value) : generate;
             local_terms[i] = -1;
         }
         else
-            props[i] = Mini_AigXor(aig, dst[i], value);
+            props[i] = sn_blast_xor_lit(ctx, dst[i], value);
     }
 
     // The carry leaving the most-significant result bit is discarded, so construct prefixes only through bit
@@ -386,21 +557,21 @@ static inline void sn_blast_add_inplace_brent_kung(Mini_Aig_t* aig, int* dst, co
     for (uint32_t i = 0; i < operation_count; i++)
     {
         uint32_t target = targets[i], lower = lowers[i];
-        int term = Mini_AigAnd(aig, group_props[target], group_gens[lower]);
+        int term = sn_blast_and_lit(ctx, group_props[target], group_gens[lower]);
         if (target == lower + 1 && (last_target[lower] == UINT32_MAX || last_target[lower] < i))
             local_terms[target] = term;
-        group_gens[target] = Mini_AigOr(aig, group_gens[target], term);
+        group_gens[target] = sn_blast_or_lit(ctx, group_gens[target], term);
         if (last_target[target] != i)
-            group_props[target] = Mini_AigAnd(aig, group_props[target], group_props[lower]);
+            group_props[target] = sn_blast_and_lit(ctx, group_props[target], group_props[lower]);
     }
 
     for (uint32_t i = 0; i < width; i++)
         if (i == 0)
             dst[i] = carry_in ? Mini_AigLitNot(props[i]) : props[i];
         else if (i < prefix_width && local_terms[i] >= 0)
-            dst[i] = sn_blast_xor_with_and(aig, props[i], group_gens[i - 1], local_terms[i]);
+            dst[i] = sn_blast_xor_with_and(ctx, props[i], group_gens[i - 1], local_terms[i]);
         else
-            dst[i] = Mini_AigXor(aig, props[i], group_gens[i - 1]);
+            dst[i] = sn_blast_xor_lit(ctx, props[i], group_gens[i - 1]);
     free(last_target);
     free(lowers);
     free(targets);
@@ -410,18 +581,18 @@ static inline void sn_blast_add_inplace_brent_kung(Mini_Aig_t* aig, int* dst, co
     free(props);
 }
 
-static inline void sn_blast_add_inplace(Mini_Aig_t* aig, int* dst, const int* add, uint32_t width, bool subtract,
+static inline void sn_blast_add_inplace(sn_blast_ctx_t* ctx, int* dst, const int* add, uint32_t width, bool subtract,
                                         bool ripple)
 {
     if (ripple)
-        sn_blast_add_inplace_ripple(aig, dst, add, width, subtract);
+        sn_blast_add_inplace_ripple(ctx, dst, add, width, subtract);
     else
-        sn_blast_add_inplace_brent_kung(aig, dst, add, width, subtract);
+        sn_blast_add_inplace_brent_kung(ctx, dst, add, width, subtract);
 }
 
 // Minimum-node comparator topology used by ABC's &gencomp. The construction computes a > b and consumes vectors in
 // SN's LSB-first significance order. Signed comparison removes the sign bits, then selects b's sign when they differ.
-static inline int sn_blast_gt(Mini_Aig_t* aig, const int* a, const int* b, uint32_t width, bool signed_compare)
+static inline int sn_blast_gt(sn_blast_ctx_t* ctx, const int* a, const int* b, uint32_t width, bool signed_compare)
 {
     assert(width > 0);
     uint32_t compare_width = width;
@@ -430,7 +601,7 @@ static inline int sn_blast_gt(Mini_Aig_t* aig, const int* a, const int* b, uint3
     if (signed_compare)
     {
         compare_width--;
-        signs_differ = Mini_AigXor(aig, a[compare_width], b[compare_width]);
+        signs_differ = sn_blast_xor_lit(ctx, a[compare_width], b[compare_width]);
         b_sign = b[compare_width];
     }
 
@@ -442,22 +613,22 @@ static inline int sn_blast_gt(Mini_Aig_t* aig, const int* a, const int* b, uint3
         int bit_b1 = i + 1 < compare_width ? b[i + 1] : Mini_AigLitConst0();
         bool odd = (i & 1) != 0;
         int term0 = i == 0
-                        ? Mini_AigOr(aig, odd ? bit_a0 : Mini_AigLitNot(bit_a0),
+                        ? sn_blast_or_lit(ctx, odd ? bit_a0 : Mini_AigLitNot(bit_a0),
                                         odd ? Mini_AigLitNot(bit_b0) : bit_b0)
-                        : Mini_AigAnd(aig, odd ? bit_a0 : Mini_AigLitNot(bit_a0),
+                        : sn_blast_and_lit(ctx, odd ? bit_a0 : Mini_AigLitNot(bit_a0),
                                          odd ? Mini_AigLitNot(bit_b0) : bit_b0);
-        int term1 = Mini_AigAnd(aig, odd ? bit_a1 : Mini_AigLitNot(bit_a1),
+        int term1 = sn_blast_and_lit(ctx, odd ? bit_a1 : Mini_AigLitNot(bit_a1),
                                      odd ? Mini_AigLitNot(bit_b1) : bit_b1);
-        result = Mini_AigOr(aig, Mini_AigLitNot(result), Mini_AigOr(aig, term0, term1));
+        result = sn_blast_or_lit(ctx, Mini_AigLitNot(result), sn_blast_or_lit(ctx, term0, term1));
     }
     result = (compare_width & 1) ? Mini_AigLitNot(result) : result;
-    return signed_compare ? Mini_AigMux(aig, signs_differ, b_sign, result) : result;
+    return signed_compare ? sn_blast_mux_lit(ctx, signs_differ, b_sign, result) : result;
 }
 
 // Delay-oriented comparator. Each bit produces a greater-than generate and an equality propagate. Adjacent ranges
 // are combined from least to most significant in a balanced tree: G = G_high | (E_high & G_low),
 // E = E_high & E_low. Complementing both sign bits converts signed ordering into unsigned ordering.
-static inline int sn_blast_gt_delay(Mini_Aig_t* aig, const int* a, const int* b, uint32_t width, bool signed_compare)
+static inline int sn_blast_gt_delay(sn_blast_ctx_t* ctx, const int* a, const int* b, uint32_t width, bool signed_compare)
 {
     assert(width > 0);
     int* generates = sn_blast_alloc_bits(width);
@@ -466,8 +637,8 @@ static inline int sn_blast_gt_delay(Mini_Aig_t* aig, const int* a, const int* b,
     {
         int bit_a = signed_compare && i + 1 == width ? Mini_AigLitNot(a[i]) : a[i];
         int bit_b = signed_compare && i + 1 == width ? Mini_AigLitNot(b[i]) : b[i];
-        generates[i] = Mini_AigAnd(aig, bit_a, Mini_AigLitNot(bit_b));
-        equals[i] = Mini_AigLitNot(Mini_AigXor(aig, bit_a, bit_b));
+        generates[i] = sn_blast_and_lit(ctx, bit_a, Mini_AigLitNot(bit_b));
+        equals[i] = Mini_AigLitNot(sn_blast_xor_lit(ctx, bit_a, bit_b));
     }
     for (uint32_t count = width; count > 1; count = (count + 1) / 2)
     {
@@ -483,8 +654,8 @@ static inline int sn_blast_gt_delay(Mini_Aig_t* aig, const int* a, const int* b,
             int low_generate = generates[i];
             int high_generate = generates[i + 1];
             int high_equal = equals[i + 1];
-            generates[output] = Mini_AigOr(aig, high_generate, Mini_AigAnd(aig, high_equal, low_generate));
-            equals[output] = Mini_AigAnd(aig, high_equal, equals[i]);
+            generates[output] = sn_blast_or_lit(ctx, high_generate, sn_blast_and_lit(ctx, high_equal, low_generate));
+            equals[output] = sn_blast_and_lit(ctx, high_equal, equals[i]);
         }
     }
     int result = generates[0];
@@ -493,7 +664,7 @@ static inline int sn_blast_gt_delay(Mini_Aig_t* aig, const int* a, const int* b,
     return result;
 }
 
-static inline int sn_blast_eq_bits(Mini_Aig_t* aig, const int* a, const int* b, uint32_t width)
+static inline int sn_blast_eq_bits(sn_blast_ctx_t* ctx, const int* a, const int* b, uint32_t width)
 {
     assert(width && width <= INT_MAX);
     int* temp = sn_blast_alloc_bits(width);
@@ -514,7 +685,7 @@ static inline int sn_blast_eq_bits(Mini_Aig_t* aig, const int* a, const int* b, 
         else if (a[i] == Mini_AigLitNot(b[i]))
             equal = Mini_AigLitConst0();
         else
-            equal = Mini_AigLitNot(Mini_AigXor(aig, a[i], b[i]));
+            equal = Mini_AigLitNot(sn_blast_xor_lit(ctx, a[i], b[i]));
         if (equal == Mini_AigLitConst0())
         {
             free(temp);
@@ -523,28 +694,28 @@ static inline int sn_blast_eq_bits(Mini_Aig_t* aig, const int* a, const int* b, 
         if (equal != Mini_AigLitConst1())
             temp[count++] = equal;
     }
-    int result = count ? Mini_AigAndMulti(aig, temp, (int)count) : Mini_AigLitConst1();
+    int result = count ? sn_blast_reduce(ctx, temp, count, false) : Mini_AigLitConst1();
     free(temp);
     return result;
 }
 
-static inline int* sn_blast_add_vectors(Mini_Aig_t* aig, const int* a, const int* b, uint32_t width, bool subtract,
+static inline int* sn_blast_add_vectors(sn_blast_ctx_t* ctx, const int* a, const int* b, uint32_t width, bool subtract,
                                         bool ripple)
 {
     int* result = sn_blast_alloc_bits(width);
     sn_blast_copy(result, a, width);
-    sn_blast_add_inplace(aig, result, b, width, subtract, ripple);
+    sn_blast_add_inplace(ctx, result, b, width, subtract, ripple);
     return result;
 }
 
-static inline int* sn_blast_negate_vector(Mini_Aig_t* aig, const int* value, uint32_t width, bool ripple)
+static inline int* sn_blast_negate_vector(sn_blast_ctx_t* ctx, const int* value, uint32_t width, bool ripple)
 {
     if (!ripple)
     {
         int* result = sn_blast_alloc_bits(width);
         for (uint32_t i = 0; i < width; i++)
             result[i] = Mini_AigLitConst0();
-        sn_blast_add_inplace_brent_kung(aig, result, value, width, true);
+        sn_blast_add_inplace_brent_kung(ctx, result, value, width, true);
         return result;
     }
     int* result = sn_blast_alloc_bits(width);
@@ -554,56 +725,20 @@ static inline int* sn_blast_negate_vector(Mini_Aig_t* aig, const int* value, uin
     for (uint32_t i = 0; i < width; i++)
     {
         int old = result[i];
-        result[i] = Mini_AigXor(aig, old, carry);
-        carry = Mini_AigAnd(aig, old, carry);
+        result[i] = sn_blast_xor_lit(ctx, old, carry);
+        carry = sn_blast_and_lit(ctx, old, carry);
     }
     return result;
 }
 
-static inline int* sn_blast_mux_tree(Mini_Aig_t* aig, int* select, uint32_t select_width, const int* alternatives,
-                                     uint32_t output_width)
-{
-    assert(select_width < 31);
-    int* result = sn_blast_alloc_bits(output_width);
-    uint32_t count = 1u << select_width;
-    for (uint32_t bit = 0; bit < output_width; bit++)
-    {
-        int* values = sn_blast_alloc_bits(count);
-        for (uint32_t i = 0; i < count; i++)
-            values[i] = alternatives[i * output_width + bit];
-        result[bit] = Mini_AigMuxMulti(aig, select, (int)select_width, values, (int)count);
-        free(values);
-    }
-    return result;
-}
+/**Function*************************************************************
 
-static inline int sn_blast_mux_simplified(Mini_Aig_t* aig, int select, int one, int zero)
-{
-    if (one == zero)
-        return one;
-    if (select == Mini_AigLitConst0())
-        return zero;
-    if (select == Mini_AigLitConst1())
-        return one;
-    if (one == Mini_AigLitConst1() && zero == Mini_AigLitConst0())
-        return select;
-    if (one == Mini_AigLitConst0() && zero == Mini_AigLitConst1())
-        return Mini_AigLitNot(select);
-    if (zero == Mini_AigLitConst0())
-        return Mini_AigAnd(aig, select, one);
-    if (one == Mini_AigLitConst0())
-        return Mini_AigAnd(aig, Mini_AigLitNot(select), zero);
-    if (one == Mini_AigLitConst1())
-        return Mini_AigOr(aig, select, zero);
-    if (zero == Mini_AigLitConst1())
-        return Mini_AigOr(aig, Mini_AigLitNot(select), one);
-    return Mini_AigMux(aig, select, one, zero);
-}
+  Synopsis    [Selects a vector or packed table entry one bit at a time.]
 
-// A constant table is read one output bit at a time. This bounds temporary storage by the table entry count rather
-// than its full packed bit count and removes constant/equal mux branches before they enter the unhashed MiniAIG.
-static inline int* sn_blast_const_mux_tree(Mini_Aig_t* aig, const sn_module_t* module, sn_obj_id_t table,
-                                           int* select, uint32_t select_width, uint32_t output_width)
+***********************************************************************/
+static inline int* sn_blast_mux_tree(sn_blast_ctx_t* ctx, const int* select, uint32_t select_width,
+                                     const int* alternatives, uint32_t output_width,
+                                     const sn_module_t* module, sn_obj_id_t table)
 {
     assert(select_width < 31);
     uint32_t count = 1u << select_width;
@@ -612,16 +747,14 @@ static inline int* sn_blast_const_mux_tree(Mini_Aig_t* aig, const sn_module_t* m
     for (uint32_t bit = 0; bit < output_width; bit++)
     {
         for (uint32_t i = 0; i < count; i++)
-            values[i] = sn_const_bit(module, table, i * output_width + bit) ? Mini_AigLitConst1()
-                                                                           : Mini_AigLitConst0();
-        uint32_t value_count = count;
-        for (uint32_t stage = 0; stage < select_width; stage++)
         {
-            for (uint32_t i = 0; i < value_count / 2; i++)
-                values[i] = sn_blast_mux_simplified(aig, select[stage], values[2 * i + 1], values[2 * i]);
-            value_count /= 2;
+            uint32_t index = i * output_width + bit;
+            values[i] = alternatives ? alternatives[index] : sn_const_bit(module, table, index);
         }
-        assert(value_count == 1);
+        for (uint32_t stage = 0; stage < select_width; stage++)
+            for (uint32_t i = 0; i < (count >> (stage + 1)); i++)
+                values[i] = alternatives ? sn_blast_mux_lit(ctx, select[stage], values[2 * i + 1], values[2 * i])
+                                         : sn_blast_mux_simplified(ctx, select[stage], values[2 * i + 1], values[2 * i]);
         result[bit] = values[0];
     }
     free(values);
@@ -685,7 +818,8 @@ static inline void sn_blast_columns_free(sn_blast_column_t* columns, uint32_t co
 // Arrival-driven multiplier recipes ported from WLC commit 2168bb1a0959.
 // Booth recoding and folded correction follow Yeh and Jen (IEEE TC, July 2000).
 // The profile adder adapts their MLCSMA to AIG delays; it is not a cell-level transcription.
-// MiniAIG is append-only: a local topological timing array replaces WLC's hash/recursive memo.
+// Scheduling only appends nodes, so a local array suffices for timing.
+// Structural hashing follows scheduling in sn_blast_product().
 // Operands are zero-arrival boundaries, as in WLC. Storage/work cover this multiplier only.
 typedef struct sn_blast_mul_timing_t
 {
@@ -1132,7 +1266,67 @@ static inline int * sn_blast_mul_booth(Mini_Aig_t * aig, const int * a, bool a_s
     return result;
 }
 
-static inline int* sn_blast_div_vectors(Mini_Aig_t* aig, const int* dividend, const int* divisor, uint32_t width,
+/**Function*************************************************************
+
+  Synopsis    [Translates an appended literal while preserving its phase.]
+
+***********************************************************************/
+static inline int sn_blast_remap(const int* map, int first, int lit)
+{
+    return (lit >> 1) < first ? lit : map[(lit >> 1) - first] ^ (lit & 1);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Hashes a reference implementation in place and remaps its outputs.]
+
+  Description [Each appended node emits at most one AND, so the write cursor
+               never passes the next unread node. Remap every output before
+               returning to the caller.]
+
+***********************************************************************/
+static inline void sn_blast_import(Mini_Aig_t* aig, int first, int* out, uint32_t width, sn_vec_t* scratch,
+                                    int (*make_and)(void*, int, int), void* context)
+{
+    int end = Mini_AigNodeNum(aig);
+    if (first == end) return;
+    sn_vec_resize(int, scratch, end - first);
+    int* map = sn_vec_data(int, scratch);
+    aig->nSize = 2 * first;
+    for (int i = first; i < end; ++i)
+    {
+        int a = sn_blast_remap(map, first, aig->pArray[2 * i]);
+        int b = sn_blast_remap(map, first, aig->pArray[2 * i + 1]);
+        map[i - first] = make_and(context, a, b);
+    }
+    for (uint32_t i = 0; i < width; ++i)
+        out[i] = sn_blast_remap(map, first, out[i]);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Shares product logic after the local timing calculation.]
+
+  Description [The column scheduler measures levels relative to the first
+               node in this product. Reusing older nodes during scheduling
+               would give those nodes zero local delay. @blast2 imports
+               the entire candidate using its own rollback-aware hash.]
+
+***********************************************************************/
+static inline int* sn_blast_product(sn_blast_ctx_t* ctx, const int* a, bool a_signed, uint32_t wa,
+                                    const int* b, bool b_signed, uint32_t wb, uint32_t width,
+                                    sn_blast_mul_mode_t mode, bool ripple)
+{
+    int first = Mini_AigNodeNum(ctx->aig);
+    int* out = mode == SN_BLAST_MUL_BOOTH
+                   ? sn_blast_mul_booth(ctx->aig, a, a_signed, wa, b, b_signed, wb, width, ripple)
+                   : sn_blast_mul_baugh_wooley(ctx->aig, a, a_signed, wa, b, b_signed, wb, width, ripple);
+    if (ctx->hash)
+        sn_blast_import(ctx->aig, first, out, width, &ctx->hash->map, sn_blast_import_and, ctx);
+    return out;
+}
+
+static inline int* sn_blast_div_vectors(sn_blast_ctx_t* ctx, const int* dividend, const int* divisor, uint32_t width,
                                         bool signed_operands, bool remainder_result, bool ripple,
                                         bool delay_comparators)
 {
@@ -1147,12 +1341,12 @@ static inline int* sn_blast_div_vectors(Mini_Aig_t* aig, const int* dividend, co
     int sign_b = signed_operands ? b[width - 1] : 0;
     if (signed_operands)
     {
-        int* neg_a = sn_blast_negate_vector(aig, a, width, ripple);
-        int* neg_b = sn_blast_negate_vector(aig, b, width, ripple);
+        int* neg_a = sn_blast_negate_vector(ctx, a, width, ripple);
+        int* neg_b = sn_blast_negate_vector(ctx, b, width, ripple);
         for (uint32_t i = 0; i < width; i++)
         {
-            a[i] = Mini_AigMux(aig, sign_a, neg_a[i], a[i]);
-            b[i] = Mini_AigMux(aig, sign_b, neg_b[i], b[i]);
+            a[i] = sn_blast_mux_lit(ctx, sign_a, neg_a[i], a[i]);
+            b[i] = sn_blast_mux_lit(ctx, sign_b, neg_b[i], b[i]);
         }
         free(neg_a);
         free(neg_b);
@@ -1167,39 +1361,39 @@ static inline int* sn_blast_div_vectors(Mini_Aig_t* aig, const int* dividend, co
     }
     for (uint32_t i = 0; i < width; i++)
         quotient[i] = 0;
-    int divisor_zero = Mini_AigLitNot(sn_blast_or(aig, b, width));
+    int divisor_zero = Mini_AigLitNot(sn_blast_or(ctx, b, width));
     for (uint32_t i = width; i-- > 0;)
     {
         int* shifted = sn_blast_alloc_bits(width + 1);
         shifted[0] = a[i];
         for (uint32_t k = 1; k <= width; k++)
             shifted[k] = rem[k - 1];
-        int less = delay_comparators ? sn_blast_gt_delay(aig, div, shifted, width + 1, false)
-                                     : sn_blast_gt(aig, div, shifted, width + 1, false);
+        int less = delay_comparators ? sn_blast_gt_delay(ctx, div, shifted, width + 1, false)
+                                     : sn_blast_gt(ctx, div, shifted, width + 1, false);
         int ge = Mini_AigLitNot(less);
         int* difference = sn_blast_alloc_bits(width + 1);
         sn_blast_copy(difference, shifted, width + 1);
-        sn_blast_add_inplace(aig, difference, div, width + 1, true, ripple);
+        sn_blast_add_inplace(ctx, difference, div, width + 1, true, ripple);
         for (uint32_t k = 0; k <= width; k++)
-            rem[k] = Mini_AigMux(aig, ge, difference[k], shifted[k]);
-        quotient[i] = Mini_AigMux(aig, divisor_zero, Mini_AigLitConst1(), ge);
+            rem[k] = sn_blast_mux_lit(ctx, ge, difference[k], shifted[k]);
+        quotient[i] = sn_blast_mux_lit(ctx, divisor_zero, Mini_AigLitConst1(), ge);
         free(shifted);
         free(difference);
     }
     int* result = sn_blast_alloc_bits(width);
     if (remainder_result)
         for (uint32_t i = 0; i < width; i++)
-            result[i] = Mini_AigMux(aig, divisor_zero, dividend[i], rem[i]);
+            result[i] = sn_blast_mux_lit(ctx, divisor_zero, dividend[i], rem[i]);
     else
         for (uint32_t i = 0; i < width; i++)
             result[i] = quotient[i];
     if (signed_operands)
     {
-        int result_sign = remainder_result ? sign_a : Mini_AigXor(aig, sign_a, sign_b);
-        result_sign = Mini_AigMux(aig, divisor_zero, Mini_AigLitConst0(), result_sign);
-        int* neg_result = sn_blast_negate_vector(aig, result, width, ripple);
+        int result_sign = remainder_result ? sign_a : sn_blast_xor_lit(ctx, sign_a, sign_b);
+        result_sign = sn_blast_mux_lit(ctx, divisor_zero, Mini_AigLitConst0(), result_sign);
+        int* neg_result = sn_blast_negate_vector(ctx, result, width, ripple);
         for (uint32_t i = 0; i < width; i++)
-            result[i] = Mini_AigMux(aig, result_sign, neg_result[i], result[i]);
+            result[i] = sn_blast_mux_lit(ctx, result_sign, neg_result[i], result[i]);
         free(neg_result);
     }
     free(a);
@@ -1210,7 +1404,7 @@ static inline int* sn_blast_div_vectors(Mini_Aig_t* aig, const int* dividend, co
     return result;
 }
 
-static inline int* sn_blast_power(Mini_Aig_t* aig, const int* base, uint32_t base_width, bool base_signed,
+static inline int* sn_blast_power(sn_blast_ctx_t* ctx, const int* base, uint32_t base_width, bool base_signed,
                                   const int* exponent, uint32_t exponent_width, bool exponent_signed,
                                   uint32_t result_width, sn_blast_mul_mode_t mode, bool ripple)
 {
@@ -1224,23 +1418,15 @@ static inline int* sn_blast_power(Mini_Aig_t* aig, const int* base, uint32_t bas
     }
     for (uint32_t i = 0; i < exponent_width; i++)
     {
-        int* selected = mode == SN_BLAST_MUL_BOOTH
-                            ? sn_blast_mul_booth(aig, result, base_signed, result_width, power, base_signed,
-                                                 result_width,
-                                                 result_width, ripple)
-                            : sn_blast_mul_baugh_wooley(aig, result, base_signed, result_width, power, base_signed,
-                                                        result_width,
-                                                        result_width, ripple);
+        int* selected = sn_blast_product(ctx, result, base_signed, result_width, power, base_signed,
+                                         result_width, result_width, mode, ripple);
         for (uint32_t bit = 0; bit < result_width; bit++)
-            result[bit] = Mini_AigMux(aig, exponent[i], selected[bit], result[bit]);
+            result[bit] = sn_blast_mux_lit(ctx, exponent[i], selected[bit], result[bit]);
         free(selected);
         if (i + 1 < exponent_width)
         {
-            int* squared = mode == SN_BLAST_MUL_BOOTH
-                               ? sn_blast_mul_booth(aig, power, base_signed, result_width, power, base_signed,
-                                                    result_width, result_width, ripple)
-                               : sn_blast_mul_baugh_wooley(aig, power, base_signed, result_width, power, base_signed,
-                                                           result_width, result_width, ripple);
+            int* squared = sn_blast_product(ctx, power, base_signed, result_width, power, base_signed,
+                                            result_width, result_width, mode, ripple);
             free(power);
             power = squared;
         }
@@ -1252,17 +1438,17 @@ static inline int* sn_blast_power(Mini_Aig_t* aig, const int* base, uint32_t bas
         int is_minus_one = Mini_AigLitConst1();
         for (uint32_t i = 0; i < base_width; i++)
         {
-            is_zero = Mini_AigAnd(aig, is_zero, Mini_AigLitNot(base[i]));
-            is_one = Mini_AigAnd(aig, is_one, i == 0 ? base[i] : Mini_AigLitNot(base[i]));
+            is_zero = sn_blast_and_lit(ctx, is_zero, Mini_AigLitNot(base[i]));
+            is_one = sn_blast_and_lit(ctx, is_one, i == 0 ? base[i] : Mini_AigLitNot(base[i]));
             if (base_signed)
-                is_minus_one = Mini_AigAnd(aig, is_minus_one, base[i]);
+                is_minus_one = sn_blast_and_lit(ctx, is_minus_one, base[i]);
         }
-        int unit = Mini_AigOr(aig, is_zero, is_one);
+        int unit = sn_blast_or_lit(ctx, is_zero, is_one);
         if (base_signed)
-            unit = Mini_AigOr(aig, unit, is_minus_one);
-        int force_zero = Mini_AigAnd(aig, exponent[exponent_width - 1], Mini_AigLitNot(unit));
+            unit = sn_blast_or_lit(ctx, unit, is_minus_one);
+        int force_zero = sn_blast_and_lit(ctx, exponent[exponent_width - 1], Mini_AigLitNot(unit));
         for (uint32_t i = 0; i < result_width; i++)
-            result[i] = Mini_AigAnd(aig, result[i], Mini_AigLitNot(force_zero));
+            result[i] = sn_blast_and_lit(ctx, result[i], Mini_AigLitNot(force_zero));
     }
     free(power);
     return result;
@@ -1297,16 +1483,16 @@ static inline int* sn_blast_shift(sn_blast_ctx_t* ctx, sn_obj_id_t object, bool 
                 shifted = bit >= distance ? current[bit - distance] : Mini_AigLitConst0();
             else
                 shifted = bit + distance < work_width ? current[bit + distance] : fill;
-            next[bit] = Mini_AigMux(ctx->aig, amount[stage], shifted, current[bit]);
+            next[bit] = sn_blast_mux_lit(ctx, amount[stage], shifted, current[bit]);
         }
         free(current);
         current = next;
     }
     if (amount_width > useful_stages)
     {
-        int overshift = sn_blast_or(ctx->aig, amount + useful_stages, amount_width - useful_stages);
+        int overshift = sn_blast_or(ctx, amount + useful_stages, amount_width - useful_stages);
         for (uint32_t bit = 0; bit < work_width; bit++)
-            current[bit] = Mini_AigMux(ctx->aig, overshift, fill, current[bit]);
+            current[bit] = sn_blast_mux_lit(ctx, overshift, fill, current[bit]);
     }
     int* result = sn_blast_alloc_bits(width);
     for (uint32_t bit = 0; bit < width; bit++)
@@ -1315,9 +1501,24 @@ static inline int* sn_blast_shift(sn_blast_ctx_t* ctx, sn_obj_id_t object, bool 
     return result;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Replays an expression AND in a caller-owned MiniAIG.]
+
+***********************************************************************/
 static inline sn_expr_lit_t sn_blast_expr_and(void* aig, sn_expr_lit_t a, sn_expr_lit_t b)
 {
     return (sn_expr_lit_t)Mini_AigAnd((Mini_Aig_t*)aig, (int)a, (int)b);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Replays an expression AND in the gate extraction context.]
+
+***********************************************************************/
+static inline sn_expr_lit_t sn_blast_gate_and(void* context, sn_expr_lit_t a, sn_expr_lit_t b)
+{
+    return (sn_expr_lit_t)sn_blast_and_lit((sn_blast_ctx_t*)context, (int)a, (int)b);
 }
 
 static inline int* sn_blast_gate_expression(sn_blast_ctx_t* ctx, sn_obj_id_t object, const sn_expr_t* e)
@@ -1355,7 +1556,7 @@ static inline int* sn_blast_gate_expression(sn_blast_ctx_t* ctx, sn_obj_id_t obj
             (sn_expr_lit_t)ctx->gate_state[object][input - pins];
     }
     // Inputs occupy exactly the input slots of the replay map; the copy is in-place.
-    bool ok = sn_expr_blast(e, scratch + 1, sn_blast_expr_and, ctx->aig, scratch, scratch_count, outputs);
+    bool ok = sn_expr_blast(e, scratch + 1, sn_blast_gate_and, ctx, scratch, scratch_count, outputs);
     assert(ok); (void)ok;
     for (uint32_t p = 0; p < e->outputs; p++) result[p] = (int)outputs[p];
     return result;
@@ -1380,7 +1581,7 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         int* c = sn_blast_eval(ctx, sn_obj_fanin(m, object, 2));
         result = sn_blast_alloc_bits(2 * w);
         for (uint32_t i = 0; i < w; ++i)
-            sn_blast_full_adder(ctx->aig, a[i], b[i], c[i], &result[w + i], &result[i]);
+            sn_blast_build_full_adder(ctx, a[i], b[i], c[i], &result[w + i], &result[i]);
     }
     else if (type == SN_FAN && sn_obj_type(m, sn_fan_owner(m, object)) == SN_FA)
     {
@@ -1476,18 +1677,18 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         else if (type == SN_NEG)
         {
             int* extended = sn_blast_extend(ctx, fanin, width, sn_obj_is_signed(m, fanin));
-            result = sn_blast_negate_vector(ctx->aig, extended, width, ctx->options.ripple_adders);
+            result = sn_blast_negate_vector(ctx, extended, width, ctx->options.ripple_adders);
             free(extended);
         }
         else
         {
             int reduced = type == SN_LOG_NOT
-                              ? Mini_AigLitNot(sn_blast_or(ctx->aig, source, sn_obj_width(m, fanin)))
+                              ? Mini_AigLitNot(sn_blast_or(ctx, source, sn_obj_width(m, fanin)))
                               : type == SN_REDUCE_AND || type == SN_REDUCE_NAND
-                                    ? sn_blast_and(ctx->aig, source, sn_obj_width(m, fanin))
+                                    ? sn_blast_and(ctx, source, sn_obj_width(m, fanin))
                                     : type == SN_REDUCE_OR || type == SN_REDUCE_NOR
-                                          ? sn_blast_or(ctx->aig, source, sn_obj_width(m, fanin))
-                                          : sn_blast_xor(ctx->aig, source, sn_obj_width(m, fanin));
+                                          ? sn_blast_or(ctx, source, sn_obj_width(m, fanin))
+                                          : sn_blast_xor(ctx, source, sn_obj_width(m, fanin));
             if (type == SN_REDUCE_NAND || type == SN_REDUCE_NOR || type == SN_REDUCE_XNOR)
                 reduced = Mini_AigLitNot(reduced);
             result = sn_blast_alloc_bits(width);
@@ -1508,18 +1709,18 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         result = sn_blast_alloc_bits(width);
         if (logical)
         {
-            int av = sn_blast_or(ctx->aig, a, a_width);
-            int bv = sn_blast_or(ctx->aig, b, b_width);
-            result[0] = type == SN_LOG_AND ? Mini_AigAnd(ctx->aig, av, bv) : Mini_AigOr(ctx->aig, av, bv);
+            int av = sn_blast_or(ctx, a, a_width);
+            int bv = sn_blast_or(ctx, b, b_width);
+            result[0] = type == SN_LOG_AND ? sn_blast_and_lit(ctx, av, bv) : sn_blast_or_lit(ctx, av, bv);
             for (uint32_t i = 1; i < width; i++)
                 result[i] = 0;
         }
         else
             for (uint32_t i = 0; i < width; i++)
-                result[i] = type == SN_BIT_AND ? Mini_AigAnd(ctx->aig, a[i], b[i])
-                             : type == SN_BIT_OR ? Mini_AigOr(ctx->aig, a[i], b[i])
-                             : type == SN_BIT_XOR ? Mini_AigXor(ctx->aig, a[i], b[i])
-                             : Mini_AigLitNot(Mini_AigXor(ctx->aig, a[i], b[i]));
+                result[i] = type == SN_BIT_AND ? sn_blast_and_lit(ctx, a[i], b[i])
+                             : type == SN_BIT_OR ? sn_blast_or_lit(ctx, a[i], b[i])
+                             : type == SN_BIT_XOR ? sn_blast_xor_lit(ctx, a[i], b[i])
+                             : Mini_AigLitNot(sn_blast_xor_lit(ctx, a[i], b[i]));
         free(a);
         free(b);
     }
@@ -1536,19 +1737,19 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         int value;
         if (type == SN_EQ || type == SN_CASE_EQ || type == SN_WILDCARD_EQ || type == SN_NE ||
             type == SN_CASE_NE || type == SN_WILDCARD_NE)
-            value = sn_blast_eq_bits(ctx->aig, a, b, compare_width);
+            value = sn_blast_eq_bits(ctx, a, b, compare_width);
         else
         {
-            int (*blast_gt)(Mini_Aig_t*, const int*, const int*, uint32_t, bool) =
+            int (*blast_gt)(sn_blast_ctx_t*, const int*, const int*, uint32_t, bool) =
                 ctx->options.delay_comparators ? sn_blast_gt_delay : sn_blast_gt;
             if (type == SN_GT)
-                value = blast_gt(ctx->aig, a, b, compare_width, signed_compare);
+                value = blast_gt(ctx, a, b, compare_width, signed_compare);
             else if (type == SN_LT)
-                value = blast_gt(ctx->aig, b, a, compare_width, signed_compare);
+                value = blast_gt(ctx, b, a, compare_width, signed_compare);
             else if (type == SN_GE)
-                value = Mini_AigLitNot(blast_gt(ctx->aig, b, a, compare_width, signed_compare));
+                value = Mini_AigLitNot(blast_gt(ctx, b, a, compare_width, signed_compare));
             else
-                value = Mini_AigLitNot(blast_gt(ctx->aig, a, b, compare_width, signed_compare));
+                value = Mini_AigLitNot(blast_gt(ctx, a, b, compare_width, signed_compare));
         }
         if (type == SN_NE || type == SN_CASE_NE || type == SN_WILDCARD_NE)
             value = Mini_AigLitNot(value);
@@ -1565,7 +1766,7 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         bool signed_operands = sn_obj_is_signed(m, a_id) && sn_obj_is_signed(m, b_id);
         int* a = sn_blast_extend(ctx, a_id, width, signed_operands);
         int* b = sn_blast_extend(ctx, b_id, width, signed_operands);
-        result = sn_blast_add_vectors(ctx->aig, a, b, width, type == SN_SUB, ctx->options.ripple_adders);
+        result = sn_blast_add_vectors(ctx, a, b, width, type == SN_SUB, ctx->options.ripple_adders);
         free(a);
         free(b);
     }
@@ -1575,11 +1776,8 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         int* a = sn_blast_eval(ctx, a_id), *b = sn_blast_eval(ctx, b_id);
         bool signed_operands = sn_obj_is_signed(m, a_id) && sn_obj_is_signed(m, b_id);
         uint32_t a_width = sn_obj_width(m, a_id), b_width = sn_obj_width(m, b_id);
-        result = ctx->options.mul_mode == SN_BLAST_MUL_BOOTH
-                     ? sn_blast_mul_booth(ctx->aig, a, signed_operands, a_width, b, signed_operands, b_width, width,
-                                          ctx->options.ripple_adders)
-                     : sn_blast_mul_baugh_wooley(ctx->aig, a, signed_operands, a_width, b, signed_operands, b_width,
-                                                 width, ctx->options.ripple_adders);
+        result = sn_blast_product(ctx, a, signed_operands, a_width, b, signed_operands, b_width,
+                                  width, ctx->options.mul_mode, ctx->options.ripple_adders);
     }
     else if (type == SN_LUT)
     {
@@ -1589,7 +1787,7 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         for (uint32_t i = 0; i < count; i++)
             inputs[i] = sn_blast_eval(ctx, sn_obj_fanin(m, object, i))[0];
         result = sn_blast_alloc_bits(1);
-        result[0] = sn_blast_lut_rec(ctx->aig, inputs, count, sn_obj_lut_truth(m, object));
+        result[0] = sn_blast_lut_rec(ctx, inputs, count, sn_obj_lut_truth(m, object));
     }
     else if (type == SN_DIV || type == SN_MOD)
     {
@@ -1601,7 +1799,7 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         bool signed_operands = sn_obj_is_signed(m, a_id) && sn_obj_is_signed(m, b_id);
         int* a = sn_blast_extend(ctx, a_id, work_width, signed_operands);
         int* b = sn_blast_extend(ctx, b_id, work_width, signed_operands);
-        int* quotient_or_remainder = sn_blast_div_vectors(ctx->aig, a, b, work_width, signed_operands,
+        int* quotient_or_remainder = sn_blast_div_vectors(ctx, a, b, work_width, signed_operands,
                                                           type == SN_MOD, ctx->options.ripple_adders,
                                                           ctx->options.delay_comparators);
         result = sn_blast_alloc_bits(width);
@@ -1616,7 +1814,7 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         sn_obj_id_t base_id = sn_obj_fanin(m, object, 0), exponent_id = sn_obj_fanin(m, object, 1);
         int* base = sn_blast_eval(ctx, base_id);
         int* exponent = sn_blast_eval(ctx, exponent_id);
-        result = sn_blast_power(ctx->aig, base, sn_obj_width(m, base_id), sn_obj_is_signed(m, base_id), exponent,
+        result = sn_blast_power(ctx, base, sn_obj_width(m, base_id), sn_obj_is_signed(m, base_id), exponent,
                                 sn_obj_width(m, exponent_id), sn_obj_is_signed(m, exponent_id), width,
                                 ctx->options.mul_mode, ctx->options.ripple_adders);
     }
@@ -1629,7 +1827,7 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         int* zero = sn_blast_eval(ctx, sn_obj_fanin(m, object, SN_MUX_DEFAULT));
         result = sn_blast_alloc_bits(width);
         for (uint32_t i = 0; i < width; i++)
-            result[i] = Mini_AigMux(ctx->aig, select[0], one[i], zero[i]);
+            result[i] = sn_blast_mux_lit(ctx, select[0], one[i], zero[i]);
     }
     else if (type == SN_BMUX)
     {
@@ -1638,11 +1836,11 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         sn_obj_type_t alternatives_type = sn_obj_type(m, alternatives_id);
         uint32_t select_width = sn_obj_width(m, sn_obj_fanin(m, object, 0));
         if (alternatives_type == SN_CONST0 || alternatives_type == SN_CONST1 || alternatives_type == SN_CONST)
-            result = sn_blast_const_mux_tree(ctx->aig, m, alternatives_id, select, select_width, width);
+            result = sn_blast_mux_tree(ctx, select, select_width, NULL, width, m, alternatives_id);
         else
         {
             int* alternatives = sn_blast_eval(ctx, alternatives_id);
-            result = sn_blast_mux_tree(ctx->aig, select, select_width, alternatives, width);
+            result = sn_blast_mux_tree(ctx, select, select_width, alternatives, width, m, alternatives_id);
         }
     }
     else if (type == SN_PMUX)
@@ -1651,21 +1849,34 @@ static inline int* sn_blast_lower_default(sn_blast_ctx_t* ctx, sn_obj_id_t objec
         int* alternatives = sn_blast_eval(ctx, sn_obj_fanin(m, object, 1));
         int* default_value = sn_blast_eval(ctx, sn_obj_fanin(m, object, 2));
         uint32_t select_width = sn_obj_width(m, sn_obj_fanin(m, object, 0));
-        int any_select = sn_blast_or(ctx->aig, select, select_width);
+        int any_select = sn_blast_or(ctx, select, select_width);
         result = sn_blast_alloc_bits(width);
         int* terms = sn_blast_alloc_bits(select_width + 1);
         for (uint32_t bit = 0; bit < width; bit++)
         {
             for (uint32_t i = 0; i < select_width; i++)
-                terms[i] = Mini_AigAnd(ctx->aig, select[i], alternatives[i * width + bit]);
-            terms[select_width] = Mini_AigAnd(ctx->aig, Mini_AigLitNot(any_select), default_value[bit]);
-            result[bit] = sn_blast_or(ctx->aig, terms, select_width + 1);
+                terms[i] = sn_blast_and_lit(ctx, select[i], alternatives[i * width + bit]);
+            terms[select_width] = sn_blast_and_lit(ctx, Mini_AigLitNot(any_select), default_value[bit]);
+            result[bit] = sn_blast_or(ctx, terms, select_width + 1);
         }
         free(terms);
     }
     else
         assert(false);
     return result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a full adder in a caller-owned MiniAIG.]
+
+***********************************************************************/
+static inline void sn_blast_full_adder(Mini_Aig_t* aig, int a, int b, int c, int* carry, int* sum)
+{
+    sn_blast_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.aig = aig;
+    sn_blast_build_full_adder(&ctx, a, b, c, carry, sum);
 }
 
 /**Function*************************************************************
@@ -1888,6 +2099,7 @@ typedef struct sn_blast_hier_object_t
 struct sn_blast_hier_t
 {
     const sn_design_t* design;
+    sn_blast_hash_t hash;
     Mini_Aig_t* aig;
     sn_blast_options_t options;
     sn_blast_hier_stats_t stats;
@@ -2005,6 +2217,8 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
     }
     frame->blast.module = module;
     frame->blast.aig = NULL;
+    // @blast2 maintains its own hash and rewinds speculative nodes.
+    frame->blast.hash = hierarchy->options.lower_operator ? NULL : &hierarchy->hash;
     frame->blast.options = hierarchy->options;
     frame->blast.bits = (int**)calloc(object_count, sizeof(int*));
     frame->blast.state = (uint8_t*)calloc(object_count, sizeof(uint8_t));
@@ -2729,7 +2943,7 @@ static inline int* sn_blast_hier_reg_next(sn_blast_hier_object_t occurrence)
         int control = sn_blast_eval(context, enable)[0];
         int* state = sn_blast_eval(context, reg_out);
         for (uint32_t bit = 0; bit < width; bit++)
-            result[bit] = Mini_AigMux(context->aig, control, result[bit], state[bit]);
+            result[bit] = sn_blast_mux_lit(context, control, result[bit], state[bit]);
     }
 
     sn_obj_id_t set = sn_reg_fanin(module, reg_out, SN_REG_SET);
@@ -2739,7 +2953,7 @@ static inline int* sn_blast_hier_reg_next(sn_blast_hier_object_t occurrence)
         if (flags & SN_REG_SET_NEGEDGE)
             control = Mini_AigLitNot(control);
         for (uint32_t bit = 0; bit < width; bit++)
-            result[bit] = Mini_AigMux(context->aig, control, Mini_AigLitConst1(), result[bit]);
+            result[bit] = sn_blast_mux_lit(context, control, Mini_AigLitConst1(), result[bit]);
     }
 
     sn_obj_id_t reset = sn_reg_fanin(module, reg_out, SN_REG_RESET);
@@ -2751,7 +2965,7 @@ static inline int* sn_blast_hier_reg_next(sn_blast_hier_object_t occurrence)
         sn_obj_id_t value = sn_reg_fanin(module, reg_out, SN_REG_RESET_VALUE);
         int* reset_bits = value == SN_INVALID_ID ? NULL : sn_blast_eval(context, value);
         for (uint32_t bit = 0; bit < width; bit++)
-            result[bit] = Mini_AigMux(context->aig, control,
+            result[bit] = sn_blast_mux_lit(context, control,
                                       reset_bits ? reset_bits[bit] : Mini_AigLitConst0(), result[bit]);
     }
     return result;
@@ -2818,11 +3032,10 @@ static inline void sn_blast_hier_destroy_frame(sn_blast_hier_frame_t* frame)
 // place. It emits top POs first, combinational register-control side outputs and
 // abstract-box inputs next, and flop inputs last; the flop CIs and COs therefore
 // occupy MiniAIG's required final positions.
-// Every final MiniAIG node is created directly in this one manager: there is no
-// temporary AIG, AIG duplication, or AIG-literal remapping pass. Consequently
-// the AIG is flat while the usually much larger, attribute-rich collapsed SN
-// module is never allocated. Generic memories and mapped RAM/DSP insts are
-// black-boxed as extra CI/CO bundles according to the options.
+// All frames write to one MiniAIG without allocating a collapsed SN module.
+// Ordinary blasting shares ANDs across instances and remaps product literals
+// after local scheduling. Generic memories and mapped RAM/DSP instances can
+// become extra CI/CO bundles according to the options.
 //
 // The boundary variant fills an initialized, empty descriptor whose stable
 // occurrence/object/bit references survive destruction of the temporary frames.
@@ -2961,6 +3174,7 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         hierarchy.stats.primary_output_bits +=
             sn_obj_width(top, sn_vec_at(sn_obj_id_t, &top->type_objects[SN_PO], i));
 
+    sn_vec_init(&hierarchy.hash.map);
     hierarchy.aig = Mini_AigStart();
     sn_blast_hier_prepare_frame(root, hierarchy.aig, options);
     for (size_t i = 0; i < top->type_objects[SN_PI].size; i++)
@@ -3253,7 +3467,9 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
     if (returned_stats)
         *returned_stats = hierarchy.stats;
     Mini_Aig_t* result = hierarchy.aig;
-    if (hierarchy.failed) { Mini_AigStop(result); result = NULL; }
+    free(hierarchy.hash.slots);
+    sn_vec_destroy(&hierarchy.hash.map);
+    if (hierarchy.failed || hierarchy.hash.failed) { Mini_AigStop(result); result = NULL; }
     sn_blast_hier_destroy_frame(root);
     sn_vec_destroy(&hierarchy.memory_reads);
     sn_vec_destroy(&hierarchy.memory_writes);

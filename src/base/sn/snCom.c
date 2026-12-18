@@ -1617,6 +1617,14 @@ usage:
     return 1;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Previews or lowers the selected SN memories to registers.]
+
+  Description [With -c the highest-numbered enabled port writing a word wins. Only
+               -a -c skips selected memories that cannot be lowered.]
+
+***********************************************************************/
 static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     sn_lower_mem_t Ctx;
@@ -1630,7 +1638,7 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     while ((c = Extra_UtilGetopt(argc, argv, "MSIacnh")) != EOF)
     {
         if (c == 'a') Ctx.all = true;
-        else if (c == 'c') Ctx.constant_writers = !Ctx.constant_writers;
+        else if (c == 'c') Ctx.multi_writers = !Ctx.multi_writers;
         else if (c == 'n') fPreview = 1;
         else if (c == 'M' || c == 'S' || c == 'I')
         {
@@ -1717,11 +1725,12 @@ usage:
                   "\t-I <str> : memory path or instance subtree, relative to selected root\n"
                   "\t-S <num> : width times depth limit per array; intersects path selection\n"
                   "\t-a       : explicitly select all native memories\n"
-                  "\t-c       : toggle disjoint constant writers on one clock [default = no]\n"
+                  "\t-c       : toggle multiple writers on one clock [default = no]\n"
                   "\t-n       : preview expansion and unsupported memories\n"
                   "\t-h       : print the command usage\n"
                   "\t         at least one of -I, -S, -a is required\n"
-                  "\t         -c requires distinct in-range constant addresses; no inferred priority\n"
+                  "\t         -c gives the highest enabled SN port priority on collisions\n"
+                  "\t         -a -c skips unsupported memories and reports each skip\n"
                   "\t         out-of-range reads are zero; writes are ignored\n");
 
 done:
@@ -2589,7 +2598,7 @@ usage:
         Abc_Print( -2, "\t-c       : use a combinational boundary [default = sequential]\n" );
         Abc_Print( -2, "\t-t       : derive the sampled transition relation with free state inputs\n" );
         Abc_Print( -2, "\t-p       : expand recognized primitive instances\n" );
-        Abc_Print( -2, "\t-f       : keep sequential library cells opaque\n" );
+        Abc_Print( -2, "\t-f       : keep Liberty FFs, state tables and cells missing output functions opaque\n" );
         Abc_Print( -2, "\t-s       : toggle GF(256) trials for 8x8 ROMs (may increase depth) [default = no]\n" );
         Abc_Print( -2, "\t-v       : toggle reporting trials, depth and runtime [default = no]\n" );
         Abc_Print( -2, "\t-h       : print the command usage\n" );
@@ -2621,7 +2630,7 @@ usage:
     Abc_Print( -2, "\t-d      : toggle delay-oriented comparator blasting [default = enabled]\n" );
     Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung; profile-driven for multipliers]\n" );
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
-    Abc_Print( -2, "\t-f      : keep Liberty FFs and cells without functions opaque (enables @put after mapping)\n" );
+    Abc_Print( -2, "\t-f      : keep Liberty FFs, state tables and cells missing output functions opaque\n" );
     Abc_Print( -2, "\t-v      : print bit-blasting statistics; analysis modes also print per-bit identity/phase\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;

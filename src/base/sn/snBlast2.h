@@ -238,38 +238,22 @@ static inline void sn_blast2_rewind(sn_blast2_t* p, int first)
 
 /**Function*************************************************************
 
-  Synopsis    [Translates a trial literal while preserving its phase.]
+  Synopsis    [Replays an imported AND in the timing-aware hash.]
 
 ***********************************************************************/
-static inline int sn_blast2_remap(const int* map, int first, int lit)
+static inline int sn_blast2_import_and(void* context, int a, int b)
 {
-    return (lit >> 1) < first ? lit : map[(lit >> 1) - first] ^ (lit & 1);
+    return sn_blast2_and((sn_blast2_t*)context, a, b);
 }
 
 /**Function*************************************************************
 
-  Synopsis    [Hashes a reference implementation in place and remaps its outputs.]
-
-  Description [Reuse the original MiniAIG recipes as candidates. Hash their appended
-               ANDs in place: each raw node emits at most one AND, so the write cursor
-               never passes the next unread node. No raw literal escapes the trial.]
+  Synopsis    [Imports a reference candidate into the timing-aware hash.]
 
 ***********************************************************************/
 static inline void sn_blast2_import(sn_blast2_t* p, int* out, uint32_t width)
 {
-    int first = (int)p->nodes.size, end = Mini_AigNodeNum(p->aig);
-    if (first == end) return;
-    sn_vec_resize(int, &p->map, end - first);
-    int* map = sn_vec_data(int, &p->map);
-    p->aig->nSize = 2 * first;
-    for (int i = first; i < end; ++i)
-    {
-        int a = sn_blast2_remap(map, first, p->aig->pArray[2 * i]);
-        int b = sn_blast2_remap(map, first, p->aig->pArray[2 * i + 1]);
-        map[i - first] = sn_blast2_and(p, a, b);
-    }
-    for (uint32_t i = 0; i < width; ++i)
-        out[i] = sn_blast2_remap(map, first, out[i]);
+    sn_blast_import(p->aig, (int)p->nodes.size, out, width, &p->map, sn_blast2_import_and, p);
 }
 
 /**Function*************************************************************
@@ -306,12 +290,12 @@ static inline int sn_blast2_live(sn_blast2_t* p, int first, int* out, uint32_t w
         for (int i = first; i < end; ++i)
             if (map[i - first])
             {
-                int a = sn_blast2_remap(map, first, p->aig->pArray[2 * i]);
-                int b = sn_blast2_remap(map, first, p->aig->pArray[2 * i + 1]);
+                int a = sn_blast_remap(map, first, p->aig->pArray[2 * i]);
+                int b = sn_blast_remap(map, first, p->aig->pArray[2 * i + 1]);
                 map[i - first] = sn_blast2_and(p, a, b);
             }
         for (uint32_t i = 0; i < width; ++i)
-            out[i] = sn_blast2_remap(map, first, out[i]);
+            out[i] = sn_blast_remap(map, first, out[i]);
     }
     return count;
 }
