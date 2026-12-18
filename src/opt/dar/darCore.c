@@ -84,8 +84,8 @@ int Dar_ManRewrite( Aig_Man_t * pAig, Dar_RwrPar_t * pPars )
     Dar_Man_t * p;
 //    Bar_Progress_t * pProgress;
     Dar_Cut_t * pCut;
-    Aig_Obj_t * pObj, * pObjNew;
-    int i, k, nNodesOld, nNodeBefore, nNodeAfter, Required;
+    Aig_Obj_t * pObj, * pObjNew, * pTemp;
+    int i, j, k, nNodesOld, nNodeBefore, nNodeAfter, nObjBefore, Required;
     abctime clk = 0, clkStart;
     int Counter = 0;
     int nMffcSize;//, nMffcGains[MAX_VAL+1][MAX_VAL+1] = {{0}};
@@ -193,11 +193,17 @@ int Dar_ManRewrite( Aig_Man_t * pAig, Dar_RwrPar_t * pPars )
         Dar_ObjSetCuts( pObj, NULL );
         // if we end up here, a rewriting step is accepted
         nNodeBefore = Aig_ManNodeNum( pAig );
+        nObjBefore = Aig_ManObjNumMax( pAig );
         pObjNew = Dar_LibBuildBest( p ); // pObjNew can be complemented!
         pObjNew = Aig_NotCond( pObjNew, Aig_ObjPhaseReal(pObjNew) ^ pObj->fPhase );
         assert( (int)Aig_Regular(pObjNew)->Level <= Required );
         // replace the node
         Aig_ObjReplace( pAig, pObj, pObjNew, p->pPars->fUpdateLevel );
+        // remove dangling nodes created while building the replacement
+        // (the structure may simplify, if a cut leaf is an AND of other leaves)
+        Vec_PtrForEachEntryStart( Aig_Obj_t *, pAig->vObjs, pTemp, j, nObjBefore )
+            if ( pTemp && Aig_ObjIsNode(pTemp) && Aig_ObjRefs(pTemp) == 0 )
+                Aig_ObjDelete_rec( pAig, pTemp, 1 );
         // compare the gains
         nNodeAfter = Aig_ManNodeNum( pAig );
         assert( p->GainBest <= nNodeBefore - nNodeAfter );
