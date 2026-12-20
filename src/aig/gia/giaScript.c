@@ -439,7 +439,6 @@ Gia_Man_t * Gia_ManAigSynch2Choices( Gia_Man_t * pGia1, Gia_Man_t * pGia2, Gia_M
 }
 Gia_Man_t * Gia_ManAigSynch2( Gia_Man_t * pInit, void * pPars0, int nLutSize, int nRelaxRatio )
 {
-    extern Gia_Man_t * Gia_ManLutBalance( Gia_Man_t * p, int nLutSize, int fUseMuxes, int fRecursive, int fOptArea, int fVerbose );
     Dch_Pars_t * pParsDch = (Dch_Pars_t *)pPars0;
     Gia_Man_t * pGia1, * pGia2, * pGia3, * pNew, * pTemp;
     int fVerbose = pParsDch->fVerbose;
@@ -468,14 +467,8 @@ Gia_Man_t * Gia_ManAigSynch2( Gia_Man_t * pInit, void * pPars0, int nLutSize, in
         Gia_ManStop( pTemp );
     }
     // perform balancing
-    if ( Gia_ManBufNum(pGia1) || 1 )
-        pGia2 = Gia_ManAreaBalance( pGia1, 0, ABC_INFINITY, 0, 0 );
-    else
-    {
-        pGia2 = Gia_ManLutBalance( pGia1, nLutSize, 1, 1, 1, 0 );
-        pGia2 = Gia_ManAreaBalance( pTemp = pGia2, 0, ABC_INFINITY, 0, 0 );
-        Gia_ManStop( pTemp );
-    }
+    (void)nLutSize;
+    pGia2 = Gia_ManAreaBalance( pGia1, 0, ABC_INFINITY, 0, 0 );
     if ( fVerbose )     Gia_ManPrintStats( pGia2, NULL );
     // perform mapping
     pGia2 = Lf_ManPerformMapping( pTemp = pGia2, pPars );

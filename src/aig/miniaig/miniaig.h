@@ -68,7 +68,7 @@ struct Mini_Aig_t_
          ((type *) malloc(sizeof(type) * (num))))
 
 // internal procedures
-static void Mini_AigGrow( Mini_Aig_t * p, int nCapMin )
+static inline void Mini_AigGrow( Mini_Aig_t * p, int nCapMin )
 {
     if ( p->nCap >= nCapMin )
         return;
@@ -76,7 +76,7 @@ static void Mini_AigGrow( Mini_Aig_t * p, int nCapMin )
     assert( p->pArray );
     p->nCap   = nCapMin;
 }
-static void Mini_AigPush( Mini_Aig_t * p, int Lit0, int Lit1 )
+static inline void Mini_AigPush( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
     if ( p->nSize + 2 > p->nCap )
     {
@@ -91,19 +91,19 @@ static void Mini_AigPush( Mini_Aig_t * p, int Lit0, int Lit1 )
 }
 
 // accessing fanins
-static int Mini_AigNodeFanin0( Mini_Aig_t * p, int Id )
+static inline int Mini_AigNodeFanin0( Mini_Aig_t * p, int Id )
 {
     assert( Id >= 0 && 2*Id < p->nSize );
     assert( p->pArray[2*Id] == MINI_AIG_NULL || p->pArray[2*Id] < 2*Id );
     return p->pArray[2*Id];
 }
-static int Mini_AigNodeFanin1( Mini_Aig_t * p, int Id )
+static inline int Mini_AigNodeFanin1( Mini_Aig_t * p, int Id )
 {
     assert( Id >= 0 && 2*Id < p->nSize );
     assert( p->pArray[2*Id+1] == MINI_AIG_NULL || p->pArray[2*Id+1] < 2*Id );
     return p->pArray[2*Id+1];
 }
-static void Mini_AigFlipLastPo( Mini_Aig_t * p )
+static inline void Mini_AigFlipLastPo( Mini_Aig_t * p )
 {
     assert( p->pArray[p->nSize-1] == MINI_AIG_NULL );
     assert( p->pArray[p->nSize-2] != MINI_AIG_NULL );
@@ -111,28 +111,28 @@ static void Mini_AigFlipLastPo( Mini_Aig_t * p )
 }
 
 // working with variables and literals
-static int      Mini_AigVar2Lit( int Var, int fCompl )         { return Var + Var + fCompl;   }
-static int      Mini_AigLit2Var( int Lit )                     { return Lit >> 1;             }
-static int      Mini_AigLitIsCompl( int Lit )                  { return Lit & 1;              }
-static int      Mini_AigLitNot( int Lit )                      { return Lit ^ 1;              }
-static int      Mini_AigLitNotCond( int Lit, int c )           { return Lit ^ (int)(c > 0);   }
-static int      Mini_AigLitRegular( int Lit )                  { return Lit & ~01;            }
+static inline int      Mini_AigVar2Lit( int Var, int fCompl )         { return Var + Var + fCompl;   }
+static inline int      Mini_AigLit2Var( int Lit )                     { return Lit >> 1;             }
+static inline int      Mini_AigLitIsCompl( int Lit )                  { return Lit & 1;              }
+static inline int      Mini_AigLitNot( int Lit )                      { return Lit ^ 1;              }
+static inline int      Mini_AigLitNotCond( int Lit, int c )           { return Lit ^ (int)(c > 0);   }
+static inline int      Mini_AigLitRegular( int Lit )                  { return Lit & ~01;            }
 
-static int      Mini_AigLitConst0()                            { return 0;                    }
-static int      Mini_AigLitConst1()                            { return 1;                    }
-static int      Mini_AigLitIsConst0( int Lit )                 { return Lit == 0;             }
-static int      Mini_AigLitIsConst1( int Lit )                 { return Lit == 1;             }
-static int      Mini_AigLitIsConst( int Lit )                  { return Lit == 0 || Lit == 1; }
+static inline int      Mini_AigLitConst0()                            { return 0;                    }
+static inline int      Mini_AigLitConst1()                            { return 1;                    }
+static inline int      Mini_AigLitIsConst0( int Lit )                 { return Lit == 0;             }
+static inline int      Mini_AigLitIsConst1( int Lit )                 { return Lit == 1;             }
+static inline int      Mini_AigLitIsConst( int Lit )                  { return Lit == 0 || Lit == 1; }
 
-static int      Mini_AigNodeNum( Mini_Aig_t * p )              { return p->nSize/2;           }
-static int      Mini_AigNodeIsConst( Mini_Aig_t * p, int Id )  { assert( Id >= 0 ); return Id == 0; }
-static int      Mini_AigNodeIsPi( Mini_Aig_t * p, int Id )     { assert( Id >= 0 ); return Id > 0 && Mini_AigNodeFanin0( p, Id ) == MINI_AIG_NULL; }
-static int      Mini_AigNodeIsPo( Mini_Aig_t * p, int Id )     { assert( Id >= 0 ); return Id > 0 && Mini_AigNodeFanin0( p, Id ) != MINI_AIG_NULL && Mini_AigNodeFanin1( p, Id ) == MINI_AIG_NULL; }
-static int      Mini_AigNodeIsAnd( Mini_Aig_t * p, int Id )    { assert( Id >= 0 ); return Id > 0 && Mini_AigNodeFanin0( p, Id ) != MINI_AIG_NULL && Mini_AigNodeFanin1( p, Id ) != MINI_AIG_NULL; }
+static inline int      Mini_AigNodeNum( Mini_Aig_t * p )              { return p->nSize/2;           }
+static inline int      Mini_AigNodeIsConst( Mini_Aig_t * p, int Id )  { (void)p; assert( Id >= 0 ); return Id == 0; }
+static inline int      Mini_AigNodeIsPi( Mini_Aig_t * p, int Id )     { assert( Id >= 0 ); return Id > 0 && Mini_AigNodeFanin0( p, Id ) == MINI_AIG_NULL; }
+static inline int      Mini_AigNodeIsPo( Mini_Aig_t * p, int Id )     { assert( Id >= 0 ); return Id > 0 && Mini_AigNodeFanin0( p, Id ) != MINI_AIG_NULL && Mini_AigNodeFanin1( p, Id ) == MINI_AIG_NULL; }
+static inline int      Mini_AigNodeIsAnd( Mini_Aig_t * p, int Id )    { assert( Id >= 0 ); return Id > 0 && Mini_AigNodeFanin0( p, Id ) != MINI_AIG_NULL && Mini_AigNodeFanin1( p, Id ) != MINI_AIG_NULL; }
 
 // working with sequential AIGs
-static int      Mini_AigRegNum( Mini_Aig_t * p )               { return p->nRegs;             }
-static void     Mini_AigSetRegNum( Mini_Aig_t * p, int n )     { p->nRegs = n;                }
+static inline int      Mini_AigRegNum( Mini_Aig_t * p )               { return p->nRegs;             }
+static inline void     Mini_AigSetRegNum( Mini_Aig_t * p, int n )     { p->nRegs = n;                }
 
 // iterators through objects
 #define Mini_AigForEachPi( p, i )  for (i = 1; i < Mini_AigNodeNum(p); i++) if ( !Mini_AigNodeIsPi(p, i) ) {} else 
@@ -141,7 +141,7 @@ static void     Mini_AigSetRegNum( Mini_Aig_t * p, int n )     { p->nRegs = n;  
 
 
 // constructor/destructor
-static Mini_Aig_t * Mini_AigStart()
+static inline Mini_Aig_t * Mini_AigStart()
 {
     Mini_Aig_t * p;
     p = MINI_AIG_CALLOC( Mini_Aig_t, 1 );
@@ -150,7 +150,7 @@ static Mini_Aig_t * Mini_AigStart()
     Mini_AigPush( p, MINI_AIG_NULL, MINI_AIG_NULL );
     return p;
 }
-static Mini_Aig_t * Mini_AigStartSupport( int nIns, int nObjsAlloc )
+static inline Mini_Aig_t * Mini_AigStartSupport( int nIns, int nObjsAlloc )
 {
     Mini_Aig_t * p; int i;
     assert( 1+nIns < nObjsAlloc );
@@ -162,7 +162,7 @@ static Mini_Aig_t * Mini_AigStartSupport( int nIns, int nObjsAlloc )
         p->pArray[i] = MINI_AIG_NULL;
     return p;
 }
-static Mini_Aig_t * Mini_AigStartArray( int nIns, int n0InAnds, int * p0InAnds, int nOuts, int * pOuts )
+static inline Mini_Aig_t * Mini_AigStartArray( int nIns, int n0InAnds, int * p0InAnds, int nOuts, int * pOuts )
 {
     Mini_Aig_t * p; int i;
     assert( 1+nIns <= n0InAnds );
@@ -180,7 +180,7 @@ static Mini_Aig_t * Mini_AigStartArray( int nIns, int n0InAnds, int * p0InAnds, 
     }
     return p;
 }
-static Mini_Aig_t * Mini_AigDup( Mini_Aig_t * p )
+static inline Mini_Aig_t * Mini_AigDup( Mini_Aig_t * p )
 {
     Mini_Aig_t * pNew;
     pNew = MINI_AIG_CALLOC( Mini_Aig_t, 1 );
@@ -190,40 +190,40 @@ static Mini_Aig_t * Mini_AigDup( Mini_Aig_t * p )
     memcpy( pNew->pArray, p->pArray, p->nSize * sizeof(int) );
     return pNew;
 }
-static void Mini_AigStop( Mini_Aig_t * p )
+static inline void Mini_AigStop( Mini_Aig_t * p )
 {
     MINI_AIG_FREE( p->pArray );
     MINI_AIG_FREE( p );
 }
-static int Mini_AigPiNum( Mini_Aig_t * p )
+static inline int Mini_AigPiNum( Mini_Aig_t * p )
 {
     int i, nPis = 0;
     Mini_AigForEachPi( p, i )
         nPis++;
     return nPis;
 }
-static int Mini_AigPoNum( Mini_Aig_t * p )
+static inline int Mini_AigPoNum( Mini_Aig_t * p )
 {
     int i, nPos = 0;
     Mini_AigForEachPo( p, i )
         nPos++;
     return nPos;
 }
-static int Mini_AigAndNum( Mini_Aig_t * p )
+static inline int Mini_AigAndNum( Mini_Aig_t * p )
 {
     int i, nNodes = 0;
     Mini_AigForEachAnd( p, i )
         nNodes++;
     return nNodes;
 }
-static int Mini_AigXorNum( Mini_Aig_t * p )
+static inline int Mini_AigXorNum( Mini_Aig_t * p )
 {
     int i, nNodes = 0;
     Mini_AigForEachAnd( p, i )
         nNodes += p->pArray[2*i] > p->pArray[2*i+1];
     return nNodes;
 }
-static int Mini_AigLevelNum( Mini_Aig_t * p )
+static inline int Mini_AigLevelNum( Mini_Aig_t * p )
 {
     int i, Level = 0;
     int * pLevels = MINI_AIG_CALLOC( int, Mini_AigNodeNum(p) );
@@ -241,13 +241,13 @@ static int Mini_AigLevelNum( Mini_Aig_t * p )
     MINI_AIG_FREE( pLevels );
     return Level;
 }
-static void Mini_AigPrintStats( Mini_Aig_t * p )
+static inline void Mini_AigPrintStats( Mini_Aig_t * p )
 {
     printf( "MiniAIG stats:  PI = %d  PO = %d  FF = %d  AND = %d\n", Mini_AigPiNum(p), Mini_AigPoNum(p), Mini_AigRegNum(p), Mini_AigAndNum(p) );
 }
 
 // serialization
-static void Mini_AigDump( Mini_Aig_t * p, char * pFileName )
+static inline void Mini_AigDump( Mini_Aig_t * p, char * pFileName )
 {
     FILE * pFile;
     int RetValue;
@@ -260,9 +260,10 @@ static void Mini_AigDump( Mini_Aig_t * p, char * pFileName )
     RetValue = (int)fwrite( &p->nSize, sizeof(int), 1, pFile );
     RetValue = (int)fwrite( &p->nRegs, sizeof(int), 1, pFile );
     RetValue = (int)fwrite( p->pArray, sizeof(int), p->nSize, pFile );
+    (void)RetValue;
     fclose( pFile );
 }
-static Mini_Aig_t * Mini_AigLoad( char * pFileName )
+static inline Mini_Aig_t * Mini_AigLoad( char * pFileName )
 {
     Mini_Aig_t * p;
     FILE * pFile;
@@ -279,6 +280,7 @@ static Mini_Aig_t * Mini_AigLoad( char * pFileName )
     p->pArray = MINI_AIG_ALLOC( int, p->nCap );
     RetValue = (int)fread( &p->nRegs, sizeof(int), 1, pFile );
     RetValue = (int)fread( p->pArray, sizeof(int), p->nSize, pFile );
+    (void)RetValue;
     fclose( pFile );
     return p;
 }
@@ -286,13 +288,13 @@ static Mini_Aig_t * Mini_AigLoad( char * pFileName )
 
 // creating nodes 
 // (constant node is created when AIG manager is created)
-static int Mini_AigCreatePi( Mini_Aig_t * p )
+static inline int Mini_AigCreatePi( Mini_Aig_t * p )
 {
     int Lit = p->nSize;
     Mini_AigPush( p, MINI_AIG_NULL, MINI_AIG_NULL );
     return Lit;
 }
-static int Mini_AigCreatePo( Mini_Aig_t * p, int Lit0 )
+static inline int Mini_AigCreatePo( Mini_Aig_t * p, int Lit0 )
 {
     int Lit = p->nSize;
     assert( Lit0 >= 0 && Lit0 < Lit );
@@ -301,7 +303,7 @@ static int Mini_AigCreatePo( Mini_Aig_t * p, int Lit0 )
 }
 
 // boolean operations
-static int Mini_AigAnd( Mini_Aig_t * p, int Lit0, int Lit1 )
+static inline int Mini_AigAnd( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
     int Lit = p->nSize;
     assert( Lit0 >= 0 && Lit0 < Lit );
@@ -312,21 +314,21 @@ static int Mini_AigAnd( Mini_Aig_t * p, int Lit0, int Lit1 )
         Mini_AigPush( p, Lit1, Lit0 );
     return Lit;
 }
-static int Mini_AigOr( Mini_Aig_t * p, int Lit0, int Lit1 )
+static inline int Mini_AigOr( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
     return Mini_AigLitNot( Mini_AigAnd( p, Mini_AigLitNot(Lit0), Mini_AigLitNot(Lit1) ) );
 }
-static int Mini_AigMux( Mini_Aig_t * p, int LitC, int Lit1, int Lit0 )
+static inline int Mini_AigMux( Mini_Aig_t * p, int LitC, int Lit1, int Lit0 )
 {
     int Res0 = Mini_AigAnd( p, LitC, Lit1 );
     int Res1 = Mini_AigAnd( p, Mini_AigLitNot(LitC), Lit0 );
     return Mini_AigOr( p, Res0, Res1 );
 }
-static int Mini_AigXor( Mini_Aig_t * p, int Lit0, int Lit1 )
+static inline int Mini_AigXor( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
     return Mini_AigMux( p, Lit0, Mini_AigLitNot(Lit1), Lit1 );
 }
-static int Mini_AigXorSpecial( Mini_Aig_t * p, int Lit0, int Lit1 )
+static inline int Mini_AigXorSpecial( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
     int Lit = p->nSize;
     assert( Lit0 >= 0 && Lit0 < Lit );
@@ -337,7 +339,7 @@ static int Mini_AigXorSpecial( Mini_Aig_t * p, int Lit0, int Lit1 )
         Mini_AigPush( p, Lit1, Lit0 );
     return Lit;
 }
-static int Mini_AigAndMulti( Mini_Aig_t * p, int * pLits, int nLits )
+static inline int Mini_AigAndMulti( Mini_Aig_t * p, int * pLits, int nLits )
 {
     int i;
     assert( nLits > 0 );
@@ -351,7 +353,7 @@ static int Mini_AigAndMulti( Mini_Aig_t * p, int * pLits, int nLits )
     }
     return pLits[0];
 }
-static int Mini_AigXorMulti( Mini_Aig_t * p, int * pLits, int nLits )
+static inline int Mini_AigXorMulti( Mini_Aig_t * p, int * pLits, int nLits )
 {
     int i;
     assert( nLits > 0 );
@@ -365,7 +367,7 @@ static int Mini_AigXorMulti( Mini_Aig_t * p, int * pLits, int nLits )
     }
     return pLits[0];
 }
-static int Mini_AigMuxMulti( Mini_Aig_t * p, int * pCtrl, int nCtrl, int * pData, int nData )
+static inline int Mini_AigMuxMulti( Mini_Aig_t * p, int * pCtrl, int nCtrl, int * pData, int nData )
 {
     int i, c;
     assert( nData > 0 );
@@ -383,7 +385,7 @@ static int Mini_AigMuxMulti( Mini_Aig_t * p, int * pCtrl, int nCtrl, int * pData
     assert( nData == 1 );
     return pData[0];
 }
-static int Mini_AigMuxMulti_rec( Mini_Aig_t * p, int * pCtrl, int * pData, int nData )
+static inline int Mini_AigMuxMulti_rec( Mini_Aig_t * p, int * pCtrl, int * pData, int nData )
 {
     int Res0, Res1;
     assert( nData > 0 );
@@ -394,7 +396,7 @@ static int Mini_AigMuxMulti_rec( Mini_Aig_t * p, int * pCtrl, int * pData, int n
     Res1 = Mini_AigMuxMulti_rec( p, pCtrl+1, pData+nData/2, nData/2 );
     return Mini_AigMux( p, pCtrl[0], Res1, Res0 );
 }
-static Mini_Aig_t * Mini_AigTransformXor( Mini_Aig_t * p )
+static inline Mini_Aig_t * Mini_AigTransformXor( Mini_Aig_t * p )
 {
     Mini_Aig_t * pNew = Mini_AigStart();
     int i, * pCopy = MINI_AIG_ALLOC( int, Mini_AigNodeNum(p) );
@@ -479,7 +481,7 @@ static inline int Mini_AigTruth( Mini_Aig_t * p, int * pVarLits, int nVars, unsi
     Lit1 = Mini_AigTruth( p, pVarLits, Var, Mini_AigTt5Cofactor1(Truth, Var) );
     return Mini_AigMuxProp( p, pVarLits[Var], Lit1, Lit0 );
 }
-static char * Mini_AigPhase( Mini_Aig_t * p )
+static inline char * Mini_AigPhase( Mini_Aig_t * p )
 {
     char * pRes = MINI_AIG_CALLOC( char, Mini_AigNodeNum(p) );
     int i;
@@ -495,7 +497,7 @@ static char * Mini_AigPhase( Mini_Aig_t * p )
 }
 
 // procedure to check the topological order during AIG construction
-static int Mini_AigCheck( Mini_Aig_t * p )
+static inline int Mini_AigCheck( Mini_Aig_t * p )
 {
     int status = 1;
     int i, iFaninLit0, iFaninLit1;
@@ -522,7 +524,7 @@ static int Mini_AigCheck( Mini_Aig_t * p )
 }
 
 // procedure to dump MiniAIG into a Verilog file
-static void Mini_AigDumpVerilog( char * pFileName, char * pModuleName, Mini_Aig_t * p )
+static inline void Mini_AigDumpVerilog( char * pFileName, char * pModuleName, Mini_Aig_t * p )
 {
     int i, k, iFaninLit0, iFaninLit1, Length = strlen(pModuleName), nPos = Mini_AigPoNum(p); 
     char * pObjIsPi = MINI_AIG_CALLOC( char, Mini_AigNodeNum(p) );
@@ -576,7 +578,7 @@ static void Mini_AigDumpVerilog( char * pFileName, char * pModuleName, Mini_Aig_
 }
 
 // procedure to dump MiniAIG into a BLIF file
-static void Mini_AigDumpBlif( char * pFileName, char * pModuleName, Mini_Aig_t * p, int fVerbose )
+static inline void Mini_AigDumpBlif( char * pFileName, char * pModuleName, Mini_Aig_t * p, int fVerbose )
 {
     int i, k, iFaninLit0, iFaninLit1;
     char * pObjIsPi = MINI_AIG_FALLOC( char, Mini_AigNodeNum(p) );
@@ -646,7 +648,7 @@ static void Mini_AigDumpBlif( char * pFileName, char * pModuleName, Mini_Aig_t *
 
 
 // checks if MiniAIG is normalized (first inputs, then internal nodes, then outputs)
-static int Mini_AigIsNormalized( Mini_Aig_t * p )
+static inline int Mini_AigIsNormalized( Mini_Aig_t * p )
 {
     int nCiNum = Mini_AigPiNum(p);
     int nCoNum = Mini_AigPoNum(p);
@@ -666,7 +668,7 @@ static int Mini_AigIsNormalized( Mini_Aig_t * p )
 ///         MiniAIG reading from / write into AIGER                  ///
 ////////////////////////////////////////////////////////////////////////
 
-static unsigned Mini_AigerReadUnsigned( FILE * pFile )
+static inline unsigned Mini_AigerReadUnsigned( FILE * pFile )
 {
     unsigned x = 0, i = 0;
     unsigned char ch;
@@ -674,7 +676,7 @@ static unsigned Mini_AigerReadUnsigned( FILE * pFile )
         x |= (ch & 0x7f) << (7 * i++);
     return x | (ch << (7 * i));
 }
-static void Mini_AigerWriteUnsigned( FILE * pFile, unsigned x )
+static inline void Mini_AigerWriteUnsigned( FILE * pFile, unsigned x )
 {
     unsigned char ch;
     while (x & ~0x7f)
@@ -686,7 +688,7 @@ static void Mini_AigerWriteUnsigned( FILE * pFile, unsigned x )
     ch = x;
     fputc( ch, pFile );
 }
-static int * Mini_AigerReadInt( char * pFileName, int * pnObjs, int * pnIns, int * pnLatches, int * pnOuts, int * pnAnds )
+static inline int * Mini_AigerReadInt( char * pFileName, int * pnObjs, int * pnIns, int * pnLatches, int * pnOuts, int * pnAnds )
 {
     int i, Temp, nTotal, nObjs, nIns, nLatches, nOuts, nAnds, * pObjs;
     FILE * pFile = fopen( pFileName, "rb" );
@@ -751,7 +753,7 @@ static int * Mini_AigerReadInt( char * pFileName, int * pnObjs, int * pnIns, int
     if ( pnAnds )    *pnAnds = nAnds;
     return pObjs;
 }
-static Mini_Aig_t * Mini_AigerRead( char * pFileName, int fVerbose )
+static inline Mini_Aig_t * Mini_AigerRead( char * pFileName, int fVerbose )
 {
     Mini_Aig_t * p;
     int nObjs, nIns, nLatches, nOuts, nAnds, * pObjs = Mini_AigerReadInt( pFileName, &nObjs, &nIns, &nLatches, &nOuts, &nAnds );
@@ -767,7 +769,7 @@ static Mini_Aig_t * Mini_AigerRead( char * pFileName, int fVerbose )
     return p;
 }
 
-static void Mini_AigerWriteInt( char * pFileName, int * pObjs, int nObjs, int nIns, int nLatches, int nOuts, int nAnds )
+static inline void Mini_AigerWriteInt( char * pFileName, int * pObjs, int nObjs, int nIns, int nLatches, int nOuts, int nAnds )
 {
     FILE * pFile = fopen( pFileName, "wb" ); int i;
     if ( pFile == NULL )
@@ -791,7 +793,7 @@ static void Mini_AigerWriteInt( char * pFileName, int * pObjs, int nObjs, int nI
     fprintf( pFile, "c\n" );
     fclose( pFile );
 }
-static void Mini_AigerWrite( char * pFileName, Mini_Aig_t * p, int fVerbose )
+static inline void Mini_AigerWrite( char * pFileName, Mini_Aig_t * p, int fVerbose )
 {
     int i, nIns = 0, nOuts = 0, nAnds = 0;
     assert( Mini_AigIsNormalized(p) );
@@ -808,7 +810,7 @@ static void Mini_AigerWrite( char * pFileName, Mini_Aig_t * p, int fVerbose )
     if ( fVerbose )
         printf( "Written MiniAIG into the AIGER file \"%s\".\n", pFileName );
 }
-static void Mini_AigerTest( char * pFileNameIn, char * pFileNameOut )
+static inline void Mini_AigerTest( char * pFileNameIn, char * pFileNameOut )
 {
     Mini_Aig_t * p = Mini_AigerRead( pFileNameIn, 1 );
     if ( p == NULL )

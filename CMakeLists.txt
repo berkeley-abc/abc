@@ -104,10 +104,17 @@ extract_var(SEPARATOR_CFLAGS ABC_CFLAGS ${MAKE_OUTPUT})
 extract_var(SEPARATOR_CXXFLAGS ABC_CXXFLAGS ${MAKE_OUTPUT})
 
 if(ABC_USE_NAMESPACE)
+    # Ask CMake to select the C++ language explicitly for .c sources.
+    if(POLICY CMP0119)
+        cmake_policy(SET CMP0119 NEW)
+    endif()
     set_source_files_properties(${ABC_SRC} PROPERTIES LANGUAGE CXX)
 endif()
 
 function(abc_properties target visibility)
+    if(APPLE AND ABC_USE_NAMESPACE)
+        target_compile_definitions(${target} PRIVATE ABC_USE_CHECKED_SPRINTF)
+    endif()
     target_include_directories(${target} ${visibility} ${CMAKE_CURRENT_SOURCE_DIR}/src )
     target_compile_options_filtered(${target} ${visibility} ${ABC_CFLAGS} ${ABC_CXXFLAGS} -Wno-unused-but-set-variable )
     target_link_libraries(${target} ${visibility} ${ABC_LIBS})

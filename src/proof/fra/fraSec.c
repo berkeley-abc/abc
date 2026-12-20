@@ -63,7 +63,7 @@ void Fra_SecSetDefaultParams( Fra_Sec_t * p )
     p->nBddIterMax       = 1000000;  // the limit on the number of BDD iterations
     p->fPhaseAbstract    =       0;  // enables phase abstraction
     p->fRetimeFirst      =       1;  // enables most-forward retiming at the beginning
-    p->fRetimeRegs       =       1;  // enables min-register retiming at the beginning
+    p->fRetimeRegs       =       1;  // enables min-register retiming
     p->fFraiging         =       1;  // enables fraiging at the beginning
     p->fInduction        =       1;  // enables the use of induction (signal correspondence)
     p->fInterpolation    =       1;  // enables interpolation
@@ -410,9 +410,8 @@ ABC_PRT( "Time", Abc_Clock() - clk );
         if ( RetValue != -1 )
             break;
 
-        // perform retiming
-//        if ( pParSec->fRetimeFirst && pNew->nRegs )
-        if ( pNew->nRegs )
+        // perform min-area retiming
+        if ( pParSec->fRetimeRegs && pNew->nRegs )
         {
 //        extern Aig_Man_t * Saig_ManRetimeMinArea( Aig_Man_t * p, int nMaxIters, int fForwardOnly, int fBackwardOnly, int fInitial, int fVerbose );
 clk = Abc_Clock();

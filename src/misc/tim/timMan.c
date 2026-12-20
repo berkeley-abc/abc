@@ -517,7 +517,7 @@ void Tim_ManCreate( Tim_Man_t * p, void * pLib, Vec_Flt_t * vInArrs, Vec_Flt_t *
         {
             // create table with constants
             pTable = ABC_ALLOC( float, 3 + pBox->nInputs * pBox->nOutputs );
-            pTable[0] = pBox->iDelayTable;
+            pTable[0] = Vec_PtrSize(p->vDelayTables);
             pTable[1] = pBox->nInputs;
             pTable[2] = pBox->nOutputs;
             for ( k = 0; k < pBox->nInputs * pBox->nOutputs; k++ )

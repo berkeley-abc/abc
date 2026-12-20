@@ -19,6 +19,7 @@
 ***********************************************************************/
 
 #include "cecInt.h"
+#include "misc/util/utilSignal.h"
 
 ABC_NAMESPACE_IMPL_START
 
@@ -397,6 +398,9 @@ Gia_Man_t * Cec_ManSatSweeping( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSil
     pParsSim->fDualOut    = pPars->fDualOut;
     pParsSim->fVerbose    = pPars->fVerbose;
     pSim = Cec_ManSimStart( pIni, pParsSim );
+    // Check limits during initial simulation only for callers using a cooperative stop scope.
+    if ( pPars->pLimits && Util_StopGet().test )
+        pSim->pLimits = pPars->pLimits;
     // SAT solving
     Cec_ManSatSetDefaultParams( pParsSat );
     pParsSat->nBTLimit = pPars->nBTLimit;
@@ -411,7 +415,15 @@ Gia_Man_t * Cec_ManSatSweeping( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSil
 clk = Abc_Clock();
     if ( p->pAig->pReprs == NULL )
     {
-        if ( Cec_ManSimClassesPrepare(pSim, -1) || (!p->pAig->nSimWords && Cec_ManSimClassesRefine(pSim)) )
+        int Status = Cec_ManSimClassesPrepare(pSim, -1);
+        if ( Status == 0 && !p->pAig->nSimWords )
+            Status = Cec_ManSimClassesRefine(pSim);
+        if ( Status < 0 )
+        {
+            fTimeOut = 1;
+            goto finalize;
+        }
+        if ( Status > 0 )
         {
             Gia_ManStop( p->pAig );
             p->pAig = NULL;

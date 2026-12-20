@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(sn LANGUAGES CXX)
+project(sn LANGUAGES C CXX)
 if(MSVC)
     message(FATAL_ERROR "The optional Slang-to-SN companion is not supported on Windows")
 endif()
@@ -48,7 +48,12 @@ if(NOT TARGET slang::slang)
     endif()
 endif()
 
-add_library(sn_slang_lib STATIC src/snSlang.cpp)
+# Use the same bundled gzip reader as ABC. The companion does not link libabc.
+set(sn_zlib "${ABC_SOURCE_DIR}/src/misc/zlib")
+add_library(sn_slang_lib STATIC src/snSlang.cpp
+    ${sn_zlib}/adler32.c ${sn_zlib}/crc32.c ${sn_zlib}/gzlib.c ${sn_zlib}/gzread.c
+    ${sn_zlib}/inffast.c ${sn_zlib}/inflate.c ${sn_zlib}/inftrees.c ${sn_zlib}/zutil.c)
+target_compile_definitions(sn_slang_lib PRIVATE SN_LIBERTY_USE_ZLIB ABC_USE_STDINT_H=1)
 target_include_directories(sn_slang_lib PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${ABC_SOURCE_DIR}/src/base/sn" "${ABC_SOURCE_DIR}/src")
 target_compile_features(sn_slang_lib PUBLIC cxx_std_20)

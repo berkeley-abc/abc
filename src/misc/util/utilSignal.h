@@ -21,6 +21,8 @@
 #ifndef ABC__misc__util__utilSignal_h
 #define ABC__misc__util__utilSignal_h
 
+#include "abc_global.h"
+
 ////////////////////////////////////////////////////////////////////////
 ///                          INCLUDES                                ///
 ////////////////////////////////////////////////////////////////////////
@@ -43,8 +45,20 @@ ABC_NAMESPACE_HEADER_START
 ///                    FUNCTION DECLARATIONS                         ///
 ////////////////////////////////////////////////////////////////////////
 
-/*=== utilSignal.c ==========================================================*/
+//=== utilFile.c =============================================================
+extern int       Util_TempFileOpen( const char * pPrefix, const char * pSuffix, char ** ppName, int fPrivate );
 
+/*=== utilSignal.c ==========================================================*/
+typedef struct Util_Stop_t_ {
+    int (*test)(void *);
+    void * data;
+} Util_Stop_t;
+/* Worker threads explicitly inherit the caller's cooperative stop scope. */
+extern Util_Stop_t Util_StopGet( void );
+extern Util_Stop_t Util_StopSet( Util_Stop_t hook );
+extern int         Util_StopRequested( void );
+/* Call at an existing deadline poll in a timed algorithm. */
+static inline int  Util_StopAt( abctime Deadline ) { return Abc_ClockHr() >= Deadline || Util_StopRequested(); }
 extern int       Util_SignalTmpFile(const char* prefix, const char* suffix, char** out_name);
 extern void      Util_SignalTmpFileRemove(const char* fname, int fLeave);
 extern int       Util_SignalSystem(const char* cmd);

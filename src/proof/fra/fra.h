@@ -125,7 +125,7 @@ struct Fra_Sec_t_
     int              nPdrTimeout;       // the timeout for PDR in the end
     int              fPhaseAbstract;    // enables phase abstraction
     int              fRetimeFirst;      // enables most-forward retiming at the beginning
-    int              fRetimeRegs;       // enables min-register retiming at the beginning
+    int              fRetimeRegs;       // enables min-register retiming
     int              fFraiging;         // enables fraiging at the beginning
     int              fInduction;        // enable the use of induction
     int              fInterpolation;    // enables interpolation

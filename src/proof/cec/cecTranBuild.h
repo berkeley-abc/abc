@@ -1504,7 +1504,7 @@ static void Cec_TranRootDiscoverOne( Gia_Man_t * p, Cec_TranSim_t * pSim,
     Vec_Int_t * vPool, * vTfo = fUseTfoDivs ? Vec_IntAlloc( 32 ) : NULL;
     Vec_Int_t * vForcedCoreRanks = NULL;
     Cec_TranTfoStats_t TfoStats = {0};
-    Cec_TranRankBound_t RankBound = {0};
+    Cec_TranRankBound_t RankBound = {{0}};
     Cec_TranDivRank_t * pRanks = NULL;
     word * pCareSource = NULL, * pCareBuild = NULL;
     word * pGuideCare=NULL, * pGuideLongCare=NULL;
@@ -1969,7 +1969,7 @@ static void Cec_TranRootDiscoverOne( Gia_Man_t * p, Cec_TranSim_t * pSim,
         Cec_TranSim_t * pNativeSim=pGuideSim, * pNarrow=NULL;
         Vec_Int_t * vNativePool=vPool, * vNarrow=NULL;
         Cec_TranDivRank_t * pNativeRanks=pRanks, * pNarrowRanks=NULL;
-        Cec_TranRootCursor_t NarrowCursor={0}, * pNativeCursor=pCursor;
+        Cec_TranRootCursor_t NarrowCursor={{0}}, * pNativeCursor=pCursor;
         word * pNativeCare=fGuide?pGuideCare:pCareBuild, * pNarrowCare=NULL;
         abctime cn=Abc_Clock();
         if(fGuide && s_CexCompress>=5) {

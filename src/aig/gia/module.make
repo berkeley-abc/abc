@@ -56,6 +56,7 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaJf.c \
     src/aig/gia/giaKf.c \
     src/aig/gia/giaLf.c \
+    src/aig/gia/giaLutAbsorb.c \
     src/aig/gia/giaLutCas.c \
     src/aig/gia/giaMf.c \
     src/aig/gia/giaMan.c \
@@ -68,6 +69,9 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaMulFind.c \
     src/aig/gia/giaMulFind3.c \
     src/aig/gia/giaMuxes.c \
+    src/aig/gia/giaMap4.cpp \
+    src/aig/gia/giaMulBox.cpp \
+    src/aig/gia/giaMuxPrep.cpp \
     src/aig/gia/giaNf.c \
     src/aig/gia/giaNf2.c \
     src/aig/gia/giaNf2Lib.c \
@@ -132,3 +136,6 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaBound.c \
     src/aig/gia/giaDecGraph.cpp \
     src/aig/gia/giaDecGraph2.cpp
+
+SRC += src/aig/gia/giaScmap.c \
+    src/aig/gia/giaScmapWindow.c

@@ -1,6 +1,7 @@
 #include "global.h"
 
 #include "cadical.hpp"
+#include "tracer.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +75,59 @@ ABC_NAMESPACE_IMPL_END
 ABC_NAMESPACE_IMPL_START
 
 using namespace CaDiCaL;
+
+// Forward borrowed proof data to the C client during each callback.
+namespace {
+struct CallbackTracer : Tracer {
+  void *state;
+  ccadical_proof_event emit;
+
+  CallbackTracer (void *s, ccadical_proof_event e) : state (s), emit (e) {}
+
+  void add_original_clause (int64_t id, bool, const std::vector<int> &c,
+                            bool restored) override {
+    if (!restored)
+      emit (state, CCADICAL_ORIGINAL, id, c.size (), c.data (), 0, nullptr);
+  }
+
+  void add_derived_clause (int64_t id, bool, int witness,
+                           const std::vector<int> &c,
+                           const std::vector<int64_t> &h) override {
+    emit (state, witness ? CCADICAL_UNSUPPORTED : CCADICAL_DERIVED, id,
+          c.size (), c.data (), h.size (), h.data ());
+  }
+
+  void add_assumption_clause (int64_t id, const std::vector<int> &c,
+                              const std::vector<int64_t> &h) override {
+    emit (state, CCADICAL_ASSUMPTION, id, c.size (), c.data (), h.size (),
+          h.data ());
+  }
+
+  void conclude_unsat (ConclusionType,
+                       const std::vector<int64_t> &ids) override {
+    emit (state, CCADICAL_CONCLUSION, ids.size () == 1 ? ids[0] : 0,
+          0, nullptr, 0, nullptr);
+  }
+};
+} // namespace
+
+/**Function*************************************************************
+
+  Synopsis    [Connects a C proof receiver to a CaDiCaL solver.]
+
+  Description [Requests resolution hints for derived and assumption clauses.
+  The solver owns the tracer. The client retains ownership of its state.]
+
+  SideEffects [Registers the tracer for the lifetime of the solver.]
+
+  SeeAlso     [ccadical_release]
+
+***********************************************************************/
+void ccadical_connect_proof (CCaDiCaL *wrapper, void *state,
+                             ccadical_proof_event emit) {
+  ((Wrapper *) wrapper)->solver->connect_proof_tracer (
+      new CallbackTracer (state, emit), true, false);
+}
 
 const char *ccadical_signature (void) { return Solver::signature (); }
 

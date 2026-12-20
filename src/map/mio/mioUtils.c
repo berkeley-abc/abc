@@ -1366,10 +1366,12 @@ void Nf_ManPrepareGate( int nVars, word uTruth, int * pComp, int * pPerm, Vec_Wr
 }
 void Nf_ManPreparePrint( int nVars, int * pComp, int * pPerm, char Line[2*720*64][8] )
 {
-    int nPerms = Extra_Factorial( nVars );
-    int nMints = (1 << nVars);
-    char * pChar, * pChar2;
+    int nPerms, nMints;
+    char Last[8], * pNext, * pChar, * pChar2;
     int i, p, c, n = 0;
+    if ( nVars < 0 || nVars > 6 ) return;
+    nPerms = Extra_Factorial( nVars );
+    nMints = (1 << nVars);
     for ( i = 0; i < nVars; i++ )
         Line[0][i] = 'A' + nVars - 1 - i;
     Line[0][nVars] = '+';
@@ -1381,14 +1383,16 @@ void Nf_ManPreparePrint( int nVars, int * pComp, int * pPerm, char Line[2*720*64
         {
             for ( c = 0; c < nMints; c++ )
             {
-                memmove( Line[n+1], Line[n], (size_t)nVars + 2 ); n++;
-                pChar = &Line[n][pComp[c]];
+                // The last transition is scratch, beyond the printed table.
+                pNext = n+1 == 2*nPerms*nMints ? Last : Line[n+1];
+                memmove( pNext, Line[n], (size_t)nVars+2 ); n++;
+                pChar = &pNext[pComp[c]];
                 if ( *pChar >= 'A' && *pChar <= 'Z' )
                     *pChar += 'a' - 'A';
                 else if ( *pChar >= 'a' && *pChar <= 'z' )
                     *pChar -= 'a' - 'A';
             }
-            pChar  = &Line[n][pPerm[p]];
+            pChar  = (n == 2*nPerms*nMints ? Last : Line[n]) + pPerm[p];
             pChar2 = pChar + 1;
             ABC_SWAP( char, *pChar, *pChar2 );
         }

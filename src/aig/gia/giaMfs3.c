@@ -19,6 +19,7 @@
 ***********************************************************************/
 
 #include "gia.h"
+#include "giaEdit.h"
 #include "opt/sfm/sfmInt.h"
 #include "opt/dau/dau.h"
 #include "sat/glucose3/AbcGlucose3.h"
@@ -123,6 +124,48 @@ static void Mfs3_Grow( Mfs3_Man_t * p )
 
 /**Function*************************************************************
 
+  Synopsis    [Decomposes a wide fixed function into smaller cofactors.]
+
+  Description [Dsm_ManTruthToGia accepts at most 12 inputs. Larger fixed functions
+  can occur on a white box. Split off high variables and minimize the
+  support of each six-input cofactor before handing it to DSD.]
+
+***********************************************************************/
+static int Mfs3_WideTruth( Mfs3_Man_t * p, word * pTruth, int n )
+{
+    int Pins[6], lo, hi;
+    Vec_Int_t Leaves = {0};
+    if ( n > 6 )
+    {
+        lo = Mfs3_WideTruth(p, pTruth, n-1);
+        hi = Mfs3_WideTruth(p, pTruth + Abc_Truth6WordNum(n-1), n-1);
+        if ( lo == hi ) return lo;
+        return Gia_ManHashMux(p->pPool, Vec_IntEntry(p->vLeaves,n-1), hi, lo);
+    }
+    {
+        word Truth = pTruth[0];
+        memcpy(Pins, Vec_IntArray(p->vLeaves), sizeof(Pins));
+        Leaves.pArray = Pins;
+        Leaves.nCap = 6;
+        Leaves.nSize = Abc_Tt6MinBase(&Truth, Pins, 6);
+        return Dsm_ManTruthToGia(p->pPool, &Truth, &Leaves, p->vCover);
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a GIA literal for a fixed truth table.]
+
+***********************************************************************/
+static int Mfs3_Truth( Mfs3_Man_t * p, word * pTruth )
+{
+    if ( Vec_IntSize(p->vLeaves) > 12 )
+        return Mfs3_WideTruth(p, pTruth, Vec_IntSize(p->vLeaves));
+    return Dsm_ManTruthToGia(p->pPool, pTruth, p->vLeaves, p->vCover);
+}
+
+/**Function*************************************************************
+
   Synopsis    [Builds current LUT functions without redefining old SAT gates.]
 
   Description [The explicit stack permits divisors with larger object IDs.]
@@ -150,7 +193,7 @@ static int Mfs3_Function( Mfs3_Man_t * p, int Root )
         Vec_IntClear(p->vLeaves);
         Sfm_ObjForEachFanin(p->pNtk, Id, Fan, k)
             Vec_IntPush(p->vLeaves, p->pFuncs[Fan]);
-        p->pFuncs[Id] = Dsm_ManTruthToGia(p->pPool, Sfm_NodeReadTruth(p->pNtk,Id), p->vLeaves, p->vCover);
+        p->pFuncs[Id] = Mfs3_Truth(p, Sfm_NodeReadTruth(p->pNtk,Id));
         Vec_IntPop(p->vFuncStack);
     }
     Mfs3_Grow(p);
@@ -430,7 +473,7 @@ static void Mfs3_CareCircuit( Mfs3_Man_t * p )
                 }
                 Vec_IntClear(p->vLeaves);
                 for ( k = 0; k < Sfm_ObjFaninNum(n,p->Win[i]); k++ ) Vec_IntPush(p->vLeaves,Fans[k]);
-                Values[c][i] = Dsm_ManTruthToGia(p->pPool,Sfm_NodeReadTruth(n,p->Win[i]),p->vLeaves,p->vCover);
+                Values[c][i] = Mfs3_Truth(p, Sfm_NodeReadTruth(n,p->Win[i]));
             }
         if ( p->Bound[i] )
             p->CareLit = Gia_ManHashOr(p->pPool,p->CareLit,Gia_ManHashXor(p->pPool,Values[0][i],Values[1][i]));
@@ -1135,10 +1178,13 @@ static void Mfs3_Divisors( Mfs3_Man_t * p, int Root )
             if ( Limit && Vec_IntSize(p->vDivs) >= Limit ) break;
         }
     }
+    // Check physical order even for pins absent from the Boolean support.
+    Sfm_NtkSetBoxLimit(n,Root);
     k = 0;
     Vec_IntForEachEntry(p->vDivs,Id,i)
         if ( Sfm_ObjLevel(n,Id) <= MaxLevel && Vec_IntFind(Sfm_ObjFiArray(n,Root),Id) < 0 &&
-             (Sfm_ObjIsPi(n,Id) || Sfm_ObjFaninNum(n,Id)) )
+             (Sfm_ObjIsPi(n,Id) || Sfm_ObjFaninNum(n,Id)) &&
+             (!n->vBoxPins || Sfm_NtkCheckBoxOrder(n,Id)) )
             Vec_IntWriteEntry(p->vDivs,k++,Id);
     Vec_IntShrink(p->vDivs,k);
     p->timeDiv += Abc_Clock()-clk;
@@ -1347,12 +1393,13 @@ static Mfs3_Man_t * Mfs3_Start( Gia_Man_t * pGia, Sfm_Ntk_t * pNtk, Sfm_Par_t * 
 {
     Mfs3_Man_t * p = ABC_CALLOC(Mfs3_Man_t,1);
     Gia_Obj_t * pObj;
-    Vec_Int_t * vMap = Vec_IntStart(Gia_ManObjNum(pGia));
+    Vec_Int_t * vMap;
     word Rand = ABC_CONST(0x8e5b791d6a3c024f);
     int i, Id, Lit, a, b, w;
     p->pNtk = pNtk;
     p->pPars = pPars;
     pNtk->pPars = pPars;
+    Sfm_NtkPrepareBoxes(pNtk);
     pNtk->nLevelMax = Vec_IntFindMax(&pNtk->vLevels) + pPars->nGrowthLevel;
     p->nSideMax = nSideMax;
     p->nSimStamp = 1;
@@ -1375,22 +1422,34 @@ static Mfs3_Man_t * Mfs3_Start( Gia_Man_t * pGia, Sfm_Ntk_t * pNtk, Sfm_Par_t * 
     p->vSims = Vec_WrdAlloc(1000);
     p->vJustValues = Vec_IntAlloc(1000);
     p->vJustVisit = Vec_IntAlloc(256);
-    Gia_ManForEachCiId(pGia,Id,i)
+    if ( Gia_ManBoxNum(pGia) )
     {
-        Lit = Gia_ManAppendCi(p->pPool);
-        Vec_IntWriteEntry(vMap,Id,Lit);
-        p->pFuncs[Gia_ObjCopyArray(pGia,Id)] = Lit;
+        // Only real PIs and opaque outputs are independent SAT variables.
+        // Build all other functions lazily through the fixed small boxes.
+        Sfm_NtkForEachPi(pNtk,i)
+            p->pFuncs[i] = Gia_ManAppendCi(p->pPool);
+        p->pFuncs[Gia_ObjCopyArray(pGia,0)] = 0;
     }
-    Gia_ManForEachAnd(pGia,pObj,Id)
+    else
     {
-        a = Vec_IntEntry(vMap,Gia_ObjFaninId0(pObj,Id)) ^ Gia_ObjFaninC0(pObj);
-        b = Vec_IntEntry(vMap,Gia_ObjFaninId1(pObj,Id)) ^ Gia_ObjFaninC1(pObj);
-        Vec_IntWriteEntry(vMap,Id,Gia_ManHashAnd(p->pPool,a,b));
+        vMap = Vec_IntStart(Gia_ManObjNum(pGia));
+        Gia_ManForEachCiId(pGia,Id,i)
+        {
+            Lit = Gia_ManAppendCi(p->pPool);
+            Vec_IntWriteEntry(vMap,Id,Lit);
+            p->pFuncs[Gia_ObjCopyArray(pGia,Id)] = Lit;
+        }
+        Gia_ManForEachAnd(pGia,pObj,Id)
+        {
+            a = Vec_IntEntry(vMap,Gia_ObjFaninId0(pObj,Id)) ^ Gia_ObjFaninC0(pObj);
+            b = Vec_IntEntry(vMap,Gia_ObjFaninId1(pObj,Id)) ^ Gia_ObjFaninC1(pObj);
+            Vec_IntWriteEntry(vMap,Id,Gia_ManHashAnd(p->pPool,a,b));
+        }
+        p->pFuncs[Gia_ObjCopyArray(pGia,0)] = 0;
+        Gia_ManForEachLut(pGia,Id)
+            p->pFuncs[Gia_ObjCopyArray(pGia,Id)] = Vec_IntEntry(vMap,Id);
+        Vec_IntFree(vMap);
     }
-    p->pFuncs[Gia_ObjCopyArray(pGia,0)] = 0;
-    Gia_ManForEachLut(pGia,Id)
-        p->pFuncs[Gia_ObjCopyArray(pGia,Id)] = Vec_IntEntry(vMap,Id);
-    Vec_IntFree(vMap);
     Mfs3_Grow(p);
     Gia_ManForEachCiId(p->pPool,Id,i)
         for ( w = 0; w < MFS3_SIM_WORDS; w++ )
@@ -1447,7 +1506,7 @@ static void Mfs3_Stop( Mfs3_Man_t * p )
   Synopsis    [Sweeps a mapped circuit using one reusable Glucose3 solver.]
 
   Description [Register boundaries are treated as combinational terminals
-  by the command wrapper. The original MFS implementation is unchanged.]
+  by the command wrapper. Box interfaces are shared with MFS.]
 
   SideEffects []
   SeeAlso     []
@@ -1481,11 +1540,12 @@ Gia_Man_t * Gia_ManPerformMfs3( Gia_Man_t * pGia, Sfm_Par_t * pPars, int nSideMa
         if ( (r >= 0 && Before == p->nChanged) || (pPars->nNodesMax && nTried >= pPars->nNodesMax) ) break;
     }
     pPars->fArea = fArea;
-    if ( p->nChanged ) pNew = Gia_ManInsertMfs(pGia,n,0);
+    if ( p->nChanged ) pNew = Gia_ManInsertMfs(pGia,n,Gia_ManBoxNum(pGia) > 0);
     else
     {
         pNew = Gia_ManDup(pGia);
         pNew->vMapping = Vec_IntDup(pGia->vMapping);
+        if ( pGia->pManTime ) Gie_ManDupMetadata(pNew,pGia);
     }
     if ( pPars->fVerbose )
     {

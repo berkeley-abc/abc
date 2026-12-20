@@ -23,6 +23,10 @@
 #include "opt/cut/cut.h"
 #include "opt/sim/sim.h"
 #include "bool/kit/kit.h"
+#include "map/mio/mio.h"
+#include "map/scl/sclCon.h"
+#include <float.h>
+#include <math.h>
 
 ABC_NAMESPACE_IMPL_START
 
@@ -2220,16 +2224,202 @@ usage:
     return 1;
 }
 
+#ifndef ABC_PS_CHART_ROWS
+#define ABC_PS_CHART_ROWS 16
+#endif
+#ifndef ABC_PS_CHART_COLUMNS
+#define ABC_PS_CHART_COLUMNS 80
+#endif
+#if ABC_PS_CHART_ROWS < 2 || ABC_PS_CHART_COLUMNS < 2
+#error The statistics chart requires at least two rows and two columns.
+#endif
+
+typedef struct Abc_SolutionCost_t_
+{
+    double Area;
+    int Delay;
+} Abc_SolutionCost_t;
+
 /**Function*************************************************************
+  Synopsis    [Reads a saved measurement or measures a graph supplied by an embedding.]
+***********************************************************************/
+static int Abc_SolutionCost( Gia_Man_t * p, int K, Abc_SolutionCost_t * pCost )
+{
+    if ( p->dSavedArea >= 0 && p->dSavedArea <= DBL_MAX )
+    {
+        pCost->Area = p->dSavedArea;
+        pCost->Delay = p->MappedDelay;
+    }
+    else if ( K == 0 )
+    {
+        Vec_Int_t * vLevels = p->vLevels;
+        int nLevels = p->nLevels;
+        p->vLevels = NULL;
+        pCost->Delay = Gia_ManLevelNum( p );
+        Vec_IntFree( p->vLevels );
+        p->vLevels = vLevels;
+        p->nLevels = nLevels;
+        pCost->Area = Gia_ManAndNum( p );
+    }
+    else if ( K > 0 && Gia_ManHasMapping(p) )
+    {
+        pCost->Area = Gia_ManLutNum( p );
+        pCost->Delay = Gia_ManLutLevel( p, NULL );
+    }
+    else if ( K < 0 && Gia_ManHasCellMapping(p) && Abc_FrameReadGlobalFrame() && Abc_FrameReadLibGen() )
+    {
+        int nGates, nCells, RetValue;
+        Mio_Cell2_t * pLib = Mio_CollectRootsNewDefault2( 6, &nGates, 0 );
+        RetValue = pLib && Gia_ManMeasureCellMapping( p, pLib, nGates, NULL, &pCost->Area, &pCost->Delay, &nCells );
+        ABC_FREE( pLib );
+        return RetValue;
+    }
+    else return 0;
+    return 1;
+}
 
-  Synopsis    []
+/**Function*************************************************************
+  Synopsis    [Places a value on a linear axis with both endpoints included.]
+***********************************************************************/
+static int Abc_SolutionBin( double Value, double Min, double Max, int nBins )
+{
+    return Max > Min ? Abc_MinInt(nBins-1, (int)(0.5 + (Value-Min)/(Max-Min)*(nBins-1))) : 0;
+}
 
-  Description []
+/**Function*************************************************************
+  Synopsis    [Formats the relative cost of using the opposite endpoint.]
+***********************************************************************/
+static void Abc_SolutionGap( char * pText, double Value, double Min )
+{
+    if ( Value == Min ) strcpy( pText, "+0.0%" );
+    else if ( Min == 0 ) strcpy( pText, "n/a" );
+    else snprintf( pText, 32, "+%.1f%%", 100.0*((Value-Min)/Min) );
+}
 
-  SideEffects []
+/**Function*************************************************************
+  Synopsis    [Labels achieved delays in their plotted columns, keeping space for both endpoints.]
+***********************************************************************/
+static void Abc_PrintSolutionDelays( int * pDelays, int nCols, int nMargin, int Scale, int Digits )
+{
+    char Ticks[ABC_PS_CHART_COLUMNS+1], Labels[ABC_PS_CHART_COLUMNS+1], Text[32];
+    int x, nChars, iStart, iLast = -2, xLast = -nCols, iRight = nCols;
+    memset( Ticks, '-', nCols ); Ticks[nCols] = 0;
+    memset( Labels, ' ', nCols ); Labels[nCols] = 0;
+    if ( pDelays[nCols-1] >= 0 )
+        iRight -= snprintf( Text, sizeof(Text), "%.*f", Digits, (double)pDelays[nCols-1]/Scale );
+    for ( x = 0; x < nCols; ++x )
+    {
+        if ( pDelays[x] < 0 ) continue;
+        nChars = snprintf( Text, sizeof(Text), "%.*f", Digits, (double)pDelays[x]/Scale );
+        if ( nChars > nCols ) continue;
+        iStart = Abc_MaxInt( 0, Abc_MinInt(nCols-nChars, x-nChars/2) );
+        if ( iStart <= iLast ) continue;
+        if ( x && x < nCols-1 && (iStart <= iLast+1 || iStart+nChars >= iRight || x-xLast < nCols/6) ) continue;
+        Ticks[x] = '+';
+        memcpy( Labels+iStart, Text, nChars );
+        iLast = iStart+nChars-1;
+        xLast = x;
+    }
+    Abc_Print( 1, "%*s  %s\n%*s  %s\n", nMargin, "", Ticks, nMargin, "", Labels );
+}
 
-  SeeAlso     []
+/**Function*************************************************************
+  Synopsis    [Plots the measured solutions and compares the two endpoints.]
+***********************************************************************/
+static void Abc_PrintSolutionPlot( Abc_SolutionCost_t * pCosts, int n, int K )
+{
+    char Rows[ABC_PS_CHART_ROWS][ABC_PS_CHART_COLUMNS+1], Areas[ABC_PS_CHART_ROWS][32];
+    char AreaUnit[32], AreaGap[32], DelayGap[32];
+    Abc_SolutionCost_t * pFast = pCosts, * pSmall = pCosts;
+    int Delays[ABC_PS_CHART_COLUMNS], Scale = K < 0 ? SCL_NUM : 1;
+    int i, r, x, y, nCols, nMarks = 0, nMargin = 0;
+    int MaxDelay, Digits = K < 0 ? 2 : 0, fIntegerArea = 1;
+    double MaxArea, Bottom, Top, Area;
+    MaxArea = pCosts[0].Area; MaxDelay = pCosts[0].Delay;
+    for ( i = 0; i < n; ++i )
+    {
+        Abc_SolutionCost_t * p = pCosts+i;
+        if ( p->Delay < pFast->Delay || (p->Delay == pFast->Delay && p->Area < pFast->Area) ) pFast = p;
+        if ( p->Area < pSmall->Area || (p->Area == pSmall->Area && p->Delay < pSmall->Delay) ) pSmall = p;
+        MaxArea = Abc_MaxDouble( MaxArea, p->Area );
+        MaxDelay = Abc_MaxInt( MaxDelay, p->Delay );
+        if ( floor(p->Area) != p->Area ) fIntegerArea = 0;
+    }
+    Bottom = pSmall->Area == MaxArea ? 0 : pSmall->Area;
+    Top = MaxArea;
+    // Keep area labels distinct at the displayed precision.
+    if ( fIntegerArea )
+        Top = Abc_MaxDouble( Top, Bottom + (ABC_PS_CHART_ROWS-1) );
+    else if ( Top-Bottom <= 0.01*(ABC_PS_CHART_ROWS-1) )
+    {
+        Bottom = floor(Bottom*100.0)/100.0;
+        Top = Abc_MaxDouble( Top, Bottom + 0.01*(ABC_PS_CHART_ROWS-1) );
+    }
+    for ( r = 0; r < ABC_PS_CHART_ROWS; ++r )
+    {
+        Area = Bottom + (Top-Bottom) * ((double)r/(ABC_PS_CHART_ROWS-1));
+        if ( snprintf( Areas[r], sizeof(Areas[r]), "%.*f", Digits, Area ) >= (int)sizeof(Areas[r]) )
+            snprintf( Areas[r], sizeof(Areas[r]), "%.*e", Digits, Area );
+        nMargin = Abc_MaxInt( nMargin, (int)strlen(Areas[r]) );
+    }
+    nCols = Abc_MaxInt(1, ABC_PS_CHART_COLUMNS - nMargin - 2);
+    for ( x = 0; x < nCols; ++x ) Delays[x] = -1;
+    for ( r = 0; r < ABC_PS_CHART_ROWS; ++r )
+    {
+        memset( Rows[r], ' ', nCols );
+        Rows[r][nCols] = 0;
+    }
+    for ( i = 0; i < n; ++i )
+    {
+        x = Abc_SolutionBin( pCosts[i].Delay, pFast->Delay, MaxDelay, nCols );
+        y = Abc_SolutionBin( pCosts[i].Area, Bottom, Top, ABC_PS_CHART_ROWS );
+        nMarks += Rows[y][x] != '*';
+        Rows[y][x] = '*';
+        if ( Delays[x] < 0 || pCosts[i].Delay < Delays[x] ) Delays[x] = pCosts[i].Delay;
+    }
+    if ( MaxDelay > pFast->Delay ) Delays[nCols-1] = MaxDelay;
+    Abc_SolutionGap( AreaGap, pFast->Area, pSmall->Area );
+    Abc_SolutionGap( DelayGap, pSmall->Delay, pFast->Delay );
+    if ( K > 0 ) snprintf( AreaUnit, sizeof(AreaUnit), "%d-LUTs", K );
+    else strcpy( AreaUnit, K < 0 ? "library units" : "ANDs" );
+    Abc_Print( 1, "%d solution%s | min area %.*f, min delay %.*f | fastest %s area, smallest %s delay\n",
+               n, n == 1 ? "" : "s", Digits, pSmall->Area, Digits, (double)pFast->Delay/Scale, AreaGap, DelayGap );
+    Abc_Print( 1, "Area (%s)\n", AreaUnit );
+    for ( r = ABC_PS_CHART_ROWS-1; r >= 0; --r )
+        Abc_Print( 1, "%*s |%s\n", nMargin, Areas[r], Rows[r] );
+    Abc_PrintSolutionDelays( Delays, nCols, nMargin, Scale, Digits );
+    Abc_Print( 1, "%*s  Delay (%s)", nMargin, "", K < 0 ? "library units" : K ? "LUT levels" : "AIG levels" );
+    if ( nMarks < n ) Abc_Print( 1, "  (%d occupied plot positions)", nMarks );
+    Abc_Print( 1, "\n" );
+}
 
+/**Function*************************************************************
+  Synopsis    [Collects each distinct saved solution once without changing the frame.]
+***********************************************************************/
+static void Abc_PrintSolutionChart( Abc_Frame_t * pAbc )
+{
+    Abc_SolutionCost_t * pCosts;
+    Vec_Ptr_t * vSolutions;
+    Gia_Man_t * pGia;
+    int i, n, K = Abc_FrameReadGiasLutSize(pAbc);
+    if ( !pAbc->pGias ) return;
+    vSolutions = Vec_PtrAlloc( 16 );
+    Vec_PtrForEachEntry( Gia_Man_t *, pAbc->pGias, pGia, i )
+        if ( pGia ) Vec_PtrPush( vSolutions, pGia );
+    Vec_PtrUniqify( vSolutions, NULL );
+    n = Vec_PtrSize( vSolutions );
+    if ( !n ) { Vec_PtrFree(vSolutions); return; }
+    pCosts = ABC_ALLOC( Abc_SolutionCost_t, n );
+    Vec_PtrForEachEntry( Gia_Man_t *, vSolutions, pGia, i )
+        if ( !Abc_SolutionCost(pGia, K, pCosts+i) ) break;
+    if ( i == n ) Abc_PrintSolutionPlot( pCosts, n, K );
+    else Abc_Print( 0, "%d saved solutions. Mapping measurements are unavailable.\n", n );
+    Vec_PtrFree( vSolutions );
+    ABC_FREE( pCosts );
+}
+
+/**Function*************************************************************
+  Synopsis    [Prints statistics for the selected AIG and its saved solutions.]
 ***********************************************************************/
 int Abc_CommandAbc9Ps( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
@@ -2304,17 +2494,18 @@ int Abc_CommandAbc9Ps( Abc_Frame_t * pAbc, int argc, char ** argv )
     else
     {
         if ( pAbc->pGia == NULL )
-        {
             Abc_Print( -1, "Abc_CommandAbc9Ps(): There is no AIG.\n" );
-            return 0;
-        }
-        Gia_ManPrintStats( pAbc->pGia, pPars );
+        else Gia_ManPrintStats( pAbc->pGia, pPars );
+        if ( !pPars->fMiter && !(pPars->fSkipMap && Abc_FrameReadGiasLutSize(pAbc)) )
+            Abc_PrintSolutionChart( pAbc );
     }
     return 0;
 
 usage:
     Abc_Print( -2, "usage: &ps [-tpcnlmasozxbh] [-D file]\n" );
     Abc_Print( -2, "\t          prints stats of the current AIG\n" );
+    if ( Abc_FrameReadGias(pAbc) )
+        Abc_Print( -2, "\t          also plots the saved area/delay solutions\n" );
     Abc_Print( -2, "\t-t      : toggle printing BMC tents [default = %s]\n",                pPars->fTents? "yes": "no" );
     Abc_Print( -2, "\t-p      : toggle printing switching activity [default = %s]\n",       pPars->fSwitch? "yes": "no" );
     Abc_Print( -2, "\t-c      : toggle printing the size of frontier cut [default = %s]\n", pPars->fCut? "yes": "no" );

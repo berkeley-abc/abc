@@ -84,8 +84,8 @@ int Dar_ManRewrite( Aig_Man_t * pAig, Dar_RwrPar_t * pPars )
     Dar_Man_t * p;
 //    Bar_Progress_t * pProgress;
     Dar_Cut_t * pCut;
-    Aig_Obj_t * pObj, * pObjNew;
-    int i, k, nNodesOld, nNodeBefore, nNodeAfter, Required;
+    Aig_Obj_t * pObj, * pObjNew, * pTemp;
+    int i, j, k, nNodesOld, nNodeBefore, nNodeAfter, nObjBefore, Required;
     abctime clk = 0, clkStart;
     int Counter = 0;
     int nMffcSize;//, nMffcGains[MAX_VAL+1][MAX_VAL+1] = {{0}};
@@ -193,9 +193,17 @@ int Dar_ManRewrite( Aig_Man_t * pAig, Dar_RwrPar_t * pPars )
         Dar_ObjSetCuts( pObj, NULL );
         // if we end up here, a rewriting step is accepted
         nNodeBefore = Aig_ManNodeNum( pAig );
+        nObjBefore = Aig_ManObjNumMax( pAig );
         pObjNew = Dar_LibBuildBest( p ); // pObjNew can be complemented!
         pObjNew = Aig_NotCond( pObjNew, Aig_ObjPhaseReal(pObjNew) ^ pObj->fPhase );
         assert( (int)Aig_Regular(pObjNew)->Level <= Required );
+        // Protect the chosen root while removing unused parts of a folded candidate.
+        // Do this before replacement so reverse levels reflect the final fanouts.
+        Aig_ObjRef( Aig_Regular(pObjNew) );
+        Vec_PtrForEachEntryStart( Aig_Obj_t *, pAig->vObjs, pTemp, j, nObjBefore )
+            if ( pTemp && Aig_ObjIsNode(pTemp) && Aig_ObjRefs(pTemp) == 0 )
+                Aig_ObjDelete_rec( pAig, pTemp, 1 );
+        Aig_ObjDeref( Aig_Regular(pObjNew) );
         // replace the node
         Aig_ObjReplace( pAig, pObj, pObjNew, p->pPars->fUpdateLevel );
         // compare the gains

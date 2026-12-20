@@ -58,6 +58,13 @@ ABC_NAMESPACE_HEADER_START
 ///                    STRUCTURE DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
 
+typedef struct Abc_Nf2Cache_t_
+{
+    struct Nf2_Shared_t_ * pCurrent;
+    struct Nf2_Shared_t_ * pPrevious;
+    struct Nf2_TieLib_t_ * pTies;
+} Abc_Nf2Cache_t;
+
 ////////////////////////////////////////////////////////////////////////
 ///                       MACRO DEFINITIONS                          ///
 ////////////////////////////////////////////////////////////////////////
@@ -76,8 +83,13 @@ extern ABC_DLL void            Abc_Stop();
 /*=== mainFrame.c ===========================================================*/
 extern ABC_DLL Abc_Ntk_t *     Abc_FrameReadNtk( Abc_Frame_t * p );
 extern ABC_DLL Gia_Man_t *     Abc_FrameReadGia( Abc_Frame_t * p );
+extern ABC_DLL Vec_Ptr_t *     Abc_FrameReadGias( Abc_Frame_t * p );
+extern ABC_DLL int             Abc_FrameReadGiasLutSize( Abc_Frame_t * p );
+extern ABC_DLL word            Abc_FrameReadGiasLibSignature( Abc_Frame_t * p );
 extern ABC_DLL FILE *          Abc_FrameReadOut( Abc_Frame_t * p );
 extern ABC_DLL FILE *          Abc_FrameReadErr( Abc_Frame_t * p );
+extern ABC_DLL Abc_Frame_t *    Abc_FrameCreateChild( void );
+extern ABC_DLL Abc_Frame_t *    Abc_FrameCreateChildMode( int fSolverChild );
 extern ABC_DLL Abc_Frame_t *    Abc_FrameCreateWithLog( void );
 extern ABC_DLL int             Abc_FrameCopyLog( Abc_Frame_t * p, FILE * pFile );
 extern ABC_DLL int             Abc_FrameReadMode( Abc_Frame_t * p );
@@ -86,6 +98,7 @@ extern ABC_DLL void            Abc_FrameRestart( Abc_Frame_t * p );
 extern ABC_DLL int             Abc_FrameShowProgress( Abc_Frame_t * p );
 extern ABC_DLL void            Abc_FrameClearVerifStatus( Abc_Frame_t * p );
 extern ABC_DLL void            Abc_FrameUpdateGia( Abc_Frame_t * p, Gia_Man_t * pNew );
+extern ABC_DLL void            Abc_FrameSetGias( Abc_Frame_t * p, Vec_Ptr_t * vNew, int nLutSize, word LibSignature );
 extern ABC_DLL Gia_Man_t *     Abc_FrameGetGia( Abc_Frame_t * p );
 
 extern ABC_DLL void            Abc_FrameSetCurrentNetwork( Abc_Frame_t * p, Abc_Ntk_t * pNet );
@@ -103,6 +116,7 @@ extern ABC_DLL Abc_Frame_t *   Abc_FrameCurrent();
 extern ABC_DLL void            Abc_FrameSetGlobalFrame( Abc_Frame_t * p );
 extern ABC_DLL Abc_Frame_t *   Abc_FrameGetGlobalFrame();
 extern ABC_DLL Abc_Frame_t *   Abc_FrameReadGlobalFrame();
+extern ABC_DLL Abc_Nf2Cache_t * Abc_FrameReadNf2Cache( void );
 
 extern ABC_DLL Vec_Ptr_t *     Abc_FrameReadStore();                  
 extern ABC_DLL int             Abc_FrameReadStoreSize();              

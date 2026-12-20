@@ -95,6 +95,7 @@ void Pdr2_ManAbsCleanup( Pdr2_Man_t * p )
 {
     Pdr2_Lem_t * pLem;
     int k, i, j, nRemoved = 0;
+    const char * pScratch;
     if ( !p->fAbsActive || !p->pPars->fAbsCleanup )
         return;
     memset( p->pAbsUsed, 0, sizeof(char) * p->nRegs );
@@ -113,6 +114,18 @@ void Pdr2_ManAbsCleanup( Pdr2_Man_t * p )
             nRemoved++;
         }
     p->nAbsCleaned += nRemoved;
+    if ( nRemoved && Gip_OptionGet("PDR2_ABS_EPOCH") && atoi(Gip_OptionGet("PDR2_ABS_EPOCH")) )
+    {
+        // Retained obligations carry a trace under the previous partition
+        // into state variables and pseudo-inputs. Rebuild those traces after
+        // weakening the partition; all certified frame lemmas remain valid.
+        Pdr2_QueueClear(p);
+    }
+    // Refinement uses this same array for its own selections. A stale
+    // support mark can suppress a refinement and invalidate its trace.
+    pScratch = Gip_OptionGet("PDR2_ABS_SCRATCH");
+    if ( !pScratch || atoi(pScratch) )
+        memset(p->pAbsUsed, 0, sizeof(char) * p->nRegs);
 }
 
 /**Function*************************************************************
@@ -431,6 +444,18 @@ void Pdr2_ManSimWeaken( Pdr2_Man_t * p, Vec_Int_t * vCube, Vec_Int_t * vInputs )
     p->nLiftTrav++;
     Vec_IntForEachEntry( vVisit, Id, i )
         Pdr2_ManSimCone_rec( pAig, Aig_ManObj(pAig, Id), p->pLiftTrav, p->nLiftTrav, p->vLiftCone );
+    // an early answer of the jftr mode leaves inputs of the cone unassigned; the simulation uses them with value 0,
+    // so they become premises with that value: the weakened cube implies the targets together with vInputs
+    if ( Pdr2_SolverActual(p->pLastSolver)->Jftr.fEarly )
+        Vec_IntForEachEntry( p->vLiftCone, Id, i )
+        {
+            pObj = Aig_ManObj( pAig, Id );
+            if ( Saig_ObjIsPi(pAig, pObj) && !pPi[Aig_ObjCioId(pObj)] )
+            {
+                Vec_IntPush( vInputs, Abc_Var2Lit(Aig_ObjCioId(pObj), 1) );
+                pPi[Aig_ObjCioId(pObj)] = 1;
+            }
+        }
     Pdr2_ManSimCone( p, pVals );
     if ( fBad )
         fOk = pVals[Aig_ObjId(Aig_ManCo(pAig, 0))] == PDR2_V1;
@@ -887,6 +912,8 @@ int Pdr2_ManAbsCheckCex( Pdr2_Man_t * p, Pdr2_Obl_t * pObl )
     unsigned short * pPrio = NULL;
     int f, i, Lit, Id, v0, v1, p0, p1, nRefined = 0, RetValue;
     abctime clk = Abc_Clock();
+    if ( Gip_OptionGet("PDR2_ABS_SCRATCH_CHECK") )
+        for ( i = 0; i < p->nRegs; i++ ) assert( p->pAbsUsed[i] == 0 );
     // the initial state of the trace: the one the counterexample will have
     Pdr2_ManInitState( p, pObl->pState, p->pInitState );
     if ( (RetValue = Pdr2_ManAbsSimConcrete( p, pObl )) )

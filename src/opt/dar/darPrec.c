@@ -261,11 +261,9 @@ unsigned Dar_TruthPolarize( unsigned uTruth, int Polarity, int nVars )
         0xFF00FF00,    // 1111 1111 0000 0000 1111 1111 0000 0000
         0xFFFF0000     // 1111 1111 1111 1111 0000 0000 0000 0000
     };
-    unsigned uTruthRes, uCof0, uCof1;
-    int nMints, Shift, v;
+    unsigned uCof0, uCof1;
+    int Shift, v;
     assert( nVars < 6 );
-    nMints = (1 << nVars);
-    uTruthRes = uTruth;
     for ( v = 0; v < nVars; v++ )
         if ( Polarity & (1 << v) )
         {
@@ -277,6 +275,23 @@ unsigned Dar_TruthPolarize( unsigned uTruth, int Polarity, int nVars )
             uTruth = uCof0 | uCof1;
         }
     return uTruth;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Applies a four-variable truth table permutation by nibble lookup.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Dar_Truth4VarNPN]
+
+***********************************************************************/
+static unsigned Dar_TruthPermute4( unsigned short Map[4][16], unsigned Truth )
+{
+    return Map[0][Truth & 15] | Map[1][(Truth >> 4) & 15] |
+           Map[2][(Truth >> 8) & 15] | Map[3][(Truth >> 12) & 15];
 }
 
 /**Function*************************************************************
@@ -295,6 +310,8 @@ void Dar_Truth4VarNPN( unsigned short ** puCanons, char ** puPhases, char ** puP
     unsigned short * uCanons;
     unsigned char * uMap;
     unsigned uTruth, uPhase, uPerm;
+    unsigned short Map[24][4][16] = {{{0}}};
+    int m, v, Dest;
     char ** pPerms4, * uPhases, * uPerms;
     int nFuncs, nClasses;
     int i, k;
@@ -305,6 +322,19 @@ void Dar_Truth4VarNPN( unsigned short ** puCanons, char ** puPhases, char ** puP
     uPerms  = ABC_CALLOC( char, nFuncs );
     uMap    = ABC_CALLOC( unsigned char, nFuncs );
     pPerms4 = Dar_Permutations( 4 );
+    for ( k = 0; k < 24; k++ )
+    {
+        for ( m = 0; m < 16; m++ )
+        {
+            Dest = 0;
+            for ( v = 0; v < 4; v++ )
+                if ( (m >> v) & 1 )
+                    Dest |= 1 << pPerms4[k][v];
+            for ( i = 0; i < 16; i++ )
+                if ( (i >> (m & 3)) & 1 )
+                    Map[k][m >> 2][i] |= (unsigned short)(1u << Dest);
+        }
+    }
 
     nClasses = 1;
     nFuncs = (1 << 15);
@@ -323,7 +353,7 @@ void Dar_Truth4VarNPN( unsigned short ** puCanons, char ** puPhases, char ** puP
             uPhase = Dar_TruthPolarize( uTruth, i, 4 );
             for ( k = 0; k < 24; k++ )
             {
-                uPerm = Dar_TruthPermute( uPhase, pPerms4[k], 4, 0 );
+                uPerm = Dar_TruthPermute4( Map[k], uPhase );
                 if ( uCanons[uPerm] == 0 )
                 {
                     uCanons[uPerm] = uTruth;
@@ -343,7 +373,7 @@ void Dar_Truth4VarNPN( unsigned short ** puCanons, char ** puPhases, char ** puP
             uPhase = Dar_TruthPolarize( ~uTruth & 0xFFFF, i, 4 ); 
             for ( k = 0; k < 24; k++ )
             {
-                uPerm = Dar_TruthPermute( uPhase, pPerms4[k], 4, 0 );
+                uPerm = Dar_TruthPermute4( Map[k], uPhase );
                 if ( uCanons[uPerm] == 0 )
                 {
                     uCanons[uPerm] = uTruth;

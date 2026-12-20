@@ -29,6 +29,7 @@ ABC_NAMESPACE_HEADER_START
 typedef struct sn_ff_map_stats_t
 {
     size_t modules, registers, bits, latches, clock_inversions, inactive_ties;
+    size_t discarded_init_bits;
 } sn_ff_map_stats_t;
 
 static inline sn_obj_id_t sn_ff_invert(sn_module_t* module, sn_obj_id_t input,
@@ -147,11 +148,17 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
     return result;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Maps registers with an explicit physical-only initialization relaxation.]
+
+***********************************************************************/
 // Mutates only a disposable replacement design. The command owns the outer
 // transaction and must discard it on any failure. Definitions are visited once
-// and replaced at stable IDs; repeated instances remain shared.
-static inline bool sn_design_map_ff(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
-                                    sn_ff_map_stats_t* stats, FILE* diagnostics)
+// and replaced at stable IDs; repeated instances remain shared. Discarding
+// initialization is an explicit physical-evaluation relaxation, not equivalence preserving.
+static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                            bool discard_init, sn_ff_map_stats_t* stats, FILE* diagnostics)
 {
     sn_library_t* library = design->library;
     sn_seq_info_t* candidates = NULL;
@@ -192,6 +199,8 @@ static inline bool sn_design_map_ff(sn_design_t* design, sn_module_id_t root, co
             continue;
         reachable[id] = 1;
         const sn_module_t* module = sn_design_get_module_const(design, id);
+        if (module->flags & SN_MODULE_PRIMITIVE)
+            continue;
         for (size_t instance = 0; instance < module->type_objects[SN_INST].size; ++instance)
             *sn_vec_push(sn_module_id_t, &pending) = sn_inst_module_id(module,
                 sn_vec_at(sn_obj_id_t, &module->type_objects[SN_INST], instance));
@@ -201,7 +210,7 @@ static inline bool sn_design_map_ff(sn_design_t* design, sn_module_id_t root, co
         sn_module_t* module = sn_design_get_module(design, module_id);
         size_t object_count = module->obj_types.size;
         size_t register_count = module->type_objects[SN_REG_OUT].size;
-        if (!reachable[module_id] || !register_count)
+        if (!reachable[module_id] || !register_count || (module->flags & SN_MODULE_PRIMITIVE))
             continue;
         replacement = (sn_obj_id_t*)malloc(object_count * sizeof(*replacement));
         inverted = (sn_obj_id_t*)malloc(object_count * sizeof(*inverted));
@@ -279,8 +288,12 @@ static inline bool sn_design_map_ff(sn_design_t* design, sn_module_id_t root, co
                 bool reset_bit = async_set || (async_reset && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
                 if (initial != SN_INVALID_ID && (mask == SN_INVALID_ID || sn_const_bit(module, mask, bit)))
                 {
-                    reason = "explicit initialization cannot be guaranteed by an ordinary Liberty cell";
-                    goto cleanup;
+                    if (!discard_init)
+                    {
+                        reason = "explicit initialization cannot be guaranteed by an ordinary Liberty cell";
+                        goto cleanup;
+                    }
+                    ++stats->discarded_init_bits;
                 }
                 for (uint32_t cell = 0; cell < library->cell_count; ++cell)
                 {
@@ -435,6 +448,17 @@ cleanup:
     free(remove);
     sn_vec_destroy(&pending);
     return !reason;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps registers while retaining strict initialization semantics.]
+
+***********************************************************************/
+static inline bool sn_design_map_ff(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                    sn_ff_map_stats_t* stats, FILE* diagnostics)
+{
+    return sn_design_map_ff_options(design, root, target_cells, false, stats, diagnostics);
 }
 
 ABC_NAMESPACE_HEADER_END

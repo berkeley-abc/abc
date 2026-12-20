@@ -8,6 +8,9 @@ SRC +=    src/proof/acec/acecCl.c \
     src/proof/acec/acecPool.c \
     src/proof/acec/acecCover.c \
     src/proof/acec/acecFadds.c \
+    src/proof/acec/acecMulCut.cpp \
+    src/proof/acec/acecMulWeight.cpp \
+    src/proof/acec/acecMulMatch.cpp \
     src/proof/acec/acecMult.c \
     src/proof/acec/acecNorm.c \
     src/proof/acec/acecOrder.c \

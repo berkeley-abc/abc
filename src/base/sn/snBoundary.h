@@ -815,6 +815,7 @@ static inline void sn_boundary_prune_primitive_pairs(sn_boundary_regs_t* regs)
         sn_module_id_t filtered_id = sn_boundary_dup_filtered_topo(regs->design, source_id, remove, name);
         sn_module_t* filtered = sn_design_get_module(regs->design, filtered_id);
         sn_name_id_t temporary_name = filtered->name;
+        sn_place_notify_remap(regs->design, source, filtered, source_id);
         sn_design_invalidate_copies_to_module(regs->design, source_id);
         sn_module_destroy(source);
         free(source);

@@ -412,20 +412,46 @@ static inline const sn_lib_state_t* sn_library_ff(const sn_library_t* library, u
     }
     return result;
 }
-// Scalar edge-triggered cells that can stand as opaque black-box boundaries, the way latches always do, when a
-// caller wants to keep flip-flop cells intact around a transformed combinational cloud (@blast -f; @put).
-static inline bool sn_library_ff_boundary(const sn_library_t* library, uint32_t cell)
+
+/**Function*************************************************************
+
+  Synopsis    [Checks whether a scalar cell can be kept opaque.]
+
+  Description [Cost and verification require a flip-flop model. Explicit opaque
+               mode also accepts state tables and combinational cells missing any
+               output function. Invalid cells and three-state outputs remain
+               unsupported.]
+
+***********************************************************************/
+static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint32_t cell, bool allow_unmodeled)
 {
-    if (!library || cell >= library->cell_count || !sn_library_scalar_cell(library, cell))
+    if (!sn_library_scalar_cell(library, cell) || !library->cells[cell].output_count)
         return false;
     const sn_lib_t* model = library->cells[cell].model;
-    const sn_lib_cell_t* info = &model->cells[library->cells[cell].local_id];
-    if (info->invalid)
+    uint32_t local = library->cells[cell].local_id;
+    if (model->cells[local].invalid)
         return false;
+    bool sequential = sn_lib_cell_is_sequential(model, local);
+    // A macro with both tie-offs and unspecified outputs needs one cut for the whole cell.
+    bool unmodeled_output = false;
     for (uint32_t i = 0; i < library->cells[cell].output_count; i++)
-        if (model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)].three_state != SN_LIB_NONE)
+    {
+        const sn_lib_pin_t* pin = &model->pins[sn_library_pin(library, cell, SN_LIB_OUTPUT, i)];
+        if (pin->invalid || pin->three_state != SN_LIB_NONE)
             return false;
-    return sn_library_ff(library, cell) != NULL;
+        if (pin->function == SN_LIB_NONE)
+            unmodeled_output = true;
+    }
+    // A state table need not describe a single FF. Keep the FF-only predicate strict.
+    if (sequential)
+        return sn_library_ff(library, cell) != NULL || (allow_unmodeled && model->cells[local].statetable_count);
+    return allow_unmodeled && unmodeled_output;
+}
+
+// Cost and verification require a real flip-flop model.
+static inline bool sn_library_ff_boundary(const sn_library_t* library, uint32_t cell)
+{
+    return sn_library_opaque_boundary(library, cell, false);
 }
 
 static inline sn_expr_lit_t sn_library_mux(sn_expr_t* expression, sn_expr_lit_t select, sn_expr_lit_t yes,

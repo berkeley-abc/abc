@@ -81,6 +81,17 @@ typedef struct sn_slang_options_t
     const char* port_layout_file;
     // Keep constant and unobservable elaborated state through topological reconstruction for positional CEC.
     bool preserve_state;
+    // SystemVerilog library map files (named libraries). Together with a `config` block given as the top,
+    // they let `liblist` / `instance ... liblist` bind modules to their libraries.
+    int library_map_count;
+    const char* const* library_maps;
+    // Parse every source (including *.v) as SystemVerilog instead of Verilog-2005.
+    bool systemverilog_all;
+    // Named libraries given as "name=file.f". Each dot-f (+incdir+, +define+, -f, // comments, source paths)
+    // becomes one compilation unit bound to the library: its files are parsed in order with shared macros and
+    // its own defines/include directories, as an HDL compile of the library would do.
+    int library_unit_count;
+    const char* const* library_units;
 } sn_slang_options_t;
 
 // Parse, elaborate, and import SystemVerilog source files into a new SN design.

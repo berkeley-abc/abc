@@ -178,22 +178,44 @@ static void Sfm_NtkDfs_rec( Sfm_Ntk_t * p, int iNode, Vec_Int_t * vNodes, Vec_We
         Sfm_NtkDfs_rec( p, iFanin, vNodes, vGroups, vGroupMap, vBoxesLeft, vPiBoxes );
     Vec_IntPush( vNodes, iNode );
 }
-Vec_Int_t * Sfm_NtkDfs( Sfm_Ntk_t * p, Vec_Wec_t * vGroups, Vec_Int_t * vGroupMap, Vec_Int_t * vBoxesLeft, int fAllBoxes, Vec_Int_t * vPiBoxes )
+
+/**Function*************************************************************
+
+  Synopsis    [Traverses live logic while retaining the requested box groups.]
+
+***********************************************************************/
+Vec_Int_t * Sfm_NtkDfsKeep( Sfm_Ntk_t * p, Vec_Wec_t * vGroups, Vec_Int_t * vGroupMap, Vec_Int_t * vBoxesLeft, int fAllBoxes, Vec_Int_t * vPiBoxes, Vec_Int_t * vKeep )
 {
     Vec_Int_t * vNodes;
     int i;
     Vec_IntClear( vBoxesLeft );
     vNodes = Vec_IntAlloc( p->nObjs );
     Sfm_NtkIncrementTravId( p );
-    if ( fAllBoxes )
+    if ( fAllBoxes || vKeep )
     {
         Vec_Int_t * vGroup;
         Vec_WecForEachLevel( vGroups, vGroup, i )
-            Sfm_NtkDfs_rec( p, Vec_IntEntry(vGroup, 0), vNodes, vGroups, vGroupMap, vBoxesLeft, vPiBoxes );
+            if ( fAllBoxes || Vec_IntEntry(vKeep, i) )
+            {
+                if ( Vec_IntSize(vGroup) )
+                    Sfm_NtkDfs_rec( p, Vec_IntEntry(vGroup, 0), vNodes, vGroups, vGroupMap, vBoxesLeft, vPiBoxes );
+                else
+                    Vec_IntPush( vBoxesLeft, i );
+            }
     }
     Sfm_NtkForEachPo( p, i )
         Sfm_NtkDfs_rec( p, Sfm_ObjFanin(p, i, 0), vNodes, vGroups, vGroupMap, vBoxesLeft, vPiBoxes );
     return vNodes;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects the live nodes in depth-first order.]
+
+***********************************************************************/
+Vec_Int_t * Sfm_NtkDfs( Sfm_Ntk_t * p, Vec_Wec_t * vGroups, Vec_Int_t * vGroupMap, Vec_Int_t * vBoxesLeft, int fAllBoxes, Vec_Int_t * vPiBoxes )
+{
+    return Sfm_NtkDfsKeep( p, vGroups, vGroupMap, vBoxesLeft, fAllBoxes, vPiBoxes, NULL );
 }
 
 /**Function*************************************************************
@@ -381,9 +403,30 @@ static int Sfm_NtkBoxOrder_rec( Sfm_Ntk_t * p, int iObj )
     Vec_IntWriteEntry( p->vBoxMarks, iObj, p->nBoxTravId );
     return 1;
 }
+
+/**Function*************************************************************
+
+  Synopsis    [Sets the earliest downstream box for checking divisor order.]
+
+***********************************************************************/
+void Sfm_NtkSetBoxLimit( Sfm_Ntk_t * p, int iNode )
+{
+    if ( p->vBoxPins )
+    {
+        p->iBoxLimit = Vec_IntEntry( p->vBoxLimits, iNode );
+        if ( ++p->nBoxTravId == ABC_INFINITY )
+        {
+            Vec_IntFill( p->vBoxMarks, p->nObjs, 0 );
+            p->nBoxTravId = 1;
+        }
+    }
+}
 int Sfm_NtkCheckBoxOrder( Sfm_Ntk_t * p, int iDiv )
 {
-    if ( p->iBoxLimit == p->nObjs || Sfm_NtkBoxOrder_rec(p, iDiv) )
+    // An internal CO belongs to the box group. Its driver is available
+    // as a divisor without creating a dependency on the whole group.
+    if ( Vec_IntEntry(p->vBoxPins, iDiv) <= 0 &&
+         (p->iBoxLimit == p->nObjs || Sfm_NtkBoxOrder_rec(p, iDiv)) )
         return 1;
     p->nBoxRejects++;
     return 0;
@@ -407,15 +450,7 @@ int Sfm_NtkCreateWindow( Sfm_Ntk_t * p, int iNode, int fVerbose )
 
     assert( Sfm_ObjIsNode( p, iNode ) );
     p->iPivotNode = iNode;
-    if ( p->vBoxPins )
-    {
-        p->iBoxLimit = Vec_IntEntry( p->vBoxLimits, iNode );
-        if ( ++p->nBoxTravId == ABC_INFINITY )
-        {
-            Vec_IntFill( p->vBoxMarks, p->nObjs, 0 );
-            p->nBoxTravId = 1;
-        }
-    }
+    Sfm_NtkSetBoxLimit( p, iNode );
     Vec_IntClear( p->vNodes );  // internal
     Vec_IntClear( p->vDivs );   // divisors
     Vec_IntClear( p->vRoots );  // roots

@@ -139,6 +139,12 @@ static inline bool sn_check_module_core(sn_check_ctx_t* ctx, const sn_module_t* 
              module->name);
     SN_CHECK(ctx, module, SN_INVALID_ID, (module->flags & ~SN_MODULE_ALL_FLAGS) == 0,
              "module flags 0x%x contain unsupported bits", module->flags);
+    SN_CHECK(ctx, module, SN_INVALID_ID,
+             !(module->flags & SN_MODULE_BLACKBOX) || !(module->flags & SN_MODULE_PRIMITIVE),
+             "a behavioral primitive cannot also be a blackbox");
+    SN_CHECK(ctx, module, SN_INVALID_ID,
+             !(module->flags & SN_MODULE_PRIMITIVE) || !module->type_objects[SN_INST].size,
+             "a behavioral primitive must be a leaf module");
     if (module->name < design->names.names.size)
     {
         const char* module_name = sn_name_get(&design->names, module->name);
@@ -613,10 +619,16 @@ static inline void sn_check_special_objects(sn_check_ctx_t* ctx, const sn_module
         if (value < object_count)
         {
             uint32_t source_width = sn_vec_at(uint32_t, &module->width_signed, value) >> 1;
+            sn_name_id_t id = sn_obj_name_id(module, value);
+            const char* name = id < module->design->names.names.size ? sn_name_get(&module->design->names, id) : NULL;
             SN_CHECK(ctx, module, object, left < source_width,
-                     "slice left index %lld is outside source width %u", (long long)left, source_width);
+                     "slice left index %lld is outside source width %u (source object %u, type %d, name \"%s\")",
+                     (long long)left, source_width, (unsigned)value, (int)sn_obj_type(module, value),
+                     name ? name : "");
             SN_CHECK(ctx, module, object, right >= 0 && right < source_width,
-                     "slice right index %lld is outside source width %u", (long long)right, source_width);
+                     "slice right index %lld is outside source width %u (source object %u, type %d, name \"%s\")",
+                     (long long)right, source_width, (unsigned)value, (int)sn_obj_type(module, value),
+                     name ? name : "");
         }
     }
     const sn_obj_type_t const_types[] = {SN_CONST0, SN_CONST1, SN_CONST};
@@ -1472,7 +1484,7 @@ static inline bool sn_design_check_output(const sn_design_t* design, FILE* out, 
         SN_CHECK(&ctx, NULL, SN_INVALID_ID, name != NULL, "name %zu has a null string", i);
         if (name)
             SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name),
-                     "name %zu cannot be emitted losslessly as a Verilog identifier", i);
+                     "name %zu (\"%s\") cannot be emitted losslessly as a Verilog identifier", i, name);
     }
     uint8_t* name_seen = design->names.names.size ? (uint8_t*)calloc(design->names.names.size, 1) : NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design->names.names.size == 0 || name_seen != NULL,

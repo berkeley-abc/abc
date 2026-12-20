@@ -19,6 +19,7 @@
 ***********************************************************************/
 
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 ////////////////////////////////////////////////////////////////////////
@@ -90,6 +91,11 @@ int main( int argc, char * argv[] )
         return 1;
     }
     pFileName = argv[1];
+    if ( strlen(pFileName) > sizeof(Command) - sizeof("cec  result.blif") )
+    {
+        fprintf( stderr, "Input file name is too long.\n" );
+        return 1;
+    }
 
     //////////////////////////////////////////////////////////////////////////
     // start the ABC framework
@@ -99,7 +105,7 @@ int main( int argc, char * argv[] )
 clk = clock();
     //////////////////////////////////////////////////////////////////////////
     // read the file
-    sprintf( Command, "read %s", pFileName );
+    snprintf( Command, sizeof(Command), "read %s", pFileName );
     if ( Cmd_CommandExecute( pAbc, Command ) )
     {
         fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -108,7 +114,7 @@ clk = clock();
 
     //////////////////////////////////////////////////////////////////////////
     // balance
-    sprintf( Command, "balance" );
+    snprintf( Command, sizeof(Command), "balance" );
     if ( Cmd_CommandExecute( pAbc, Command ) )
     {
         fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -120,7 +126,7 @@ clkRead = clock() - clk;
     // print stats
     if ( fPrintStats )
     {
-        sprintf( Command, "print_stats" );
+        snprintf( Command, sizeof(Command), "print_stats" );
         if ( Cmd_CommandExecute( pAbc, Command ) )
         {
             fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -133,7 +139,7 @@ clk = clock();
     // synthesize
     if ( fUseResyn2 )
     {
-        sprintf( Command, "balance; rewrite -l; refactor -l; balance; rewrite -l; rewrite -lz; balance; refactor -lz; rewrite -lz; balance" );
+        snprintf( Command, sizeof(Command), "balance; rewrite -l; refactor -l; balance; rewrite -l; rewrite -lz; balance; refactor -lz; rewrite -lz; balance" );
         if ( Cmd_CommandExecute( pAbc, Command ) )
         {
             fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -142,7 +148,7 @@ clk = clock();
     }
     else
     {
-        sprintf( Command, "balance; rewrite -l; rewrite -lz; balance; rewrite -lz; balance" );
+        snprintf( Command, sizeof(Command), "balance; rewrite -l; rewrite -lz; balance; rewrite -lz; balance" );
         if ( Cmd_CommandExecute( pAbc, Command ) )
         {
             fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -155,7 +161,7 @@ clkResyn = clock() - clk;
     // print stats
     if ( fPrintStats )
     {
-        sprintf( Command, "print_stats" );
+        snprintf( Command, sizeof(Command), "print_stats" );
         if ( Cmd_CommandExecute( pAbc, Command ) )
         {
             fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -165,7 +171,7 @@ clkResyn = clock() - clk;
 
     //////////////////////////////////////////////////////////////////////////
     // write the result in blif
-    sprintf( Command, "write_blif result.blif" );
+    snprintf( Command, sizeof(Command), "write_blif result.blif" );
     if ( Cmd_CommandExecute( pAbc, Command ) )
     {
         fprintf( stdout, "Cannot execute command \"%s\".\n", Command );
@@ -177,7 +183,7 @@ clkResyn = clock() - clk;
 clk = clock();
     if ( fVerify )
     {
-        sprintf( Command, "cec %s result.blif", pFileName );
+        snprintf( Command, sizeof(Command), "cec %s result.blif", pFileName );
         if ( Cmd_CommandExecute( pAbc, Command ) )
         {
             fprintf( stdout, "Cannot execute command \"%s\".\n", Command );

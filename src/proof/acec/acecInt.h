@@ -103,6 +103,29 @@ extern Acec_Box_t *  Acec_ProduceBox( Gia_Man_t * p, int fVerbose );
 
 
 
+/*=== acecMulCut.cpp ==================================================*/
+// An unavailable strategy has a null reference. An inconsistency ends the invocation.
+typedef struct Acec_MulAttempt_t_ { Gia_Man_t * pRef; int fFailed; } Acec_MulAttempt_t;
+enum { ACEC_MUL_INCONSISTENT = -2, ACEC_MUL_UNDECIDED = -1, ACEC_MUL_DIFFERENT = 0, ACEC_MUL_EQUAL = 1 };
+extern Gia_Man_t *   Acec_MulAlign( Gia_Man_t * pTarget, Gia_Man_t * pRef, int fVerbose, int fCarryRows, int fSimple );
+extern int           Acec_MulSelect( Gia_Man_t * pTarget, Gia_Man_t * pCand, Vec_Wec_t * vRoots, Vec_Wec_t * vAlternates, int fVerbose );
+
+typedef struct Acec_CellProof_t_ Acec_CellProof_t;
+extern Acec_CellProof_t * Acec_MulCellStart( Gia_Man_t * pGraph );
+extern void          Acec_MulCellStop( Acec_CellProof_t * p );
+extern int           Acec_MulCellCheck( Acec_CellProof_t * p, int a, int b );
+extern void          Acec_MulRarePatterns( Gia_Man_t * p, word * pInputs, int nWords );
+extern Gia_Man_t *   Acec_MulPolishChoices( Gia_Man_t * pTarget, Gia_Man_t ** pRefs, int nRefs, int fVerbose, const int * pBounds, int nBounds );
+extern Gia_Man_t *   Acec_MulPolish( Gia_Man_t * pTarget, Gia_Man_t * pRef, Gia_Man_t * pOther, int fVerbose );
+extern int           Acec_MulProbe( Gia_Man_t * pTarget, Gia_Man_t * pRef, int nMillis, char * pKnown, const int * pBounds, int nBounds, Gia_Man_t ** pCertified );
+extern int           Acec_MulCheckProduct( Gia_Man_t * pRef, int nBits );
+extern int           Acec_MulQuick( Gia_Man_t * pTarget, Gia_Man_t * pRef, int nMillis );
+extern int           Acec_MulCheckLocal( Gia_Man_t * p, const int * pPairs, int nLits, const char * pCut, int nCut, int nMillis );
+extern Gia_Man_t *   Acec_MulRepair( Gia_Man_t * pGraph, Vec_Int_t * vChecks, Vec_Int_t * vBits, int nOriginal, int iFinal, const int * pFrontier, int nFrontier, word * pPatterns, int * pPending, int * pRefine, int fVerbose, const int * pTarget, int * pBounds );
+
+/*=== acecMulWeight.cpp ================================================*/
+extern Acec_MulAttempt_t Acec_MulWeighted( Gia_Man_t * pTarget, int Step, int Axis, int fVerbose );
+
 ABC_NAMESPACE_HEADER_END
 
 

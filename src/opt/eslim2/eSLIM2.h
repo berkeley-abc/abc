@@ -100,6 +100,8 @@ ABC_NAMESPACE_HEADER_START
   void seteSLIM2Params(eSLIM2_ParamStruct* params);
 
   Gia_Man_t* applyeSLIM2(Gia_Man_t * pGia, const eSLIM2_ParamStruct* params);
+  // Serial mode 1 with an absolute AND-level ceiling, or -1 for its usual policy.
+  Gia_Man_t* applyeSLIM2WithLevelLimit(Gia_Man_t * pGia, const eSLIM2_ParamStruct* params, int maxLevel);
   // Library entry for combinational SOP/LUT networks, also used by elslim2.
   Abc_Ntk_t* applyelSLIM2(Abc_Ntk_t * ntk, const eSLIM2_ParamStruct* params);
 

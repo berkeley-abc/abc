@@ -43,6 +43,7 @@ static int Abc_CommandAbc9GenSorter          ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9GenNeuron          ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9GenAdder           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9GenPrefix          ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9MulMatch           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9MulFind            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9MulFind3           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9BsFind             ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -83,6 +84,7 @@ void Abc_InitArith( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&genneuron",    Abc_CommandAbc9GenNeuron,              0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&genadder",     Abc_CommandAbc9GenAdder,               0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&genprefix",    Abc_CommandAbc9GenPrefix,              0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&mulmatch",     Abc_CommandAbc9MulMatch,               0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&mulfind",      Abc_CommandAbc9MulFind,                0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&mulfind3",     Abc_CommandAbc9MulFind3,               0 );    
     Cmd_CommandAdd( pAbc, "ABC9",         "&bsfind",       Abc_CommandAbc9BsFind,                 0 );    
@@ -1405,6 +1407,53 @@ usage:
     Abc_Print(-2, "\t             \"Structural reverse engineering of arithmetic circuits\",\n");
     Abc_Print(-2, "\t             UC Berkeley, Tech. Report, 2017.\n");
     Abc_Print(-2, "\t             https://people.eecs.berkeley.edu/~alanmi/publications/2017/tech17_arith.pdf\n");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Derives a multiplication reference from the current AIG.]
+
+  Description []
+
+  SideEffects [Replaces the current GIA on success.]
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Abc_CommandAbc9MulMatch( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * pRef;
+    int c, fSimple = 0, fVerbose = 0;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "svh")) != EOF )
+    {
+        if ( c == 's' ) fSimple ^= 1;
+        else if ( c == 'v' ) fVerbose ^= 1;
+        else goto usage;
+    }
+    if ( globalUtilOptind != argc ) goto usage;
+    if ( !pAbc->pGia ) { Abc_Print(-1, "&mulmatch: there is no current AIG.\n"); return 1; }
+    pRef = Acec_ManMulMatch( pAbc->pGia, fSimple, fVerbose );
+    if ( !pRef ) return 1;
+    Abc_FrameUpdateGia( pAbc, pRef );
+    return 0;
+usage:
+    Abc_Print(-2, "usage: &mulmatch [-svh]\n");
+    Abc_Print(-2, "\t     derives an unsigned N-by-N multiplication reference\n");
+    Abc_Print(-2, "\t     inputs are A then B, each LSB first; the 2N outputs are LSB first\n");
+    Abc_Print(-2, "\t-s : toggle preferring a simpler arithmetic tree [default = %s]\n", fSimple ? "yes" : "no");
+    Abc_Print(-2, "\t-v : toggle printing matching statistics [default = %s]\n", fVerbose ? "yes" : "no");
+    Abc_Print(-2, "\t-h : print the command usage\n");
+    Abc_Print(-2, "\tExample: &r design.aig; &mulmatch; &cec design.aig\n");
+    Abc_Print(-2, "\n");
+    Abc_Print(-2, "\t     We thank the authors of LibSCAT for inspiring our work on\n");
+    Abc_Print(-2, "\t     formal verification of optimized multipliers.\n");
+    Abc_Print(-2, "\t     Rui Li, Masahiro Fujita, Heng Yu, Guangyao Yan, Lin Li, and Yajun Ha.\n");
+    Abc_Print(-2, "\t     \"LibSCAT: Library-Based Formal Verification of Heavily Optimized\n");
+    Abc_Print(-2, "\t     Multipliers via GNN-Guided Reference Selection\".\n");
+    Abc_Print(-2, "\t     IEEE TCAD, vol. 45, no. 8, pp. 3780-3793, August 2026.\n");
+    Abc_Print(-2, "\t     https://doi.org/10.1109/TCAD.2025.3645205\n");
     return 1;
 }
 

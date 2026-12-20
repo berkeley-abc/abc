@@ -26,6 +26,7 @@
 ***********************************************************************/
 
 #include "cecSuper.h"
+#include "misc/util/utilTruth.h"
 #include "cec.h"
 #include "aig/gia/giaAig.h"
 #include "base/main/main.h"
@@ -33,17 +34,19 @@
 #include "opt/ufar/UfarCmd.h"
 #include "opt/drw/drw.h"
 #include "opt/abs2/abs2.h"
+#include "proof/imc/imc.h"
 #include "proof/pdr/pdr.h"
 #include "proof/pdr2/pdr2.h"
-#include "proof/imc/imc.h"
-#include "proof/int/int.h"
+#include "proof/pdr/gipsat/gipsat.h"
 #include "proof/ssw/ssw.h"
-#include "proof/ssw/sswSim4.h"
 #include "proof/abs/abs.h"
 #include "sat/bmc/bmc.h"
 #include "sat/bsat/satSolver.h"
 #include <errno.h>
 #include <limits.h>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #ifdef ABC_USE_CUDD
 #include "bdd/llb/llb.h"
 #endif
@@ -67,21 +70,18 @@ ABC_NAMESPACE_IMPL_START
 ////////////////////////////////////////////////////////////////////////
 
 // Keep engine IDs in the same order as Names[] in Cec_ManSuperEngineName.
-enum { SUPER_AUTO, SUPER_PDR2, SUPER_FLA, SUPER_INT, SUPER_PDR,
-       SUPER_BMC3_CLASSIC, SUPER_BMC3_GLUCOSE, SUPER_RAR, SUPER_KIND, SUPER_SCORR3,
-       SUPER_SCORR4, SUPER_SCORR, SUPER_GLA, SUPER_ABS, SUPER_DRWSAT,
-       SUPER_PDR_T, SUPER_PDR_T_OR, SUPER_GLA_PDR, SUPER_GLA_PDR_ORIGINAL,
-       SUPER_SCNEW, SUPER_PDR_T_SCORR, SUPER_RAR_SCNEW, SUPER_UFAR, SUPER_INT_OLD,
-       SUPER_PDR2_T, SUPER_PDR2_QUICK, SUPER_PDR2_T_QUICK, SUPER_BMC3_CADICAL, SUPER_BMC3_CADICAL_GLUCOSE,
-       SUPER_SIM4, SUPER_SYN2_SCORR, SUPER_RETIME_SCORR, SUPER_PDR2_SIM, SUPER_PDR2_SIM_QUICK,
-       SUPER_PDR2_TEMPORAL, SUPER_GLA_TEMPORAL, SUPER_PDR2_RPM, SUPER_PHASE_SCORR, SUPER_INT_SYN2, SUPER_PDR2_STARTUP,
-       SUPER_BDD_SIMPLIFY, SUPER_ENGINES, SUPER_COMB = SUPER_ENGINES, SUPER_QUEUE = 128 };
+enum { SUPER_AUTO, SUPER_PDR2, SUPER_PDR2_T, SUPER_PDR2_SIM, SUPER_PDR2_QUICK, SUPER_PDR2_T_QUICK,
+       SUPER_PDR2_SCORR, SUPER_GLA_PDR2, SUPER_BMC3_CADICAL, SUPER_BMCG_CADICAL, SUPER_RAR,
+       SUPER_KIND, SUPER_SCORR4, SUPER_FLA, SUPER_PDR2_RPM, SUPER_PHASE_SCORR, SUPER_SYN2_SCORR,
+       SUPER_RETIME_SCORR, SUPER_BDD_SIMPLIFY, SUPER_UFAR, SUPER_INT, SUPER_PDR_CLASSIC, SUPER_PUBLIC_END,
+       SUPER_SCNEW = SUPER_PUBLIC_END, SUPER_SCORR, SUPER_ENGINES, SUPER_COMB = SUPER_ENGINES, SUPER_QUEUE = 128 };
 
 typedef struct Cec_SuperMan_t_ Cec_SuperMan_t;
 typedef struct Cec_SuperWorker_t_ Cec_SuperWorker_t;
 struct Cec_SuperMan_t_
 {
     Gia_Man_t * pOriginal;
+    Vec_Int_t * vIsoPos;        // representative output to original output
     Gia_Man_t * pInitial;
     Gia_Man_t * pStartup;
     Gia_Man_t * pBest;
@@ -93,15 +93,19 @@ struct Cec_SuperMan_t_
     Abc_Cex_t * pCex;
     abctime Start, Deadline, SolvedAt;
     int Result, Generation, Active, ActivePersistent, Head, Tail, Done, nWorkers;
+    int fPhaseExtended;
+    int nIntSecondsLeft;
     int Queue[SUPER_QUEUE];
     int Started[SUPER_ENGINES+1], Running[SUPER_ENGINES+1];
     int Deferred[SUPER_ENGINES+1], RetryBudget[SUPER_ENGINES+1];
-    int fComb, fPersistentBmc, fPersistentPdr, fPersistentExtra, fEarlyAbs, fRpmEarly;
+    int fComb, fPersistentBmc, fPersistentPdr, fPersistentExtra, fEarlyAbs, fRpmEarly, fCompactMulti;
+    int fLongCorrRetry;
+    int fEarlyInt;
     int CorrState, CorrAttempts;
     int PrepareState[2], PrepareSteps[2];
     int StartupState;
+    int nBmcSafe;               // consecutive frames safe on all initial outputs
     abctime PrepareLimit[2];
-    int nBmcFrames;
     word DirectHash[8];
     abctime DirectBudget[8];
     int DirectFrames[8], DirectLimit[8], nDirectEntries;
@@ -118,10 +122,12 @@ struct Cec_SuperMan_t_
 struct Cec_SuperWorker_t_
 {
     Cec_SuperMan_t * pMan;
+    const Gip_Options_t * pPdr2Options;
     Gia_Man_t * pGia;
     Abc_Cex_t * pCheckedCex;
     abctime Deadline;
     int Id, Engine, Generation, Seconds, fInterrupted, fMerged, fPersistent, fRaw, fInitial;
+    int fQuickPdr;
     Vec_Int_t * vGlaClasses;
     int nGlaSeconds, fGlaSat;
     int RarSeed;
@@ -170,7 +176,7 @@ void Cec_ManSuperSetDefaultParams( Cec_ParSuper_t * pPars )
     pPars->nProcs = 6;
     pPars->nTimeOut = 110;
     pPars->nBmcMemory = 8192;
-    pPars->fRewrite = 1;
+    pPars->fUseIso = pPars->fRewrite = 1;
 }
 
 /**Function*************************************************************
@@ -186,14 +192,11 @@ void Cec_ManSuperSetDefaultParams( Cec_ParSuper_t * pPars )
 ***********************************************************************/
 const char * Cec_ManSuperEngineName( int iEngine )
 {
-    static const char * Names[SUPER_ENGINES] = {
-        "auto", "pdr2", "fla", "int", "pdr", "bmc3-classic", "bmc3-glucose", "rar",
-        "kind", "scorr3", "scorr4", "scorr", "gla", "abs", "drwsat",
-        "pdr-t", "pdr-t-or", "gla-pdr", "gla-pdr-original",
-        "scnew", "pdr-t-scorr", "rar-scnew", "ufar", "int-old", "pdr2-t",
-        "pdr2-quick", "pdr2-t-quick", "bmc3-cadical", "bmc3-cadical-glucose", "sim4", "syn2-scorr",
-        "retime-scorr", "pdr2-sim", "pdr2-sim-quick", "pdr2-temporal", "gla-temporal", "pdr2-rpm", "phase-scorr",
-        "int-syn2", "pdr2-startup", "bdd-simplify" };
+    static const char * const Names[SUPER_ENGINES] = {
+        "auto", "pdr", "pdr-t", "pdr-sim", "pdr-quick", "pdr-t-quick",
+        "pdr-scorr", "gla-pdr", "bmc3-jump", "bmcg-cadical", "rar",
+        "kind", "scorr4", "fla", "pdr-rpm", "phase-scorr", "syn2-scorr",
+        "retime-scorr", "bdd-simplify", "ufar", "int", "pdr-classic", "scnew", "scorr" };
     if ( iEngine == SUPER_COMB ) return "comb-sat";
     return iEngine >= 0 && iEngine < SUPER_ENGINES ? Names[iEngine] : NULL;
 }
@@ -212,12 +215,17 @@ const char * Cec_ManSuperEngineName( int iEngine )
 int Cec_ManSuperEngineId( const char * pName )
 {
     int i;
-    if ( !strcmp(pName, "bmc") ) return SUPER_BMC3_CLASSIC;
-    if ( !strcmp(pName, "bmc-g") ) return SUPER_BMC3_GLUCOSE;
+    if ( !strcmp(pName, "int2") ) return SUPER_INT;
+    if ( !strcmp(pName, "pdr-concrete") ) return SUPER_PDR_CLASSIC;
     if ( !strcmp(pName, "bmc3") ) return SUPER_BMC3_CADICAL;
-    if ( !strcmp(pName, "bmc3-g") ) return SUPER_BMC3_CADICAL_GLUCOSE;
-    for ( i = 0; i < SUPER_ENGINES; i++ )
-        if ( !strcmp(pName, Cec_ManSuperEngineName(i)) ) return i;
+    if ( !strcmp(pName, "gla-pdr2") ) return SUPER_GLA_PDR2;
+    for ( i = 0; i < SUPER_PUBLIC_END; i++ )
+    {
+        const char * pEngine = Cec_ManSuperEngineName( i );
+        if ( !strcmp(pName, pEngine) ) return i;
+        if ( ((i >= SUPER_PDR2 && i <= SUPER_PDR2_SCORR) || i == SUPER_PDR2_RPM) &&
+             !strncmp(pName, "pdr2", 4) && !strcmp(pName + 4, pEngine + 3) ) return i;
+    }
     return -1;
 }
 
@@ -446,30 +454,6 @@ static int Cec_SuperProgress( void * pData, int fSolved, unsigned Result )
 
 /**Function*************************************************************
 
-  Synopsis    [Exchanges safe prefixes between the two concrete BMC lanes.]
-
-  Description [Both lanes use the initial model with the same reset and
-  output semantics. Abstract, retimed and seeded simulations never share
-  this context. A prefix is published only after all its outputs are refuted.]
-
-  SideEffects [Updates the manager-owned prefix under its mutex.]
-
-  SeeAlso     [Cec_SuperSolve]
-
-***********************************************************************/
-static int Cec_SuperBmcFrames( void * pData, int nFrames )
-{
-    Cec_SuperMan_t * p = (Cec_SuperMan_t *)pData;
-    int Result;
-    Cec_SuperLock( p );
-    if ( nFrames > p->nBmcFrames ) p->nBmcFrames = nFrames;
-    Result = p->nBmcFrames;
-    Cec_SuperUnlock( p );
-    return Result;
-}
-
-/**Function*************************************************************
-
   Synopsis    [Handles constants and direct primary-input properties.]
 
   Description []
@@ -586,6 +570,70 @@ finish:
 
 /**Function*************************************************************
 
+  Synopsis    [Copies structural fields from a plain, privately owned GIA.]
+
+  Description [A regular AND graph uses relative fanin offsets, so node
+  IDs and terminal indices can be copied without remapping each edge.
+  Rebuilding terminal records also clears scratch bits and preserves
+  the object order used by Gia_ManDup. The copied graph owns its name,
+  interface vectors and any sequential witness.]
+
+  SideEffects [The plain-graph path leaves source node values unchanged.]
+
+  SeeAlso     [Gia_ManDup]
+
+***********************************************************************/
+static Gia_Man_t * Cec_SuperCopyPlain( Gia_Man_t * pGia )
+{
+    Gia_Man_t * pCopy;
+    Gia_Obj_t * pSrc, * pDst;
+    int i, Id, nObjs = Gia_ManObjNum(pGia);
+    if ( pGia->pMuxes || Gia_ManXorNum(pGia) || Gia_ManBufNum(pGia) ||
+         Gia_ManHasChoices(pGia) || pGia->fGiaSimple || Gia_ManBoxNum(pGia) )
+        return Gia_ManDup( pGia );
+    // A caller can permute a terminal vector after creating its nodes.
+    for ( i = 1; i < Gia_ManCiNum(pGia); i++ )
+        if ( Gia_ManCiIdToId(pGia, i-1) >= Gia_ManCiIdToId(pGia, i) )
+            return Gia_ManDup( pGia );
+    for ( i = 1; i < Gia_ManCoNum(pGia); i++ )
+        if ( Gia_ManCoIdToId(pGia, i-1) >= Gia_ManCoIdToId(pGia, i) )
+            return Gia_ManDup( pGia );
+    pCopy = Gia_ManStart( nObjs );
+    pCopy->pName = Abc_UtilStrsav( pGia->pName );
+    pCopy->pSpec = Abc_UtilStrsav( pGia->pSpec );
+    pCopy->nObjs = nObjs;
+    for ( Id = 1; Id < nObjs; Id++ )
+    {
+        pSrc = Gia_ManObj( pGia, Id );
+        pDst = Gia_ManObj( pCopy, Id );
+        pDst->iDiff0 = pSrc->iDiff0;
+        pDst->iDiff1 = pSrc->iDiff1;
+        pDst->fCompl0 = pSrc->fCompl0;
+        pDst->fCompl1 = pSrc->fCompl1;
+        pDst->fTerm = pSrc->fTerm;
+    }
+    Gia_ManForEachCiId( pGia, Id, i )
+    {
+        pDst = Gia_ManObj( pCopy, Id );
+        pDst->iDiff1 = i;
+        pDst->fCompl0 = pDst->fCompl1 = 0;
+    }
+    Gia_ManForEachCoId( pGia, Id, i )
+    {
+        pDst = Gia_ManObj( pCopy, Id );
+        pDst->iDiff1 = i;
+        pDst->fCompl1 = 0;
+    }
+    Vec_IntAppend( pCopy->vCis, pGia->vCis );
+    Vec_IntAppend( pCopy->vCos, pGia->vCos );
+    Gia_ManSetRegNum( pCopy, Gia_ManRegNum(pGia) );
+    if ( pGia->pCexSeq )
+        pCopy->pCexSeq = Abc_CexDup( pGia->pCexSeq, Gia_ManRegNum(pGia) );
+    return pCopy;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Replays a candidate on the original graph, preserving PI order.]
 
   Description [All transformations keep PI order and zero initialization.
@@ -602,25 +650,26 @@ static Abc_Cex_t * Cec_SuperCheckCex( Cec_SuperWorker_t * pWorker )
     Cec_SuperMan_t * p = pWorker->pMan;
     Gia_Man_t * pCheck;
     Abc_Cex_t * pCex = NULL, * pSource = pWorker->pGia->pCexSeq;
+    Vec_Int_t * vPos = pWorker->Engine == SUPER_UFAR && pWorker->fMerged ? NULL : p->vIsoPos;
     ABC_INT64_T nBits;
     int i;
     if ( !pSource || pSource->iFrame < 0 || pSource->iFrame == INT_MAX ||
          pSource->nRegs < 0 ||
          pSource->nPis != Gia_ManPiNum(p->pOriginal) ||
-         pSource->iPo < 0 || pSource->iPo >= Gia_ManPoNum(p->pOriginal) ) goto rejected;
+         pSource->iPo < 0 || pSource->iPo >= (vPos ? Vec_IntSize(vPos) : Gia_ManPoNum(p->pOriginal)) ) goto rejected;
     nBits = (ABC_INT64_T)pSource->nPis * (pSource->iFrame + 1);
     if ( nBits + Gia_ManRegNum(p->pOriginal) > INT_MAX - 32 ||
          nBits + pSource->nRegs > pSource->nBits ) goto rejected;
     pCex = Abc_CexAlloc( Gia_ManRegNum(p->pOriginal), pSource->nPis, pSource->iFrame + 1 );
     pCex->iFrame = pSource->iFrame;
-    pCex->iPo = pSource->iPo;
+    pCex->iPo = vPos ? Vec_IntEntry(vPos, pSource->iPo) : pSource->iPo;
     for ( i = 0; i < (int)nBits; i++ )
         if ( Abc_InfoHasBit(pSource->pData, pSource->nRegs + i) )
             Abc_InfoSetBit( pCex->pData, pCex->nRegs + i );
     // Duplication writes Value in its source. Simulation then uses only
     // the private copy, so long witnesses do not block scheduling or stops.
     Cec_SuperLock( p );
-    pCheck = Gia_ManDup( p->pOriginal );
+    pCheck = Cec_SuperCopyPlain( p->pOriginal );
     Cec_SuperUnlock( p );
     if ( pWorker->fMerged )
         pCex->iPo = Gia_ManFindFailedPoCex( pCheck, pCex, 0 );
@@ -678,6 +727,46 @@ static int Cec_SuperPublish( Cec_SuperWorker_t * pWorker, int Result )
 
 /**Function*************************************************************
 
+  Synopsis    [Queues a deferred or longer attempt without duplicate entries.]
+
+  Description [The caller holds the scheduling mutex.]
+
+  SideEffects [May compact the pending queue.]
+
+  SeeAlso     [Cec_SuperWorker]
+
+***********************************************************************/
+static void Cec_SuperEnqueue( Cec_SuperMan_t * p, int Engine, int fPriority )
+{
+    int i;
+    for ( i = p->Head; i < p->Tail; i++ )
+        if ( p->Queue[i] == Engine )
+        {
+            if ( fPriority )
+            {
+                memmove( p->Queue + p->Head + 1, p->Queue + p->Head, sizeof(int) * (i - p->Head) );
+                p->Queue[p->Head] = Engine;
+            }
+            return;
+        }
+    if ( p->Tail == SUPER_QUEUE && p->Head )
+    {
+        memmove( p->Queue, p->Queue + p->Head, sizeof(int) * (p->Tail - p->Head) );
+        p->Tail -= p->Head;
+        p->Head = 0;
+    }
+    assert( p->Tail < SUPER_QUEUE );
+    if ( fPriority )
+    {
+        memmove( p->Queue + p->Head + 1, p->Queue + p->Head, sizeof(int) * (p->Tail - p->Head) );
+        p->Queue[p->Head] = Engine;
+        p->Tail++;
+    }
+    else p->Queue[p->Tail++] = Engine;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Queues reduction follow-ups without starving initial strategies.]
 
   Description [Pending tasks use the latest model when dequeued. Active
@@ -690,36 +779,16 @@ static int Cec_SuperPublish( Cec_SuperWorker_t * pWorker, int Result )
 ***********************************************************************/
 static void Cec_SuperPrioritize( Cec_SuperMan_t * p, int fStrong )
 {
-    int Queue[SUPER_QUEUE], Follow[] = { SUPER_KIND, SUPER_SCORR, SUPER_PDR2, SUPER_PDR_T_OR };
-    int i, nTasks = 0;
-    for ( i = 0; i < 4; i++ )
-        if ( (fStrong || i != 1) && p->Running[Follow[i]] && p->Started[Follow[i]] < p->Generation )
-            p->Deferred[Follow[i]] = 1;
-    for ( i = 0; i < (fStrong ? 4 : 1); i++ )
-        if ( !p->Running[Follow[i]] && p->Started[Follow[i]] < p->Generation ) Queue[nTasks++] = Follow[i];
-    if ( !fStrong )
+    const int Follow[] = { SUPER_PDR2_SIM, SUPER_PDR2, SUPER_KIND };
+    int i, Engine;
+    for ( i = 0; i < 3; i++ )
     {
-        // Give complementary initial searches a chance before another long proof.
-        for ( i = p->Head; i < p->Tail; i++ )
-            if ( p->Queue[i] == SUPER_RETIME_SCORR ) Queue[nTasks++] = p->Queue[i];
-        for ( i = p->Head; i < p->Tail; i++ )
-            if ( p->Queue[i] == SUPER_BMC3_CADICAL || p->Queue[i] == SUPER_SIM4 ||
-                 p->Queue[i] == SUPER_SYN2_SCORR ) Queue[nTasks++] = p->Queue[i];
-        for ( i = 2; i < 4; i++ )
-            if ( !p->Running[Follow[i]] && p->Started[Follow[i]] < p->Generation ) Queue[nTasks++] = Follow[i];
+        Engine = Follow[i];
+        if ( p->Started[Engine] >= p->Generation ) continue;
+        if ( p->Running[Engine] ) p->Deferred[Engine] = 1;
+        else Cec_SuperEnqueue( p, Engine, fStrong || Engine == SUPER_KIND ||
+            (p->fEarlyAbs && Engine == SUPER_PDR2_SIM) );
     }
-    for ( i = p->Head; i < p->Tail; i++ )
-        if ( p->Queue[i] != SUPER_KIND && p->Queue[i] != SUPER_PDR2 && p->Queue[i] != SUPER_PDR_T_OR )
-        {
-            if ( fStrong && p->Queue[i] == SUPER_SCORR ) continue;
-            if ( !fStrong && (p->Queue[i] == SUPER_BMC3_CADICAL || p->Queue[i] == SUPER_SIM4 ||
-                 p->Queue[i] == SUPER_SYN2_SCORR || p->Queue[i] == SUPER_RETIME_SCORR) ) continue;
-            assert( nTasks < SUPER_QUEUE );
-            Queue[nTasks++] = p->Queue[i];
-        }
-    memcpy( p->Queue, Queue, sizeof(int) * nTasks );
-    p->Head = 0;
-    p->Tail = nTasks;
     Cec_SuperWake( p );
 }
 
@@ -739,8 +808,8 @@ static void Cec_SuperReduce( Cec_SuperWorker_t * pWorker, Gia_Man_t * pNew )
     Cec_SuperMan_t * p = pWorker->pMan;
     ABC_INT64_T OldCost, NewCost;
     if ( !pNew ) return;
-    if ( Gia_ManPiNum(pNew) != Gia_ManPiNum(p->pOriginal) ||
-         Gia_ManPoNum(pNew) != Gia_ManPoNum(p->pOriginal) )
+    if ( Gia_ManPiNum(pNew) != Gia_ManPiNum(p->pInitial) ||
+         Gia_ManPoNum(pNew) != Gia_ManPoNum(p->pInitial) )
     {
         Gia_ManStop( pNew );
         return;
@@ -770,14 +839,20 @@ static void Cec_SuperReduce( Cec_SuperWorker_t * pWorker, Gia_Man_t * pNew )
         p->pSource = Cec_ManSuperEngineName(pWorker->Engine);
         p->Generation++;
         p->pPars->nReduced++;
-        // A completed correspondence pass has already processed its own result.
-        if ( pWorker->Engine == SUPER_SCORR )
-        {
-            p->Started[SUPER_SCORR] = p->Generation;
-            p->Deferred[SUPER_SCORR] = p->RetryBudget[SUPER_SCORR] = 0;
-        }
         if ( Meaningful && !p->pPars->iEngine )
             Cec_SuperPrioritize( p, Strong );
+        else if ( p->fCompactMulti && !p->pPars->iEngine )
+        {
+            // Even a small completed reduction can simplify the induction step.
+            Cec_SuperEnqueue( p, SUPER_KIND, 1 );
+            Cec_SuperWake( p );
+        }
+        if ( p->Started[SUPER_INT] == 0 && p->nIntSecondsLeft && !p->pPars->iEngine )
+        {
+            // Revisit interpolation once, after a completed reduction, at the back of the queue.
+            Cec_SuperEnqueue( p, SUPER_INT, 0 );
+            Cec_SuperWake( p );
+        }
     }
     Cec_SuperUnlock( p );
     Gia_ManStopP( &pNew );
@@ -800,7 +875,7 @@ static int Cec_SuperGlaProve( Gia_Man_t * pGia, void * pData )
     Gia_Man_t * pAbs, * pTemp;
     Aig_Man_t * pAig;
     Vec_Int_t * vClasses;
-    Pdr_Par_t Pars;
+    Pdr2_Par_t Pars;
     abctime Deadline = pWorker->Deadline, Now = Abc_Clock();
     int Result, Seconds, fInterrupted = pWorker->fInterrupted;
     if ( Cec_SuperStop(pWorker) || !pGia->vGateClasses ) return -1;
@@ -839,13 +914,18 @@ static int Cec_SuperGlaProve( Gia_Man_t * pGia, void * pData )
     // Give a stable abstraction a longer proof attempt before more unrolling.
     if ( Deadline - Now > Seconds * (abctime)CLOCKS_PER_SEC )
         pWorker->Deadline = Now + Seconds * (abctime)CLOCKS_PER_SEC;
-    Pdr_ManSetDefaultParams( &Pars );
+    Pdr2_ManSetDefaultParams( &Pars );
+    Pars.iSchedule = PDR2_SCHED_AMPDR_CHECKED;
+    Pars.pOptions = pWorker->pPdr2Options;
     Pars.nTimeOut = Seconds;
-    Pars.fTsimStop = 1;
+    Pars.nRandomSeed = 11;
+    Pars.nAbsRuns = Pars.nBmcTime = 0;
+    Pars.fVerifyComplete = 1;
+    Pars.timePolicyStop = pWorker->Deadline;
     Pars.fSilent = 1;
     Pars.pFuncStop = Cec_SuperStopId;
     Now = Abc_Clock();
-    Result = Pdr_ManSolve( pAig, &Pars );
+    Result = Seconds <= 4 ? Pdr2_ManSolveAbstraction(pAig, &Pars) : Pdr2_ManSolve(pAig, &Pars);
     pWorker->fGlaSat = Result == 0;
     Aig_ManStop( pAig );
     if ( pWorker->pMan->pPars->fVerbose )
@@ -858,7 +938,7 @@ static int Cec_SuperGlaProve( Gia_Man_t * pGia, void * pData )
 
 /**Function*************************************************************
 
-  Synopsis    [Computes the initial correspondence model once for both pipelines.]
+  Synopsis    [Reuses completed correspondence on the initial model.]
 
   Description [The cached graph is immutable except during serialized copies.
   Only a completed reduction is retained; an interrupted pass is discarded.]
@@ -886,7 +966,7 @@ static int Cec_SuperSharedCorr( Cec_SuperWorker_t * pWorker, abctime Limit )
     }
     if ( p->CorrState == 2 )
     {
-        if ( p->pCorr ) pNew = Gia_ManDup( p->pCorr );
+        if ( p->pCorr ) pNew = Cec_SuperCopyPlain( p->pCorr );
         Cec_SuperUnlock( p );
         if ( pNew ) { Gia_ManStop(pWorker->pGia); Cec_SuperSetGia( pWorker, pNew ); }
         return Cec_SuperConstant( pWorker->pGia );
@@ -921,18 +1001,18 @@ static int Cec_SuperSharedCorr( Cec_SuperWorker_t * pWorker, abctime Limit )
   SeeAlso     [Cec_SuperCorrRace]
 
 ***********************************************************************/
-static int Cec_SuperCorrProbe( Cec_SuperWorker_t * pWorker )
+static int Cec_SuperCorrProbe( Cec_SuperWorker_t * pWorker, int fClassic )
 {
     Cec_SuperMan_t * p = pWorker->pMan;
     Gia_Man_t * pSaved = pWorker->pGia, * pProbe, * pNew, * pTemp;
     Cec_ParCor_t Pars;
     abctime Deadline = pWorker->Deadline, Start = Abc_Clock();
     int Engine = pWorker->Engine, Seconds = pWorker->Seconds;
-    int fMerged = pWorker->fMerged, Result = -1;
+    int fMerged = pWorker->fMerged, Result = -1, nProofSeconds = 0;
     Cec_SuperLock( p );
-    pProbe = Gia_ManDup( p->pInitial );
+    pProbe = Cec_SuperCopyPlain( p->pInitial );
     Cec_SuperUnlock( p );
-    pWorker->Deadline = Start + 3 * (abctime)CLOCKS_PER_SEC;
+    pWorker->Deadline = Start + (fClassic ? 12 : 3) * (abctime)CLOCKS_PER_SEC;
     if ( pWorker->Deadline > Deadline ) pWorker->Deadline = Deadline;
     pWorker->fInterrupted = 0;
     Cec_ManCorSetDefaultParams( &Pars );
@@ -950,11 +1030,47 @@ static int Cec_SuperCorrProbe( Cec_SuperWorker_t * pWorker )
         pNew = NULL;
         Cec_SuperSetGia( pWorker, pProbe );
         pWorker->fMerged = 0;
-        pWorker->Deadline = Abc_Clock() + 2 * (abctime)CLOCKS_PER_SEC;
-        if ( pWorker->Deadline > Deadline ) pWorker->Deadline = Deadline;
-        pWorker->Seconds = 2;
-        pWorker->Engine = SUPER_PDR_T;
-        Result = Cec_SuperSolve( pWorker );
+        pWorker->Deadline = Deadline;
+        if ( !fClassic )
+        {
+            // Extend the probe when correspondence has eliminated at least a tenth of the registers.
+            nProofSeconds = Gia_ManAndNum(pProbe) < 100000 &&
+                10 * (ABC_INT64_T)Gia_ManRegNum(pProbe) <= 9 * (ABC_INT64_T)Gia_ManRegNum(p->pInitial) ? 25 : 2;
+            pWorker->Deadline = Abc_Clock() + (abctime)nProofSeconds * CLOCKS_PER_SEC;
+            if ( pWorker->Deadline > Deadline ) pWorker->Deadline = Deadline;
+        }
+        pWorker->Seconds = Abc_MaxInt( 1, (int)((pWorker->Deadline - Abc_Clock() +
+            CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
+        pWorker->Engine = fClassic ? SUPER_PDR_CLASSIC : SUPER_PDR2_T;
+        if ( p->pPars->fVerbose )
+            Abc_Print( 1, "super_prove: separate-property model engine=%s and=%d ff=%d budget=%d sec\n",
+                Cec_ManSuperEngineName(pWorker->Engine), Gia_ManAndNum(pProbe),
+                Gia_ManRegNum(pProbe), pWorker->Seconds );
+        if ( !fClassic && nProofSeconds == 25 && pWorker->fRaw && Gia_ManRegNum(pProbe) &&
+             p->nWorkers >= 6 && !p->pPars->iEngine &&
+             pWorker->Deadline - Abc_Clock() >= 20 * (abctime)CLOCKS_PER_SEC )
+        {
+            abctime ProofStop = pWorker->Deadline;
+            int i;
+            for ( i = 0; i < 3; i++ )
+            {
+                abctime Now = Abc_Clock();
+                if ( Now >= ProofStop || Cec_SuperReadStop(p) ) break;
+                pWorker->Engine = i == 1 ? SUPER_PDR_CLASSIC : SUPER_PDR2_T;
+                pWorker->Deadline = i == 2 ? ProofStop : Now + (i ? 10 : 1) * (abctime)CLOCKS_PER_SEC;
+                if ( pWorker->Deadline > ProofStop ) pWorker->Deadline = ProofStop;
+                pWorker->Seconds = Abc_MaxInt( 1, (int)((pWorker->Deadline-Now+CLOCKS_PER_SEC-1)/CLOCKS_PER_SEC) );
+                pWorker->fInterrupted = 0;
+                Result = Cec_SuperSolve( pWorker );
+                if ( p->pPars->fVerbose )
+                    Abc_Print( 1, "super_prove: correspondence slice engine=%s elapsed=%.3f sec result=%d\n",
+                        Cec_ManSuperEngineName(pWorker->Engine),(double)(Abc_Clock()-Now)/CLOCKS_PER_SEC,Result );
+                if ( Result >= 0 ) break;
+            }
+            pWorker->Deadline = ProofStop;
+        }
+        else
+            Result = Cec_SuperSolve( pWorker );
         if ( Result >= 0 ) Gia_ManStop( pSaved );
         else Gia_ManStop( pProbe );
     }
@@ -988,10 +1104,9 @@ static int Cec_SuperCorrProbe( Cec_SuperWorker_t * pWorker )
 ***********************************************************************/
 static int Cec_SuperCorrRace( Cec_SuperWorker_t * pWorker )
 {
-    Gia_Man_t * pSaved;
     abctime Deadline = pWorker->Deadline, Now, Budget, Start;
-    int Engine = pWorker->Engine, Seconds = pWorker->Seconds, RarSeed = pWorker->RarSeed;
-    int i, Result = -1, nSteps = Engine == SUPER_PDR_T_SCORR ? 2 : 1;
+    int Engine = pWorker->Engine, Seconds = pWorker->Seconds;
+    int i, Result = -1;
     int fInitial = pWorker->fInitial;
     int nCorrMin = pWorker->pMan->nWorkers >= 6 && Seconds >= 15 ? 6 : 1;
     pWorker->fRaw = 1;
@@ -1002,33 +1117,7 @@ static int Cec_SuperCorrRace( Cec_SuperWorker_t * pWorker )
         Cec_SuperSetGia( pWorker, pNew );
         pWorker->fMerged = 1;
     }
-    if ( Engine == SUPER_RAR_SCNEW && !Cec_SuperStop(pWorker) )
-    {
-        // Retain the quick simulation opportunity before sequential reduction.
-        pSaved = pWorker->pGia;
-        Cec_SuperLock( pWorker->pMan );
-        Cec_SuperSetGia( pWorker, Gia_ManDup(pWorker->pMan->pBest) );
-        Cec_SuperUnlock( pWorker->pMan );
-        Now = Abc_Clock();
-        pWorker->Deadline = Now + CLOCKS_PER_SEC;
-        if ( pWorker->Deadline > Deadline ) pWorker->Deadline = Deadline;
-        pWorker->Seconds = 1;
-        pWorker->Engine = SUPER_RAR;
-        pWorker->RarSeed = (RarSeed + 113) % 1000;
-        Result = Cec_SuperSolve( pWorker );
-        pWorker->RarSeed = RarSeed;
-        pWorker->Deadline = Deadline;
-        pWorker->Seconds = Seconds;
-        pWorker->fInterrupted = 0;
-        if ( Result >= 0 )
-        {
-            Gia_ManStop( pSaved );
-            goto finish;
-        }
-        Gia_ManStop( pWorker->pGia );
-        Cec_SuperSetGia( pWorker, pSaved );
-    }
-    for ( i = 0; i < nSteps && !Cec_SuperStop(pWorker); i++ )
+    for ( i = 0; i < 2 && !Cec_SuperStop(pWorker); i++ )
     {
         if ( !Gia_ManRegNum(pWorker->pGia) ||
              (i && (Gia_ManAndNum(pWorker->pGia) >= 100000 || !Gia_ManPiNum(pWorker->pGia))) )
@@ -1051,21 +1140,20 @@ static int Cec_SuperCorrRace( Cec_SuperWorker_t * pWorker )
         pWorker->Seconds = Seconds;
         pWorker->fInterrupted = 0;
         if ( Result >= 0 ) break;
-        if ( !i && Engine == SUPER_PDR_T_SCORR && pWorker->fPersistent &&
+        if ( !i && pWorker->fPersistent &&
              !pWorker->pMan->pPars->iEngine && Gia_ManPoNum(pWorker->pMan->pInitial) > 1 &&
              10 * (ABC_INT64_T)Gia_ManRegNum(pWorker->pGia) <=
              9 * (ABC_INT64_T)Gia_ManRegNum(pWorker->pMan->pInitial) && !Cec_SuperStop(pWorker) )
         {
-            Result = Cec_SuperCorrProbe( pWorker );
+            Result = Cec_SuperCorrProbe( pWorker, 0 );
             if ( Result >= 0 ) break;
         }
     }
     if ( Result < 0 && !Cec_SuperStop(pWorker) )
     {
-        int fConcreteFallback = Engine == SUPER_PDR_T_SCORR &&
-            !pWorker->pMan->pPars->iEngine && pWorker->fPersistent &&
+        int fConcreteFallback = !pWorker->pMan->pPars->iEngine && pWorker->fPersistent &&
             Deadline - Abc_Clock() >= 120 * (abctime)CLOCKS_PER_SEC;
-        pWorker->Engine = Engine == SUPER_PDR_T_SCORR ? SUPER_PDR_T : SUPER_RAR;
+        pWorker->Engine = SUPER_PDR2_T;
         if ( fConcreteFallback )
         {
             // Keep a long concrete proof on the completed correspondence model.
@@ -1083,13 +1171,12 @@ static int Cec_SuperCorrRace( Cec_SuperWorker_t * pWorker )
             if ( Result < 0 && !Cec_SuperStop(pWorker) )
             {
                 if ( pWorker->pMan->pPars->fVerbose )
-                    Abc_Print( 1, "super_prove: correspondence fallback to concrete PDR.\n" );
-                pWorker->Engine = SUPER_PDR;
+                    Abc_Print( 1, "super_prove: correspondence fallback to concrete &pdr.\n" );
+                pWorker->Engine = SUPER_PDR2_SIM;
                 Result = Cec_SuperSolve( pWorker );
             }
         }
     }
-finish:
     pWorker->Engine = Engine;
     pWorker->fRaw = 0;
     Cec_SuperLaneWinner( pWorker, Engine, Result );
@@ -1136,7 +1223,7 @@ static Gia_Man_t * Cec_SuperPrepare( Gia_Man_t * pGia, Cec_SuperWorker_t * pWork
         }
         if ( p->pPrepared[Recipe] )
         {
-            pModel = Gia_ManDup( p->pPrepared[Recipe] );
+            pModel = Cec_SuperCopyPlain( p->pPrepared[Recipe] );
             i = p->PrepareSteps[Recipe];
             if ( i == 3 || Deadline - Abc_Clock() <= p->PrepareLimit[Recipe] )
             {
@@ -1175,7 +1262,7 @@ static Gia_Man_t * Cec_SuperPrepare( Gia_Man_t * pGia, Cec_SuperWorker_t * pWork
         Cec_SuperLock( p );
         // Every retained step completed; a partial step never enters the cache.
         Gia_ManStopP( &p->pPrepared[Recipe] );
-        p->pPrepared[Recipe] = Gia_ManDup( pModel );
+        p->pPrepared[Recipe] = Cec_SuperCopyPlain( pModel );
         p->PrepareSteps[Recipe] = i;
         p->PrepareLimit[Recipe] = StepLimit;
         p->PrepareState[Recipe] = 2;
@@ -1208,18 +1295,32 @@ static int Cec_SuperQuickPdr( Cec_SuperWorker_t * pWorker )
     int Result, Engine = pWorker->Engine, Seconds = pWorker->Seconds;
     if ( Gia_ManObjNum(pWorker->pGia) <= 1000000 )
     {
-        pNew = Cec_SuperPrepare( pWorker->pGia, pWorker, 0, 2, 0 );
-        Gia_ManStop( pWorker->pGia );
-        Cec_SuperSetGia( pWorker, pNew );
+        Gia_Man_t * pInput = pWorker->pGia;
+        int nRegs = Gia_ManRegNum(pInput), nAnds = Gia_ManAndNum(pInput);
+        int fKeepInput;
+        pNew = Cec_SuperPrepare( pInput, pWorker, 0, 2, 0 );
+        // Preserve the original transition structure in one lane if the sweep leaves it largely intact.
+        fKeepInput = Engine == SUPER_PDR2_QUICK && Gia_ManPoNum(pInput) == 1 && nRegs >= 1024 &&
+            Gia_ManPiNum(pInput) < nRegs && nAnds < 100000 &&
+            4 * (ABC_INT64_T)Gia_ManAndNum(pNew) >= 3 * (ABC_INT64_T)nAnds &&
+            10 * (ABC_INT64_T)Gia_ManRegNum(pNew) >= 9 * (ABC_INT64_T)nRegs;
+        if ( fKeepInput )
+            Gia_ManStop( pNew );
+        else
+        {
+            Gia_ManStop( pInput );
+            Cec_SuperSetGia( pWorker, pNew );
+        }
         if ( pWorker->pMan->pPars->fVerbose )
-            Abc_Print( 1, "super_prove: private sweep and=%d ff=%d elapsed=%.3f sec\n",
+            Abc_Print( 1, "super_prove: %s and=%d ff=%d elapsed=%.3f sec\n",
+                fKeepInput ? "PDR retained the input" : "private sweep",
                 Gia_ManAndNum(pWorker->pGia), Gia_ManRegNum(pWorker->pGia),
                 (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
     }
     else if ( !pWorker->pMan->pPars->iEngine && pWorker->fInitial && pWorker->pMan->pStartup )
     {
         Cec_SuperLock( pWorker->pMan );
-        pNew = Gia_ManDup( pWorker->pMan->pStartup );
+        pNew = Cec_SuperCopyPlain( pWorker->pMan->pStartup );
         Cec_SuperUnlock( pWorker->pMan );
         Gia_ManStop( pWorker->pGia );
         Cec_SuperSetGia( pWorker, pNew );
@@ -1231,8 +1332,7 @@ static int Cec_SuperQuickPdr( Cec_SuperWorker_t * pWorker )
     pWorker->fInterrupted = 0;
     // Round up because the callback already enforces the precise deadline.
     pWorker->Seconds = Abc_MaxInt( 1, (int)((Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
-    pWorker->Engine = Engine == SUPER_PDR2_QUICK ? SUPER_PDR2 :
-        Engine == SUPER_PDR2_SIM_QUICK ? SUPER_PDR2_SIM : SUPER_PDR2_T;
+    pWorker->Engine = Engine == SUPER_PDR2_QUICK ? SUPER_PDR2 : SUPER_PDR2_T;
     Result = Cec_SuperSolve( pWorker );
     pWorker->Engine = Engine;
     pWorker->Seconds = Seconds;
@@ -1250,7 +1350,7 @@ static int Cec_SuperQuickPdr( Cec_SuperWorker_t * pWorker )
 
   SideEffects [Uses Value in the worker's private input graph.]
 
-  SeeAlso     [Cec_SuperTemporalSolve]
+  SeeAlso     [Cec_SuperBddAttempt Cec_SuperTemporalCex]
 
 ***********************************************************************/
 static Gia_Man_t * Cec_SuperTemporalModel( Cec_SuperWorker_t * pWorker, int Prefix )
@@ -1494,7 +1594,22 @@ static int Cec_SuperRpm( Cec_SuperWorker_t * pWorker, int fUseAbs, int nObjLimit
             Gia_ManPiNum(pModel), Gia_ManRegNum(pModel), Gia_ManAndNum(pModel),
             (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
     if ( Cec_SuperStop(pWorker) ) goto done;
+    if ( fUseBdd && Gia_ManPiNum(pModel) > 0 && Gia_ManPiNum(pModel) <= 6 && Gia_ManRegNum(pModel) )
+    {
+        Now = Abc_Clock();
+        if ( Deadline - Now > CLOCKS_PER_SEC / 10 ) pWorker->Deadline = Now + CLOCKS_PER_SEC / 10;
+        Result = Gia_ManProveReachable( pModel, 16384, Cec_SuperStop, pWorker );
+        pWorker->Deadline = Deadline;
+        pWorker->fInterrupted = 0;
+        if ( pWorker->pMan->pPars->fVerbose )
+            Abc_Print( 1, "super_prove: explicit reach result=%d elapsed=%.3f sec\n",
+                Result, (double)(Abc_Clock() - Now) / CLOCKS_PER_SEC );
+        if ( Result == 1 || Cec_SuperStop(pWorker) ) goto done;
+    }
     Pdr2_ManSetDefaultParams( &Pars );
+    Pars.iSchedule = PDR2_SCHED_AMPDR_CHECKED;
+    Pars.pOptions = pWorker->pPdr2Options;
+    Pars.timePolicyStop = Deadline;
     Pars.nTimeOut = Abc_MaxInt(1, (int)((Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC));
     Pars.pFuncStop = Cec_SuperStopId;
     Pars.fSilent = 1;
@@ -1538,6 +1653,7 @@ static int Cec_SuperRpm( Cec_SuperWorker_t * pWorker, int fUseAbs, int nObjLimit
         // for a just-found trace, while still stopping when another lane wins.
         Now = Abc_Clock();
         if ( pWorker->Deadline < Now + CLOCKS_PER_SEC ) pWorker->Deadline = Now + CLOCKS_PER_SEC;
+        if ( pWorker->Deadline > pWorker->pMan->Deadline ) pWorker->Deadline = pWorker->pMan->Deadline;
         if ( pBefore ) pCex = Cec_SuperRpmCex( pWorker, pBefore, pModel, pAig->pSeqModel );
         else { pCex = pAig->pSeqModel; pAig->pSeqModel = NULL; }
         pWorker->Deadline = Deadline;
@@ -1549,7 +1665,7 @@ static int Cec_SuperRpm( Cec_SuperWorker_t * pWorker, int fUseAbs, int nObjLimit
         else
         {
             if ( !pWorker->fInterrupted && !Cec_SuperReadStop(pWorker->pMan) )
-                Abc_Print( 1, "Warning: super_prove could not reconstruct a counterexample from pdr2-rpm.\n" );
+                Abc_Print( 1, "Warning: super_prove could not reconstruct a counterexample from pdr-rpm.\n" );
             Result = -1;
         }
     }
@@ -1792,6 +1908,57 @@ static Gia_Man_t * Cec_SuperPhaseCorr( Gia_Man_t * pGia, Cec_SuperWorker_t * pWo
 
 /**Function*************************************************************
 
+  Synopsis    [Identifies the engines assigned a persistent worker.]
+
+  Description [Correspondence, reparameterization and abstraction share one
+  persistent proof slot, selected by the initial interface.]
+
+  SideEffects []
+
+  SeeAlso     [Cec_SuperNext Cec_SuperExtendPhase]
+
+***********************************************************************/
+static int Cec_SuperPersistentEngine( Cec_SuperMan_t * p, int Engine )
+{
+    if ( p->pPars->iEngine ) return 0;
+    if ( Engine == SUPER_BMC3_CADICAL ) return p->fPersistentBmc && Gia_ManRegNum(p->pInitial) <= 2048;
+    if ( Engine == SUPER_PDR2_QUICK ) return p->fPersistentPdr;
+    if ( !p->fPersistentExtra ) return 0;
+    return Engine == SUPER_RAR || Engine == SUPER_BDD_SIMPLIFY ||
+        (Engine == SUPER_PDR2_RPM && p->fRpmEarly) || (Engine == SUPER_PDR2_T_QUICK && p->fEarlyAbs) ||
+        (Engine == SUPER_PDR2_SCORR && !p->fRpmEarly && !p->fEarlyAbs);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Lets a confirmed clock-folding run keep its worker.]
+
+  Description [One of the rotating workers may finish a folded proof.
+  At least one worker remains available for the queue.]
+
+  SideEffects [A successful reservation lasts until the lane finishes.]
+
+  SeeAlso     [Cec_SuperPersistentEngine Cec_SuperPhaseSolve]
+
+***********************************************************************/
+static int Cec_SuperExtendPhase( Cec_SuperWorker_t * pWorker )
+{
+    Cec_SuperMan_t * p = pWorker->pMan;
+    int fGranted = 0;
+    if ( p->pPars->iEngine || p->nWorkers < 4 ) return 0;
+    Cec_SuperLock( p );
+    if ( p->Result == -1 )
+    {
+        assert( !p->fPhaseExtended && !pWorker->fPersistent );
+        p->ActivePersistent++;
+        fGranted = p->fPhaseExtended = pWorker->fPersistent = 1;
+    }
+    Cec_SuperUnlock( p );
+    return fGranted;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Complements the unmodified searches with clock-period folding.]
 
   Description [Period detection is a heuristic; all folded outputs remain
@@ -1830,7 +1997,7 @@ static int Cec_SuperPhaseSolve( Cec_SuperWorker_t * pWorker )
     pWorker->Deadline = Deadline;
     pWorker->fInterrupted = 0;
     if ( Factor < 2 || Cec_SuperStop(pWorker) ) goto cleanup;
-    if ( !pWorker->pMan->pPars->iEngine && pWorker->pMan->nWorkers >= 4 )
+    if ( Cec_SuperExtendPhase(pWorker) )
     {
         Deadline = pWorker->Deadline = pWorker->pMan->Deadline;
         pWorker->Seconds = Abc_MaxInt( 1, (int)((Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
@@ -1865,6 +2032,9 @@ static int Cec_SuperPhaseSolve( Cec_SuperWorker_t * pWorker )
     else
     {
         Pdr2_ManSetDefaultParams( &Pars );
+        Pars.iSchedule = PDR2_SCHED_AMPDR_DIRECT;
+        Pars.fDisableJftr = 1;
+        Pars.timePolicyStop = Deadline;
         Pars.nTimeOut = Abc_MaxInt(1, (int)((Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC));
         Pars.pFuncStop = Cec_SuperStopId;
         Pars.fSilent = 1;
@@ -1899,16 +2069,17 @@ cleanup:
 
   Synopsis    [Selects the last Boolean-register transient in a ternary prefix.]
 
-  Description [The all-output safe prefix is established independently. Selection
-  only changes the search model, never the proof obligation.]
+  Description [The initial state is all zero and all primary inputs are
+  unknown on every step. Revisiting an identical ternary state proves safety
+  if all outputs were definitely zero on every preceding step.]
 
   SideEffects []
 
-  SeeAlso     [Cec_SuperStartupSolve]
+  SeeAlso     [Cec_SuperBddSolve]
 
 ***********************************************************************/
 static int Cec_SuperStartupPrefix( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker,
-    int * pSafe, int fSelectTransient )
+    int * pSafe, int * pfClosed )
 {
     const int Bins = 4093;
     unsigned char * pValues, * pStates, * pNext;
@@ -1917,6 +2088,7 @@ static int Cec_SuperStartupPrefix( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker
     int i, f, k, a, b, Regs = Gia_ManRegNum(pGia), Limit, Prefix = 1, fSafe = 1;
     unsigned Hash;
     *pSafe = 0;
+    *pfClosed = 0;
     if ( !Regs ) return 0;
     Limit = Abc_MinInt( 2048, 20000000 / Gia_ManObjNum(pGia) );
     Limit = Abc_MinInt( Limit, 16000000 / Regs - 1 );
@@ -1940,7 +2112,12 @@ static int Cec_SuperStartupPrefix( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker
         Hash %= Bins;
         for ( k = pHeads[Hash]; k >= 0; k = pLinks[k] )
             if ( !memcmp(pStates + k * Regs, pStates + f * Regs, Regs) ) break;
-        if ( k >= 0 ) { Prefix = Abc_MaxInt( 1, k ); break; }
+        if ( k >= 0 )
+        {
+            *pfClosed = fSafe;
+            Prefix = Abc_MaxInt( 1, k );
+            break;
+        }
         pLinks[f] = pHeads[Hash]; pHeads[Hash] = f;
         if ( f == Limit ) { Prefix = Limit; break; }
         Gia_ManForEachAnd( pGia, pObj, i )
@@ -1966,7 +2143,7 @@ static int Cec_SuperStartupPrefix( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker
         }
         Gia_ManForEachRo( pGia, pObj, i ) pValues[Gia_ObjId(pGia, pObj)] = pNext[i];
     }
-    if ( fSelectTransient && Prefix > 1 && !Cec_SuperStop(pWorker) )
+    if ( !*pfClosed && Prefix > 1 && !Cec_SuperStop(pWorker) )
     {
         int r, j, Last, Best = 0;
         // A register that settles to a Boolean constant marks a useful end
@@ -1987,7 +2164,7 @@ static int Cec_SuperStartupPrefix( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker
         }
     }
     if ( pWorker->pMan->pPars->fVerbose )
-        Abc_Print( 1, "super_prove: startup prefix=%d safe=%d scanned=%d\n", Prefix, *pSafe, f );
+        Abc_Print( 1, "super_prove: startup prefix=%d safe=%d scanned=%d closed=%d\n", Prefix, *pSafe, f, *pfClosed );
 cleanup:
     ABC_FREE(pValues); ABC_FREE(pStates); ABC_FREE(pNext); ABC_FREE(pHeads); ABC_FREE(pLinks);
     return Prefix;
@@ -2002,10 +2179,11 @@ cleanup:
 
   SideEffects [Uses the worker deadline.]
 
-  SeeAlso     [Cec_SuperStartupSolve]
+  SeeAlso     [Cec_SuperBddAttempt]
 
 ***********************************************************************/
-static Gia_Man_t * Cec_SuperStartupCorr( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker, int Seconds, int Depth )
+static Gia_Man_t * Cec_SuperStartupCorr( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker,
+    int Seconds, int Depth, int nMaxLevs )
 {
     Ssw_Pars_t Pars;
     Aig_Man_t * pAig, * pReduced;
@@ -2044,6 +2222,7 @@ static Gia_Man_t * Cec_SuperStartupCorr( Gia_Man_t * pGia, Cec_SuperWorker_t * p
     Ssw_ManSetDefaultParams( &Pars );
     Pars.nBTLimit = 1000;
     Pars.nFramesK = Depth;
+    Pars.nMaxLevs = nMaxLevs;
     Pars.fStopWhenGone = 0;
     Pars.pFunc = (void *)Cec_SuperStop;
     Pars.pData = pWorker;
@@ -2089,6 +2268,145 @@ static Gia_Man_t * Cec_SuperDeepSimplify( Gia_Man_t * pGia, Cec_SuperWorker_t * 
 
 /**Function*************************************************************
 
+  Synopsis    [Checks all outgoing transitions of a batch of reachable states.]
+
+  Description [Assigns every input combination to each queued state in a
+  simulation word. A proof requires exhausting the queue. A failed property,
+  state limit or stop request returns undecided.]
+
+  SideEffects []
+
+  SeeAlso     [Gia_ManProveReachable]
+
+***********************************************************************/
+static int Cec_SuperReachBatch( Gia_Man_t * p, int nStatesMax, int (*pStop)(void *), void * pData )
+{
+    Gia_Obj_t * pObj;
+    Vec_Mem_t * vStates;
+    Vec_Int_t * vGates;
+    word * pValues, Mask, Active, Initial[2] = { 0, 0 };
+    word * pStates[64], Next[64][2], Common[2];
+    int i, j, r, k, nInputs, nPatterns, nBatch, Lit, * pGates, Result = -1;
+    if ( !p || !Gia_ManRegNum(p) || Gia_ManRegNum(p) > 128 || !Gia_ManPoNum(p) ||
+         !Gia_ManPiNum(p) || Gia_ManPiNum(p) > 6 || Gia_ManObjNum(p) > 12000 ||
+         p->nConstrs || p->pMuxes || Gia_ManXorNum(p) || Gia_ManBufNum(p) || Gia_ManHasChoices(p) ||
+         Gia_ManBoxNum(p) || (p->vRegInits && (Vec_IntSize(p->vRegInits) != Gia_ManRegNum(p) ||
+         Vec_IntCountEntry(p->vRegInits, 0) != Gia_ManRegNum(p))) || nStatesMax < 2 ||
+         (pStop && pStop(pData)) )
+        return -1;
+    nInputs = Gia_ManPiNum(p);
+    nPatterns = 1 << nInputs;
+    Mask = ~(word)0 >> (64 - nPatterns);
+    vStates = Vec_MemAlloc( (Gia_ManRegNum(p) + 63) / 64, 8 );
+    Vec_MemHashAlloc( vStates, 1024 );
+    Vec_MemHashInsert( vStates, Initial );
+    vGates = Vec_IntAlloc( 3 * Gia_ManAndNum(p) );
+    Gia_ManForEachAnd( p, pObj, i )
+    {
+        Vec_IntPushThree( vGates, 2 * i, Gia_ObjFaninLit0(pObj, i), Gia_ObjFaninLit1(pObj, i) );
+    }
+    pGates = Vec_IntArray(vGates);
+    pValues = ABC_CALLOC( word, 2 * Gia_ManObjNum(p) );
+    pValues[1] = ~(word)0;
+    Gia_ManForEachPi( p, pObj, i )
+    {
+        Lit = 2 * Gia_ObjId(p, pObj);
+        pValues[Lit] = s_Truths6[i];
+        pValues[Lit + 1] = ~pValues[Lit];
+    }
+    for ( i = 0; i < Vec_MemEntryNum(vStates); i += nBatch )
+    {
+        if ( Vec_MemEntryNum(vStates) >= nStatesMax || (pStop && pStop(pData)) )
+            goto cleanup;
+        nBatch = Abc_MinInt( 64 / nPatterns, Vec_MemEntryNum(vStates) - i );
+        Active = ~(word)0 >> (64 - nBatch * nPatterns);
+        for ( j = 0; j < nBatch; j++ )
+            pStates[j] = Vec_MemReadEntry( vStates, i + j );
+        Gia_ManForEachRo( p, pObj, r )
+        {
+            word Val = 0;
+            for ( j = 0; j < nBatch; j++ )
+                if ( Abc_TtGetBit(pStates[j], r) )
+                    Val |= Mask << (j * nPatterns);
+            Lit = 2 * Gia_ObjId(p, pObj);
+            pValues[Lit] = Val;
+            pValues[Lit + 1] = ~Val;
+        }
+        for ( k = 0; k < Vec_IntSize(vGates); k += 3 )
+        {
+            word Val = pValues[pGates[k+1]] & pValues[pGates[k+2]];
+            pValues[pGates[k]] = Val;
+            pValues[pGates[k] + 1] = ~Val;
+        }
+        Gia_ManForEachPo( p, pObj, r )
+            if ( pValues[Gia_ObjFaninLit0p(p, pObj)] & Active )
+                goto cleanup;
+        memset( Next, 0, sizeof(Next) );
+        Common[0] = Common[1] = 0;
+        Gia_ManForEachRi( p, pObj, r )
+        {
+            word Val = pValues[Gia_ObjFaninLit0p(p, pObj)] & Active;
+            if ( Val == Active )
+                Abc_TtSetBit( Common, r );
+            else
+                for ( ; Val; Val &= Val - 1 )
+                    Abc_TtSetBit( Next[Abc_Tt6FirstBit(Val)], r );
+        }
+        for ( j = 0; j < nBatch * nPatterns; j++ )
+        {
+            Next[j][0] |= Common[0];
+            Next[j][1] |= Common[1];
+            Vec_MemHashInsert( vStates, Next[j] );
+        }
+    }
+    Result = 1;
+cleanup:
+    ABC_FREE( pValues );
+    Vec_IntFree( vGates );
+    Vec_MemHashFree( vStates );
+    Vec_MemFree( vStates );
+    return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Tries exact reachability after removing unused primary inputs.]
+
+  Description [All outputs and registers are retained. Only a completed
+  traversal in which every reachable state is safe supplies a proof.]
+
+  SideEffects []
+
+  SeeAlso     [Gia_ManProveReachable Cec_SuperBddAttempt]
+
+***********************************************************************/
+static int Cec_SuperReachFewInputs( Gia_Man_t * pGia, int (*pStop)(void *), void * pData )
+{
+    Gia_Man_t * pCopy, * pTrim;
+    int Result = -1;
+    if ( !pGia || !Gia_ManPiNum(pGia) || !Gia_ManPoNum(pGia) || !Gia_ManRegNum(pGia) ||
+         Gia_ManRegNum(pGia) > 128 || Gia_ManObjNum(pGia) > 12000 || pGia->nConstrs ||
+         pGia->pMuxes || Gia_ManXorNum(pGia) || Gia_ManBufNum(pGia) || Gia_ManHasChoices(pGia) ||
+         Gia_ManBoxNum(pGia) || (pStop && pStop(pData)) )
+        return -1;
+    if ( pGia->vRegInits && (Vec_IntSize(pGia->vRegInits) != Gia_ManRegNum(pGia) ||
+         Vec_IntCountEntry(pGia->vRegInits, 0) != Gia_ManRegNum(pGia)) )
+        return -1;
+    if ( Gia_ManPiNum(pGia) <= 6 )
+        return Cec_SuperReachBatch( pGia, 16384, pStop, pData );
+    pCopy = Gia_ManDup( pGia );
+    if ( !Gia_ManHasDangling(pCopy) )
+    {
+        pTrim = Gia_ManDupTrimmed( pCopy, 1, 0, 0, 0 );
+        Result = Cec_SuperReachBatch( pTrim, 16384, pStop, pData );
+        Gia_ManStop( pTrim );
+    }
+    Gia_ManStop( pCopy );
+    return Result;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Combines deeper correspondence with bounded reachability and PDR2.]
 
   Description [Completed reductions expose a smaller sequential model. A
@@ -2100,18 +2418,18 @@ static Gia_Man_t * Cec_SuperDeepSimplify( Gia_Man_t * pGia, Cec_SuperWorker_t * 
   SeeAlso     [Cec_SuperStartupCorr Cec_SuperStartupPrefix Cec_SuperRpm]
 
 ***********************************************************************/
-static int Cec_SuperBddSolve( Cec_SuperWorker_t * pWorker )
+static int Cec_SuperBddAttempt( Cec_SuperWorker_t * pWorker, int fQuick )
 {
     Gia_Man_t * pGia = pWorker->pGia, * pBase = NULL, * pModel = NULL, * pNext;
     Abc_Cex_t * pCex;
     abctime Deadline = pWorker->Deadline, Start = Abc_Clock();
-    int Depth, Prefix = 0, Safe = 0, Result = -1;
+    int Depth, Prefix = 0, Safe = 0, fClosed = 0, Result = -1, fInitial = pWorker->fInitial;
     if ( Gia_ManObjNum(pGia) > 100000 )
         return -1;
     pBase = Cec_SuperDeepSimplify( pGia, pWorker );
-    for ( Depth = 1; Depth <= 4 && !Cec_SuperStop(pWorker); Depth *= 4 )
+    for ( Depth = 1; !fQuick && Depth <= 4 && !Cec_SuperStop(pWorker); Depth *= 4 )
     {
-        pNext = Cec_SuperStartupCorr( pBase, pWorker, 2, Depth );
+        pNext = Cec_SuperStartupCorr( pBase, pWorker, 2, Depth, 0 );
         if ( pNext ) { Gia_ManStop(pBase); pBase = pNext; }
         pNext = Cec_SuperDeepSimplify( pBase, pWorker );
         Gia_ManStop( pBase );
@@ -2121,19 +2439,33 @@ static int Cec_SuperBddSolve( Cec_SuperWorker_t * pWorker )
     if ( Cec_SuperStop(pWorker) ) goto cleanup;
     if ( Gia_ManRegNum(pBase) )
     {
-        Prefix = Cec_SuperStartupPrefix( pBase, pWorker, &Safe, 1 );
+        Prefix = Cec_SuperStartupPrefix( pBase, pWorker, &Safe, &fClosed );
+        if ( fClosed ) { Result = 1; goto cleanup; }
         Prefix = Abc_MinInt( Prefix, Abc_MaxInt(0, Safe - 1) );
     }
     Cec_SuperSetGia( pWorker, pBase );
     pModel = Prefix ? Cec_SuperTemporalModel(pWorker, Prefix) : Gia_ManDup(pBase);
     Cec_SuperSetGia( pWorker, pGia );
     if ( !pModel || Cec_SuperStop(pWorker) ) goto cleanup;
-    for ( Depth = 1; Prefix && Depth <= 2 && !Cec_SuperStop(pWorker); Depth++ )
+    for ( Depth = fQuick ? 2 : 1; Prefix && Depth <= 2 && !Cec_SuperStop(pWorker); Depth++ )
     {
         pNext = Cec_SuperDeepSimplify( pModel, pWorker );
         Gia_ManStop( pModel );
         pModel = pNext;
-        pNext = Cec_SuperStartupCorr( pModel, pWorker, 2, Depth );
+        if ( fQuick && !Cec_SuperStop(pWorker) )
+        {
+            abctime Now = Abc_Clock();
+            int Interrupted = pWorker->fInterrupted;
+            if ( Deadline - Now > CLOCKS_PER_SEC / 20 ) pWorker->Deadline = Now + CLOCKS_PER_SEC / 20;
+            Result = Cec_SuperReachFewInputs( pModel, Cec_SuperStop, pWorker );
+            pWorker->Deadline = Deadline;
+            pWorker->fInterrupted = Interrupted;
+            if ( pWorker->pMan->pPars->fVerbose )
+                Abc_Print( 1, "super_prove: explicit reach result=%d elapsed=%.6f sec before correspondence\n",
+                    Result, (double)(Abc_Clock() - Now) / CLOCKS_PER_SEC );
+            if ( Result == 1 || Cec_SuperStop(pWorker) ) goto cleanup;
+        }
+        pNext = Cec_SuperStartupCorr( pModel, pWorker, 2, Depth, 0 );
         if ( pNext ) { Gia_ManStop(pModel); pModel = pNext; }
     }
     if ( pWorker->pMan->pPars->fVerbose )
@@ -2163,6 +2495,8 @@ static int Cec_SuperBddSolve( Cec_SuperWorker_t * pWorker )
 cleanup:
     pWorker->Deadline = Deadline;
     Cec_SuperSetGia( pWorker, pGia );
+    // The original input remains alive throughout this attempt and can reuse its prepared copy.
+    pWorker->fInitial = fInitial;
     Gia_ManStopP( &pBase );
     Gia_ManStopP( &pModel );
     return Result;
@@ -2170,262 +2504,35 @@ cleanup:
 
 /**Function*************************************************************
 
-  Synopsis    [Solves after a certified long startup and input reparameterization.]
+  Synopsis    [Tries a certified startup prefix before deeper correspondence.]
 
-  Description [A short raw-model probe detects a long repeated-state prefix.
-  Completed correspondence exposes a useful transient, whose exact reachable
-  states become the initial relation. All skipped outputs are certified zero.
-  Abstract PDR2 then searches the private reparameterized model.]
+  Description [A compact design may have few reachable states after its
+  startup transient. Try one depth-two correspondence pass on that model.
+  If the bounded attempt is inconclusive, retain the full proof sequence.]
 
-  SideEffects [May attach an original-order trace to the private input graph.]
+  SideEffects [A solved attempt may install a reconstructed counterexample.]
 
-  SeeAlso     [Cec_SuperStartupPrefix Cec_SuperRpm Cec_SuperTemporalCex]
-
-***********************************************************************/
-static int Cec_SuperStartupSolve( Cec_SuperWorker_t * pWorker )
-{
-    Gia_Man_t * pGia = pWorker->pGia, * pBase = NULL, * pModel = NULL, * pNext;
-    Abc_Cex_t * pTrace;
-    abctime Deadline = pWorker->Deadline, Start = Abc_Clock();
-    int Prefix, Safe = 0, Depth, Result = -1;
-    if ( Gia_ManRegNum(pGia) > 512 || Gia_ManObjNum(pGia) > 30000 ) return -1;
-    if ( Deadline - Start > CLOCKS_PER_SEC / 4 ) pWorker->Deadline = Start + CLOCKS_PER_SEC / 4;
-    Prefix = Cec_SuperStartupPrefix( pGia, pWorker, &Safe, 0 );
-    pWorker->Deadline = Deadline;
-    pWorker->fInterrupted = 0;
-    Prefix = Abc_MinInt( Prefix, Abc_MaxInt(0, Safe - 1) );
-    if ( Prefix <= 16 || Cec_SuperStop(pWorker) ) return -1;
-    pBase = Cec_SuperPhaseQuick( pGia, pWorker );
-    for ( Depth = 1; Depth <= 2 && !Cec_SuperStop(pWorker); Depth++ )
-    {
-        pNext = Cec_SuperStartupCorr( pBase, pWorker, 2, Depth );
-        if ( pNext ) { Gia_ManStop(pBase); pBase = pNext; }
-        pNext = Cec_SuperPhaseQuick( pBase, pWorker ); Gia_ManStop(pBase); pBase = pNext;
-    }
-    if ( Cec_SuperConstant(pBase) == 1 ) { Result = 1; goto cleanup; }
-    if ( Cec_SuperStop(pWorker) ) goto cleanup;
-    Prefix = Cec_SuperStartupPrefix( pBase, pWorker, &Safe, 1 );
-    Prefix = Abc_MinInt( Prefix, Abc_MaxInt(0, Safe - 1) );
-    if ( Prefix <= 16 || Cec_SuperStop(pWorker) ) goto cleanup;
-    Cec_SuperSetGia( pWorker, pBase );
-    pModel = Cec_SuperTemporalModel( pWorker, Prefix );
-    Cec_SuperSetGia( pWorker, pGia );
-    if ( !pModel || Cec_SuperStop(pWorker) ) goto cleanup;
-    for ( Depth = 1; Depth <= 2 && !Cec_SuperStop(pWorker); Depth++ )
-    {
-        pNext = Cec_SuperPhaseQuick( pModel, pWorker ); Gia_ManStop(pModel); pModel = pNext;
-        pNext = Cec_SuperStartupCorr( pModel, pWorker, 2, Depth );
-        if ( pNext ) { Gia_ManStop(pModel); pModel = pNext; }
-    }
-    if ( pWorker->pMan->pPars->fVerbose )
-        Abc_Print( 1, "super_prove: startup model prefix=%d pi=%d ff=%d and=%d elapsed=%.3f sec\n",
-            Prefix, Gia_ManPiNum(pModel), Gia_ManRegNum(pModel), Gia_ManAndNum(pModel),
-            (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
-    if ( Cec_SuperConstant(pModel) == 1 ) { Result = 1; goto cleanup; }
-    if ( Cec_SuperStop(pWorker) ) goto cleanup;
-    Cec_SuperSetGia( pWorker, pModel );
-    Result = Cec_SuperRpm( pWorker, 1, 2000000, 0 );
-    Cec_SuperSetGia( pWorker, pGia );
-    if ( Result == 0 )
-    {
-        pTrace = Cec_SuperTemporalCex( pGia, pModel->pCexSeq, Prefix );
-        if ( pTrace ) { Abc_CexFreeP(&pGia->pCexSeq); pGia->pCexSeq = pTrace; }
-        else
-        {
-            Abc_Print( 1, "Warning: super_prove rejected a malformed startup counterexample.\n" );
-            Result = -1;
-        }
-    }
-cleanup:
-    pWorker->Deadline = Deadline;
-    Cec_SuperSetGia( pWorker, pGia );
-    Gia_ManStopP( &pBase );
-    Gia_ManStopP( &pModel );
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs gate abstraction on a private temporal model.]
-
-  Description [Uses the synchronous proof hook on this worker. Abstract
-  counterexamples stay inside refinement and cannot become portfolio answers.]
-
-  SideEffects [May attach a concrete counterexample to the private model.]
-
-  SeeAlso     [Cec_SuperGlaProve Cec_SuperTemporalSolve]
+  SeeAlso     [Cec_SuperBddAttempt]
 
 ***********************************************************************/
-static int Cec_SuperTemporalGla( Gia_Man_t * pGia, Cec_SuperWorker_t * pWorker )
+static int Cec_SuperBddSolve( Cec_SuperWorker_t * pWorker )
 {
-    Abs_Par_t Pars;
-    if ( Gia_ManPoNum(pGia) != 1 || !Gia_ManPiNum(pGia) ) return -1;
-    Abs_ParSetDefaults( &Pars );
-    Pars.fSilent = !pWorker->pMan->pPars->fVerbose;
-    Pars.nTimeOut = Abc_MaxInt( 1,
-        (int)((pWorker->Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
-    Pars.nFramesMax = 1000;
-    Pars.fCallProver = 0;
-    Pars.pFuncStop = Cec_SuperStopId;
-    Pars.pFuncProve = Cec_SuperGlaProve;
-    Pars.pProveData = pWorker;
-    return Gia_ManPerformGla( pGia, &Pars );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Proves an initial prefix and solves from its reachable states.]
-
-  Description [This complementary model stays private. A proof requires both
-  the prefix and the transformed remainder to be safe. SAT candidates regain
-  the removed inputs before the ordinary original-graph replay.]
-
-  SideEffects [May attach an original-order trace to the worker's graph.]
-
-  SeeAlso     [Cec_SuperTemporalModel Cec_SuperTemporalCex]
-
-***********************************************************************/
-static int Cec_SuperTemporalSolve( Cec_SuperWorker_t * pWorker )
-{
-    Gia_Man_t * pGia = pWorker->pGia, * pModel = NULL, * pNext;
-    Aig_Man_t * pAig = NULL;
-    Abc_Cex_t * pSource;
-    Bmc_GiaPar_t Bmc;
-    Pdr2_Par_t Pars;
-    abctime Start = Abc_Clock();
-    int i, Result, Prefix = 1;
-    Bmc_GiaSetDefaultParams( &Bmc );
-    Bmc.nFramesMax = Prefix;
-    Bmc.nMemoryLimit = 512;
-    Bmc.nTimeOut = 2;
-    Bmc.TimeToStop = pWorker->Deadline;
-    Bmc.pFuncStop = Cec_SuperStop;
-    Bmc.pStopData = pWorker;
-    Bmc.fSilent = 1;
-    Result = Bmc_GiaPerform( pGia, &Bmc );
-    if ( Result >= 0 || Bmc.nFramesDone < Prefix || Cec_SuperStop(pWorker) ) return Result;
-    pModel = Cec_SuperTemporalModel( pWorker, Prefix );
-    if ( !pModel ) return -1;
-    for ( i = 0; i < 3 && !Cec_SuperStop(pWorker); i++ )
+    Gia_Man_t * pGia = pWorker->pGia;
+    abctime Now = Abc_Clock(), Deadline = pWorker->Deadline;
+    int Result = -1;
+    if ( Gia_ManPoNum(pGia) == 1 && Gia_ManRegNum(pGia) >= 32 && Gia_ManRegNum(pGia) <= 128 &&
+         Gia_ManPiNum(pGia) > Gia_ManRegNum(pGia) && Gia_ManAndNum(pGia) <= 10000 )
     {
-        if ( i == 1 && !pWorker->pMan->pPars->fRewrite ) continue;
-        pNext = i == 1 ? Drw_ManRwsatWithStop(pModel, 0, 0, Cec_SuperStop, pWorker) :
-            Gia_ManSeqStructSweepWithStop(pModel, 1, 1, 0, Cec_SuperStop, pWorker);
-        if ( !pNext ) break;
-        Gia_ManStop( pModel ); pModel = pNext;
+        if ( Deadline - Now > CLOCKS_PER_SEC / 2 )
+            pWorker->Deadline = Now + CLOCKS_PER_SEC / 2;
+        Result = Cec_SuperBddAttempt( pWorker, 1 );
+        pWorker->Deadline = Deadline;
+        pWorker->fInterrupted = 0;
     }
-    if ( pWorker->pMan->pPars->fVerbose )
-        Abc_Print( 1, "super_prove: temporal prefix=%d pi=%d ff=%d and=%d elapsed=%.3f sec\n",
-            Prefix, Gia_ManPiNum(pModel), Gia_ManRegNum(pModel), Gia_ManAndNum(pModel),
-            (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
-    if ( Cec_SuperStop(pWorker) ) goto cleanup;
-    if ( pWorker->Engine == SUPER_GLA_TEMPORAL )
-    {
-        Result = Cec_SuperTemporalGla( pModel, pWorker );
-        pSource = pModel->pCexSeq;
-    }
-    else
-    {
-        Pdr2_ManSetDefaultParams( &Pars );
-        Pars.nTimeOut = Abc_MaxInt( 1,
-            (int)((pWorker->Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
-        Pars.pFuncStop = Cec_SuperStopId;
-        Pars.fSilent = 1;
-        Pars.nAbsRuns = 0;
-        Pars.nBmcTime = 0;
-        Pars.fVerifyComplete = 1;
-        pAig = Gia_ManToAigSimple( pModel );
-        Result = Pdr2_ManSolve( pAig, &Pars );
-        pSource = pAig->pSeqModel;
-    }
-    if ( Result == 0 )
-    {
-        Abc_CexFreeP( &pGia->pCexSeq );
-        pGia->pCexSeq = Cec_SuperTemporalCex( pGia, pSource, Prefix );
-        if ( !pGia->pCexSeq )
-        {
-            Abc_Print( 1, "Warning: super_prove rejected a malformed counterexample from %s.\n",
-                Cec_ManSuperEngineName(pWorker->Engine) );
-            Result = -1;
-        }
-    }
-    if ( pAig ) Aig_ManStop( pAig );
-cleanup:
-    Gia_ManStop( pModel );
-    return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Tries a short CaDiCaL search before the scalable BMC search.]
-
-  Description [Uses one worker throughout and retains the overall deadline.]
-
-  SideEffects [May produce a concrete counterexample on the private model.]
-
-  SeeAlso     [Cec_SuperSolve]
-
-***********************************************************************/
-static int Cec_SuperBmcRace( Cec_SuperWorker_t * pWorker )
-{
-    abctime Deadline = pWorker->Deadline, Start = Abc_Clock();
-    int Result, Engine = pWorker->Engine, Seconds = pWorker->Seconds;
-    if ( Deadline - Start > 15 * (abctime)CLOCKS_PER_SEC )
-        pWorker->Deadline = Start + 15 * (abctime)CLOCKS_PER_SEC;
-    pWorker->Seconds = Abc_MinInt( Seconds, 15 );
-    pWorker->Engine = SUPER_BMC3_CADICAL;
-    Result = Cec_SuperSolve( pWorker );
-    pWorker->Deadline = Deadline;
-    pWorker->Seconds = Seconds;
-    pWorker->fInterrupted = 0;
     if ( Result < 0 && !Cec_SuperStop(pWorker) )
-    {
-        pWorker->Engine = SUPER_BMC3_GLUCOSE;
-        Result = Cec_SuperSolve( pWorker );
-    }
-    pWorker->Engine = Engine;
-    Cec_SuperLaneWinner( pWorker, Engine, Result );
+        Result = Cec_SuperBddAttempt( pWorker, 0 );
     return Result;
 }
-
-/**Function*************************************************************
-
-  Synopsis    [Tries interpolation on a privately synthesized model.]
-
-  Description [The preprocessing slice is bounded. Input ordering remains
-  unchanged, and the portfolio replays every trace on its original model.]
-
-  SideEffects [May replace the worker's graph.]
-
-  SeeAlso     [Cec_SuperSolve]
-
-***********************************************************************/
-static int Cec_SuperIntSyn2( Cec_SuperWorker_t * pWorker )
-{
-    Gia_Man_t * pNew, * pTemp;
-    abctime Deadline = pWorker->Deadline, Start = Abc_Clock();
-    int Result, Engine = pWorker->Engine, Seconds = pWorker->Seconds;
-    pNew = Cec_SuperPrepare( pWorker->pGia, pWorker, 1, 3, 0 );
-    Gia_ManStop( pWorker->pGia );
-    Cec_SuperSetGia( pWorker, pNew );
-    pWorker->Deadline = Deadline;
-    pWorker->fInterrupted = 0;
-    if ( pWorker->pMan->pPars->fVerbose )
-        Abc_Print( 1, "super_prove: interpolation synthesis and=%d ff=%d elapsed=%.3f sec\n",
-            Gia_ManAndNum(pWorker->pGia), Gia_ManRegNum(pWorker->pGia),
-            (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
-    if ( Cec_SuperStop(pWorker) ) return -1;
-    Cec_SuperSetGia( pWorker, Gia_ManDupNormalize(pTemp = pWorker->pGia, 1) );
-    Gia_ManStop( pTemp );
-    pWorker->Seconds = Abc_MaxInt( 1, (int)((Deadline - Abc_Clock() + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
-    pWorker->Engine = SUPER_INT_OLD;
-    Result = Cec_SuperSolve( pWorker );
-    pWorker->Engine = Engine;
-    pWorker->Seconds = Seconds;
-    Cec_SuperLaneWinner( pWorker, Engine, Result );
-    return Result;
-}
-
 
 /**Function*************************************************************
 
@@ -2591,6 +2698,235 @@ static int Cec_SuperRarityCandidate( Cec_SuperWorker_t * pWorker, Abc_Cex_t * pC
     return 0;
 }
 
+typedef struct Cec_TrajOp_t_ { int d, a, b, c; } Cec_TrajOp_t;
+typedef struct Cec_TrajBand_t_ { int first, end, type; } Cec_TrajBand_t;
+typedef struct Cec_TrajPlan_t_
+{
+    Vec_Int_t * regs, * ris, * pos;
+    Cec_TrajOp_t * ops;
+    Cec_TrajBand_t * bands;
+    word * vals, * next;
+    int count, used, nOps, nBands, nPis;
+} Cec_TrajPlan_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Frees a complete or partially constructed simulation plan.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Cec_TrajPrepare]
+
+***********************************************************************/
+static void Cec_TrajFree( Cec_TrajPlan_t * p )
+{
+    if ( !p ) return;
+    Vec_IntFreeP(&p->regs);Vec_IntFreeP(&p->ris);Vec_IntFreeP(&p->pos);
+    ABC_FREE(p->ops);ABC_FREE(p->bands);ABC_FREE(p->vals);ABC_FREE(p->next);ABC_FREE(p);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Schedules an unvisited nonconstant object for traversal.]
+
+  Description []
+
+  SideEffects [Marks the object and pushes its ID onto the stack.]
+
+  SeeAlso     [Cec_TrajPrepare]
+
+***********************************************************************/
+static void Cec_TrajMark( Vec_Int_t * stack, unsigned char * mark, int lit )
+{
+    int id=Abc_Lit2Var(lit);
+    if ( id && !mark[id] ) { mark[id]=1;Vec_IntPush(stack,id); }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps a literal to its simulation slot, preserving polarity.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Cec_TrajPrepare]
+
+***********************************************************************/
+static int Cec_TrajMap( int * map, int lit )
+{
+    assert(map[Abc_Lit2Var(lit)]>=0);
+    return map[Abc_Lit2Var(lit)]^Abc_LitIsCompl(lit);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a simulation plan for the sequential output cone.]
+
+  Description [Groups independent gates by operation within each level.
+  Returns NULL on interruption or unsupported input.]
+
+  SideEffects []
+
+  SeeAlso     [Cec_TrajEvaluate Cec_TrajFree]
+
+***********************************************************************/
+static Cec_TrajPlan_t * Cec_TrajPrepare( Gia_Man_t * g, int (*stop)(void *), void * arg )
+{
+    Gia_Obj_t * o;
+    int i,j,op,id,ro,a,b,c,d,phase,last,kind,nBands=0,maxLevel=0,n=Gia_ManObjNum(g);
+    Cec_TrajPlan_t * p=NULL;
+    Vec_Int_t * stack=NULL;
+    unsigned char * mark=NULL;
+    int * map=NULL,* levels=NULL,* bucket=NULL,* counts=NULL;
+    Cec_TrajOp_t * raw=NULL;
+    if ( !Gia_ManRegNum(g) || !Gia_ManPoNum(g) || g->pMuxes || Gia_ManXorNum(g) || Gia_ManBufNum(g) ||
+         Gia_ManHasChoices(g) || Gia_ManBoxNum(g) || g->nConstrs || n>1000000 || (stop&&stop(arg)) ) return NULL;
+    p=ABC_CALLOC(Cec_TrajPlan_t,1);p->regs=Vec_IntAlloc(32);p->ris=Vec_IntAlloc(32);p->pos=Vec_IntAlloc(Gia_ManPoNum(g));
+    p->nPis=Gia_ManPiNum(g);p->count=1+p->nPis;
+    stack=Vec_IntAlloc(256);mark=ABC_CALLOC(unsigned char,n);
+    Gia_ManForEachPo(g,o,i) Cec_TrajMark(stack,mark,Gia_ObjFaninLit0p(g,o));
+    for ( j=0; Vec_IntSize(stack);j++ )
+    {
+        if ( !(j&2047) && stop && stop(arg) ) goto fail;
+        id=Vec_IntPop(stack);o=Gia_ManObj(g,id);
+        if ( Gia_ObjIsRo(g,o) ) Cec_TrajMark(stack,mark,Gia_ObjFaninLit0p(g,Gia_ObjRoToRi(g,o)));
+        else if ( Gia_ObjIsAnd(o) )
+        {
+            if ( Gia_ObjIsMuxType(o) )
+            {
+                c=Gia_ObjRecognizeMuxLits(g,o,&a,&b);Cec_TrajMark(stack,mark,c);
+            }
+            else { a=Gia_ObjFaninLit0(o,id);b=Gia_ObjFaninLit1(o,id); }
+            Cec_TrajMark(stack,mark,a);Cec_TrajMark(stack,mark,b);
+        }
+    }
+    map=ABC_FALLOC(int,n);levels=ABC_CALLOC(int,n);bucket=ABC_ALLOC(int,n);raw=ABC_ALLOC(Cec_TrajOp_t,n);
+    map[0]=0;
+    Gia_ManForEachPi(g,o,i) map[Gia_ObjId(g,o)]=Abc_Var2Lit(i+1,0);
+    Gia_ManForEachRo(g,o,i)
+    {
+        id=Gia_ObjId(g,o);if ( !mark[id] ) continue;
+        map[id]=Abc_Var2Lit(p->count++,0);Vec_IntPush(p->regs,i);
+    }
+    Gia_ManForEachAnd(g,o,id)
+    {
+        if ( !(id&2047) && stop && stop(arg) ) goto fail;
+        if ( !mark[id] ) continue;
+        c=0;phase=0;
+        if ( Gia_ObjIsMuxType(o) )
+        {
+            c=Gia_ObjRecognizeMuxLits(g,o,&a,&b);
+            c=Cec_TrajMap(map,c);a=Cec_TrajMap(map,a);b=Cec_TrajMap(map,b);
+            if ( c&1 ) { ABC_SWAP(int,a,b);c^=1; }
+            phase=b&1;b^=phase;a^=phase;
+            if ( a==b ) { map[id]=b^phase;continue; }
+            if ( a == (b ^ 1) )
+            {
+                a = c;
+                c = 0;
+                kind = 3;
+            }
+            else
+                kind = 4 + (a & 1);
+        }
+        else
+        {
+            a=Cec_TrajMap(map,Gia_ObjFaninLit0(o,id));b=Cec_TrajMap(map,Gia_ObjFaninLit1(o,id));
+            if ( a&1 ) { ABC_SWAP(int,a,b); }
+            if ( (a&1)&&(b&1) ) { kind=2;phase=1; }
+            else kind=b&1;
+        }
+        a=Abc_Lit2Var(a);b=Abc_Lit2Var(b);c=Abc_Lit2Var(c);d=p->count++;
+        assert(d<n);map[id]=Abc_Var2Lit(d,phase);
+        levels[d]=1+Abc_MaxInt(levels[c],Abc_MaxInt(levels[a],levels[b]));maxLevel=Abc_MaxInt(maxLevel,levels[d]);
+        op=p->nOps++;bucket[op]=6*levels[d]+kind;
+        raw[op].d=d;raw[op].a=a;raw[op].b=b;raw[op].c=c;
+    }
+    p->used=Vec_IntSize(p->regs);
+    Vec_IntForEachEntry(p->regs,ro,i) Vec_IntPush(p->ris,Cec_TrajMap(map,Gia_ObjFaninLit0p(g,Gia_ManRi(g,ro))));
+    Gia_ManForEachPo(g,o,i) Vec_IntPush(p->pos,Cec_TrajMap(map,Gia_ObjFaninLit0p(g,o)));
+    counts=ABC_CALLOC(int,6*(maxLevel+1));p->ops=ABC_ALLOC(Cec_TrajOp_t,p->nOps+1);
+    for ( i=0;i<p->nOps;i++ ) counts[bucket[i]]++;
+    for ( i=0;i<6*(maxLevel+1);i++ ) nBands+=counts[i]>0;
+    p->bands=ABC_ALLOC(Cec_TrajBand_t,nBands+1);
+    for ( i=last=0;i<6*(maxLevel+1);i++ )
+    {
+        if ( !counts[i] ) continue;
+        d=last;last+=counts[i];counts[i]=d;
+        p->bands[p->nBands].first=d;p->bands[p->nBands].end=last;p->bands[p->nBands].type=i%6;p->nBands++;
+    }
+    for ( i=0;i<p->nOps;i++ ) p->ops[counts[bucket[i]]++]=raw[i];
+    p->vals=ABC_CALLOC(word,p->count);p->next=ABC_ALLOC(word,p->used+1);
+    goto done;
+fail:
+    Cec_TrajFree(p);p=NULL;
+done:
+    Vec_IntFreeP(&stack);ABC_FREE(mark);ABC_FREE(map);ABC_FREE(levels);ABC_FREE(bucket);ABC_FREE(counts);ABC_FREE(raw);
+    return p;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reads a simulation word with the polarity of the given literal.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Cec_TrajEvaluate]
+
+***********************************************************************/
+static word Cec_TrajValue( const word * vals, int lit )
+{
+    return vals[Abc_Lit2Var(lit)] ^ -(word)Abc_LitIsCompl(lit);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Simulates one frame and computes the next register values.]
+
+  Description [Returns zero if the traversal is interrupted.]
+
+  SideEffects [Updates the value and next-state arrays.]
+
+  SeeAlso     [Cec_TrajPrepare]
+
+***********************************************************************/
+static int Cec_TrajEvaluate( Cec_TrajPlan_t * p, int (*stop)(void *), void * arg )
+{
+    word * v=p->vals;
+    int b,i,end,chunk,lit,poll=0;
+    for ( b=0;b<p->nBands;b++ )
+    {
+        const Cec_TrajBand_t * band=p->bands+b;
+        for ( chunk=band->first;chunk<band->end;chunk+=2048 )
+        {
+            const Cec_TrajOp_t * o=p->ops+chunk, * limit;
+            if ( chunk>=poll )
+            {
+                if ( stop && stop(arg) ) return 0;
+                poll=chunk+2048;
+            }
+            end=Abc_MinInt(band->end,chunk+2048);limit=p->ops+end;
+            switch ( band->type )
+            {
+            case 0: for (;o<limit;o++)v[o->d]=v[o->a]&v[o->b];break;
+            case 1: for (;o<limit;o++)v[o->d]=v[o->a]&~v[o->b];break;
+            case 2: for (;o<limit;o++)v[o->d]=v[o->a]|v[o->b];break;
+            case 3: for (;o<limit;o++)v[o->d]=v[o->a]^v[o->b];break;
+            case 4: for (;o<limit;o++)v[o->d]=v[o->b]^((v[o->b]^v[o->a])&v[o->c]);break;
+            case 5: for (;o<limit;o++)v[o->d]=v[o->b]^((v[o->b]^~v[o->a])&v[o->c]);break;
+            default: assert(0);return 0;
+            }
+        }
+    }
+    Vec_IntForEachEntry(p->ris,lit,i) p->next[i]=Cec_TrajValue(v,lit);
+    return 1;
+}
+
 /**Function*************************************************************
 
   Synopsis    [Simulates narrow trajectories directly on the worker's GIA.]
@@ -2609,6 +2945,7 @@ static int Cec_SuperSimulateDirect( Cec_SuperWorker_t * pWorker, int nFrames )
 {
     Gia_Man_t * pGia = pWorker->pGia;
     Gia_Obj_t * pObj, * pRi;
+    Cec_TrajPlan_t * pPlan = NULL;
     unsigned State[2] = { 3716960521u, 2174103536u };
     word * pSim = ABC_CALLOC( word, Gia_ManObjNum(pGia) );
     int i, Frame = 0, Pattern = -1, Output = -1, Result = -1;
@@ -2616,32 +2953,71 @@ static int Cec_SuperSimulateDirect( Cec_SuperWorker_t * pWorker, int nFrames )
     for ( Frame = 0; Frame < nFrames; Frame++ )
     {
         if ( Cec_SuperStop(pWorker) ) break;
-        Gia_ManForEachPi( pGia, pObj, i )
+        if ( Frame == 8 && nFrames >= 32 )
         {
-            if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
-            pSim[Gia_ObjId(pGia, pObj)] = Cec_SuperSimPattern( State, i );
-        }
-        if ( Frame )
-            Gia_ManForEachRiRo( pGia, pRi, pObj, i )
-                pSim[Gia_ObjId(pGia, pObj)] = pSim[Gia_ObjId(pGia, pRi)];
-        Gia_ManForEachAnd( pGia, pObj, i )
-        {
-            if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
-            pSim[i] = (pSim[Gia_ObjFaninId0(pObj, i)] ^ -(word)Gia_ObjFaninC0(pObj)) &
-                      (pSim[Gia_ObjFaninId1(pObj, i)] ^ -(word)Gia_ObjFaninC1(pObj));
-        }
-        Gia_ManForEachCo( pGia, pObj, i )
-        {
-            if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
-            pSim[Gia_ObjId(pGia, pObj)] = pSim[Gia_ObjFaninId0p(pGia, pObj)] ^ -(word)Gia_ObjFaninC0(pObj);
-        }
-        Gia_ManForEachPo( pGia, pObj, i )
-            if ( pSim[Gia_ObjId(pGia, pObj)] )
+            int reg;
+            pPlan = Cec_TrajPrepare( pGia, Cec_SuperStop, pWorker );
+            if ( pPlan )
             {
-                for ( Pattern = 0; !((pSim[Gia_ObjId(pGia, pObj)] >> Pattern) & 1); Pattern++ ) {}
+                Vec_IntForEachEntry( pPlan->regs, reg, i )
+                    pPlan->next[i] = pSim[Gia_ObjId(pGia, Gia_ManRi(pGia,reg))];
+                ABC_FREE( pSim );
+                if ( pWorker->pMan->pPars->fVerbose )
+                    Abc_Print( 1, "super_prove: direct simulation uses %d gates and %d registers from frame %d.\n",
+                               pPlan->nOps, pPlan->used, Frame );
+            }
+            else if ( Cec_SuperStop(pWorker) ) break;
+        }
+        if ( pPlan )
+        {
+            int Lit;
+            if ( pPlan->used )
+                memcpy( pPlan->vals + 1 + pPlan->nPis, pPlan->next, sizeof(word) * pPlan->used );
+            for ( i = 0; i < pPlan->nPis; i++ )
+            {
+                if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
+                pPlan->vals[1+i] = Cec_SuperSimPattern( State, i );
+            }
+            if ( !Cec_TrajEvaluate(pPlan, Cec_SuperStop, pWorker) ) goto finish;
+            Vec_IntForEachEntry( pPlan->pos, Lit, i )
+            {
+                word Value = Cec_TrajValue( pPlan->vals, Lit );
+                if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
+                if ( !Value ) continue;
+                for ( Pattern = 0; !((Value >> Pattern) & 1); Pattern++ ) {}
                 Output = i;
                 break;
             }
+        }
+        else
+        {
+            Gia_ManForEachPi( pGia, pObj, i )
+            {
+                if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
+                pSim[Gia_ObjId(pGia, pObj)] = Cec_SuperSimPattern( State, i );
+            }
+            if ( Frame )
+                Gia_ManForEachRiRo( pGia, pRi, pObj, i )
+                    pSim[Gia_ObjId(pGia, pObj)] = pSim[Gia_ObjId(pGia, pRi)];
+            Gia_ManForEachAnd( pGia, pObj, i )
+            {
+                if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
+                pSim[i] = (pSim[Gia_ObjFaninId0(pObj, i)] ^ -(word)Gia_ObjFaninC0(pObj)) &
+                          (pSim[Gia_ObjFaninId1(pObj, i)] ^ -(word)Gia_ObjFaninC1(pObj));
+            }
+            Gia_ManForEachCo( pGia, pObj, i )
+            {
+                if ( !(i & 4095) && Cec_SuperStop(pWorker) ) goto finish;
+                pSim[Gia_ObjId(pGia, pObj)] = pSim[Gia_ObjFaninId0p(pGia, pObj)] ^ -(word)Gia_ObjFaninC0(pObj);
+            }
+            Gia_ManForEachPo( pGia, pObj, i )
+                if ( pSim[Gia_ObjId(pGia, pObj)] )
+                {
+                    for ( Pattern = 0; !((pSim[Gia_ObjId(pGia, pObj)] >> Pattern) & 1); Pattern++ ) {}
+                    Output = i;
+                    break;
+                }
+        }
         if ( Pattern >= 0 ) break;
     }
     if ( Pattern >= 0 && (ABC_INT64_T)Gia_ManPiNum(pGia) * (Frame + 1) + Gia_ManRegNum(pGia) <= INT_MAX )
@@ -2664,6 +3040,7 @@ finish:
     if ( pWorker->pMan->pPars->fVerbose )
         Abc_Print( 1, "super_prove: direct GIA probe frame=%d pattern=%d output=%d\n", Frame, Pattern, Output );
     ABC_FREE( pSim );
+    Cec_TrajFree( pPlan );
     return Result;
 }
 
@@ -2812,7 +3189,7 @@ static int Cec_SuperRarity( Cec_SuperWorker_t * pWorker )
         pWorker->Deadline = Now + CLOCKS_PER_SEC / 2;
         if ( pWorker->Deadline > Deadline ) pWorker->Deadline = Deadline;
         Pars.nRandSeed = 0;
-        pCex = Ssw_RarFindCexGia( pGia, &Pars );
+        pCex = Ssw_RarFindCexGiaMultiword( pGia, &Pars );
         pWorker->Deadline = Deadline;
         pWorker->fInterrupted = 0;
         if ( Cec_SuperRarityCandidate(pWorker, pCex) ) return 0;
@@ -2832,7 +3209,7 @@ static int Cec_SuperRarity( Cec_SuperWorker_t * pWorker )
         Now = Abc_Clock();
         pWorker->Deadline = Now + Share * (Pars.nWords == 1 ? 2 : 1);
         if ( pWorker->Deadline > Deadline ) pWorker->Deadline = Deadline;
-        pCex = Ssw_RarFindCexGia( pGia, &Pars );
+        pCex = Ssw_RarFindCexGiaMultiword( pGia, &Pars );
         if ( pWorker->pMan->pPars->fVerbose )
             Abc_Print( 1, "super_prove: rarity phase=%d elapsed=%.3f sec limited=%d candidate=%d\n",
                 Phase, (double)(Abc_Clock() - Now) / CLOCKS_PER_SEC, pWorker->fInterrupted, pCex != NULL );
@@ -2856,6 +3233,145 @@ static int Cec_SuperRarity( Cec_SuperWorker_t * pWorker )
 
 /**Function*************************************************************
 
+  Synopsis    [Exchanges the length of the proved prefix of the initial model.]
+
+  Description [Generation zero uses the original clock and reset. Its
+  equivalent rewrites and register sweeps preserve the property at each
+  frame. Later models do not participate.]
+
+  SideEffects [Updates the maximum under the portfolio lock.]
+
+  SeeAlso     [Cec_SuperSolve Cec_SuperStartup]
+
+***********************************************************************/
+static int Cec_SuperBmcFrames( void * pData, int nFrames )
+{
+    Cec_SuperMan_t * p = (Cec_SuperMan_t *)pData;
+    Cec_SuperLock( p );
+    p->nBmcSafe = Abc_MaxInt( p->nBmcSafe, nFrames );
+    nFrames = p->nBmcSafe;
+    Cec_SuperUnlock( p );
+    return nFrames;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Looks for a concrete trace before the jumping worker unrolls.]
+
+  Description [Splitting a property for symmetry reduction can hide the
+  control clauses. In that case simulate a private copy of the original
+  property. All representatives of a split property map to output zero.]
+
+  SideEffects [Transfers a verified trace to the worker on success.]
+
+  SeeAlso     [Cec_SuperCheckCex]
+
+***********************************************************************/
+static int Cec_SuperBurst( Cec_SuperWorker_t * pWorker )
+{
+    Cec_SuperMan_t * p = pWorker->pMan;
+    Gia_Man_t * pGia = pWorker->pGia;
+    int Result;
+    if ( Gia_ManPoNum(p->pOriginal) != 1 || !Gia_ManRegNum(p->pOriginal) ||
+         Gia_ManObjNum(p->pOriginal) > 1000000 || Cec_SuperStop(pWorker) )
+        return -1;
+    // Allow room for the gate lists, 64 input traces and their replay.
+    if ( p->pPars->nBmcMemory && 16.0 + 0.0001 * Gia_ManObjNum(p->pOriginal) +
+         0.004 * Gia_ManPiNum(p->pOriginal) >= p->pPars->nBmcMemory )
+        return -1;
+    if ( p->vIsoPos )
+    {
+        Cec_SuperLock( p );
+        pGia = Cec_SuperCopyPlain( p->pOriginal );
+        Cec_SuperUnlock( p );
+    }
+    Result = Pdr2_ManBurstBmc( pGia, pWorker->Deadline, Cec_SuperStopId );
+    if ( pGia != pWorker->pGia )
+    {
+        if ( Result == 0 )
+        {
+            pWorker->pGia->pCexSeq = pGia->pCexSeq;
+            pGia->pCexSeq = NULL;
+        }
+        Gia_ManStop( pGia );
+    }
+    return Result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Prepares the input of a CaDiCaL BMC worker.]
+
+  Description [Returns one for a complete ternary proof and minus one
+  otherwise. A smaller model can make the incremental SAT queries harder.
+  Keep a correspondence reduction if it removes the state or extends the
+  prefix that can be proved without SAT.]
+
+  SideEffects [May replace the worker's private model.]
+
+  SeeAlso     [Cec_SuperSolve]
+
+***********************************************************************/
+static int Cec_SuperBmcPrepare( Cec_SuperWorker_t * pWorker )
+{
+    Gia_Man_t * pGia = pWorker->pGia, * pNew;
+    Bmc_GiaPar_t Pars;
+    int fJump = pWorker->Engine == SUPER_BMC3_CADICAL;
+    int Seconds, nSafe;
+    // In the portfolio the ordered worker already gets the startup model.
+    if ( Gia_ManObjNum(pGia) <= 1000000 && Gia_ManRegNum(pGia) >= 1024 &&
+         (fJump ? pWorker->fInitial : pWorker->pMan->pPars->iEngine) )
+    {
+        pNew = Cec_SuperPrepare( pGia, pWorker, 0, 2, 0 );
+        if ( fJump || Gia_ManObjNum(pGia) >= (1 << 18) ||
+             8 * Gia_ManAndNum(pNew) < 7 * Gia_ManAndNum(pGia) )
+        {
+            Gia_ManStop( pGia );
+            pGia = pNew;
+            Cec_SuperSetGia( pWorker, pGia );
+        }
+        else
+            Gia_ManStop( pNew );
+    }
+    if ( !Gia_ManRegNum(pGia) || Gia_ManObjNum(pGia) > 8192 ||
+         pWorker->Deadline - Abc_Clock() < 5 * (abctime)CLOCKS_PER_SEC )
+        return -1;
+    Bmc_GiaSetDefaultParams( &Pars );
+    Pars.nFramesMax = 64;
+    Pars.nMemoryLimit = pWorker->pMan->pPars->nBmcMemory;
+    Pars.TimeToStop = pWorker->Deadline;
+    Pars.pFuncStop = Cec_SuperStop;
+    Pars.pStopData = pWorker;
+    if ( Bmc_GiaTernaryProof(pGia, &Pars) == 1 )
+        return 1;
+    nSafe = Pars.nFramesDone;
+    // Use one twentieth of the worker budget, rounded up to a second.
+    Seconds = 1 + (pWorker->Seconds - 1) / 20;
+    // With at most one safe frame, restrict candidates to the first 64 logic levels.
+    // Deep gates can be expensive to sweep before the first BMC query.
+    pNew = Cec_SuperStartupCorr( pGia, pWorker, Seconds, 1, nSafe <= 1 ? 64 : 0 );
+    if ( !pNew )
+        return -1;
+    if ( Gia_ManRegNum(pNew) )
+    {
+        if ( Bmc_GiaTernaryProof(pNew, &Pars) == 1 )
+        {
+            Gia_ManStop( pNew );
+            return 1;
+        }
+        if ( Pars.nFramesDone <= nSafe || 8 * Gia_ManAndNum(pNew) >= 7 * Gia_ManAndNum(pGia) )
+        {
+            Gia_ManStop( pNew );
+            return -1;
+        }
+    }
+    Gia_ManStop( pGia );
+    Cec_SuperSetGia( pWorker, pNew );
+    return -1;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Runs one native solver on privately owned data.]
 
   Description []
@@ -2869,17 +3385,22 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
 {
     Gia_Man_t * pGia = pWorker->pGia, * pNew = NULL, * pNorm;
     Aig_Man_t * pAig, * pTemp;
+    Bmc_Shared_t Shared = { Cec_SuperBmcFrames, pWorker->pMan };
+    int fShare = !pWorker->Generation && !pWorker->pMan->pPars->iEngine;
     int Result, Engine = pWorker->Engine;
-    if ( pWorker->fInitial && Gia_ManObjNum(pGia) <= 1000000 &&
-         ((Engine == SUPER_BMC3_GLUCOSE && pWorker->pMan->fEarlyAbs) ||
-          (Engine == SUPER_BMC3_CADICAL && Gia_ManRegNum(pGia) >= 1024)) )
+    if ( Engine == SUPER_BMC3_CADICAL && pWorker->fInitial && Cec_SuperBurst(pWorker) == 0 )
     {
-        // Larger BMC instances reuse completed structural preparation.
-        // The recipe preserves input/output order and the original frame index.
-        pNew = Cec_SuperPrepare( pGia, pWorker, 0, 2, 0 );
-        Gia_ManStop( pGia );
-        pGia = pNew; Cec_SuperSetGia( pWorker, pGia );
-        pNew = NULL;
+        pWorker->pSolvedBy = "bmc3-jump simulation";
+        return 0;
+    }
+    if ( Engine == SUPER_BMC3_CADICAL || Engine == SUPER_BMCG_CADICAL )
+    {
+        if ( Cec_SuperBmcPrepare(pWorker) == 1 )
+        {
+            pWorker->pSolvedBy = "ternary";
+            return 1;
+        }
+        pGia = pWorker->pGia;
     }
     Result = Cec_SuperConstant(pGia);
     pWorker->pSolvedBy = Result != -1 ? "trivial" : Cec_ManSuperEngineName( Engine );
@@ -2895,24 +3416,16 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
         pWorker->pSolvedBy = "comb-sat";
         return Cec_SuperComb(pWorker);
     }
-    if ( Engine == SUPER_PDR_T_SCORR || Engine == SUPER_RAR_SCNEW )
+    if ( Engine == SUPER_PDR2_SCORR )
         return Cec_SuperCorrRace( pWorker );
-    if ( Engine == SUPER_PDR2_QUICK || Engine == SUPER_PDR2_T_QUICK || Engine == SUPER_PDR2_SIM_QUICK )
+    if ( Engine == SUPER_PDR2_QUICK || Engine == SUPER_PDR2_T_QUICK )
         return Cec_SuperQuickPdr( pWorker );
     if ( Engine == SUPER_PHASE_SCORR ) return Cec_SuperPhaseSolve(pWorker);
-    if ( Engine == SUPER_INT_SYN2 ) return Cec_SuperIntSyn2(pWorker);
-    if ( Engine == SUPER_PDR2_STARTUP ) return Cec_SuperStartupSolve(pWorker);
     if ( Engine == SUPER_BDD_SIMPLIFY ) return Cec_SuperBddSolve(pWorker);
     if ( Engine == SUPER_PDR2_RPM ) return Cec_SuperRpm(pWorker, 0, 100000, 0);
-    if ( Engine == SUPER_PDR2_TEMPORAL || Engine == SUPER_GLA_TEMPORAL )
-        return Cec_SuperTemporalSolve( pWorker );
-    if ( Engine == SUPER_BMC3_CADICAL_GLUCOSE )
-        return Cec_SuperBmcRace( pWorker );
     if ( Engine == SUPER_SYN2_SCORR || Engine == SUPER_RETIME_SCORR )
         return Cec_SuperSyn2Corr( pWorker );
-    if ( Gia_ManPoNum(pGia) > 1 && (Engine == SUPER_FLA || Engine == SUPER_INT || Engine == SUPER_INT_OLD ||
-         Engine == SUPER_GLA || Engine == SUPER_GLA_PDR ||
-         Engine == SUPER_GLA_PDR_ORIGINAL || Engine == SUPER_PDR_T_OR) )
+    if ( Gia_ManPoNum(pGia) > 1 && (Engine == SUPER_FLA || Engine == SUPER_GLA_PDR2 || Engine == SUPER_INT) )
     {
         pNew = Cec_SuperMergeOutputs( pGia );
         Gia_ManStop( pGia );
@@ -2922,47 +3435,118 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
         Result = Cec_SuperConstant( pGia );
         if ( Result != -1 ) { pWorker->pSolvedBy = "trivial"; return Result; }
     }
+    if ( Engine == SUPER_INT )
+    {
+        Imc_Par_t Pars;
+        Imc_ManSetDefaultParams( &Pars );
+        Pars.fCheckInvariant = 1;
+        Pars.nTimeOut = pWorker->Seconds;
+        Pars.fSilent = !pWorker->pMan->pPars->fVerbose;
+        if ( pWorker->Generation && !pWorker->pMan->pPars->iEngine )
+        {
+            Pars.fUseMiniSat = 1;
+            if ( pWorker->pMan->pPars->fVerbose )
+                Abc_Print( 1, "super_prove: int uses a retained forward MiniSat search on the reduction\n" );
+        }
+        return Imc_ManPerform2WithStop( pGia, &Pars, pWorker->Deadline,
+            ABC_HAS_THREAD_LOCAL ? Cec_SuperStop : NULL, pWorker );
+    }
     if ( Engine == SUPER_PDR2 || Engine == SUPER_PDR2_T || Engine == SUPER_PDR2_SIM )
     {
+        Gia_Man_t * pInput = pWorker->pMan->pInitial;
         Pdr2_Par_t Pars;
         Pdr2_ManSetDefaultParams( &Pars );
+        Pars.iSchedule = PDR2_SCHED_AMPDR_CHECKED;
+        Pars.pOptions = pWorker->pPdr2Options;
         Pars.nTimeOut = pWorker->Seconds;
         Pars.fSilent = 1;
         Pars.pFuncStop = Cec_SuperStopId;
         Pars.fVerifyComplete = 1;
-        if ( !pWorker->pMan->pPars->iEngine )
+        Pars.timePolicyStop = pWorker->Deadline;
+        Pars.nRandomSeed = (int)((37u * (unsigned)pWorker->Generation +
+            (Engine == SUPER_PDR2_T ? 17u : Engine == SUPER_PDR2_SIM ? 71u : 0u)) % 1000u);
+        Pars.nBmcTime = Pars.nAbsRuns = 0;
+        if ( Engine == SUPER_PDR2 && Gia_ManPoNum(pInput) == 1 && Gia_ManRegNum(pInput) >= 512 &&
+             Gia_ManRegNum(pInput) <= 4096 && Gia_ManRegNum(pInput) <= Gia_ManPiNum(pInput) &&
+             Gia_ManAndNum(pInput) <= 16 * Gia_ManRegNum(pInput) )
         {
-            Pars.nRandomSeed = (int)(37u * (unsigned)pWorker->Generation % 1000u);
-            Pars.nBmcTime = 0;
-            if ( Engine == SUPER_PDR2 ) Pars.nAbsRuns = 0;
+            // Prefer decisions on inputs in compact, input-rich transition relations.
+            Pars.nInputPolicy = 2;
+            Pars.fWarmStart = Pars.fSparseLift = 1;
+            Pars.nMicFailLimit = 2;
+            Pars.nRandomSeed++;
+        }
+        else if ( Engine == SUPER_PDR2 && Gia_ManPoNum(pGia) == 1 && Gia_ManAndNum(pGia) < 500000 )
+        {
+            Pars.iSchedule = PDR2_SCHED_AMPDR;
+            Pars.pOptions = NULL;
+            Pars.nPreludeTimeMax = pWorker->fQuickPdr ? 90 : 0;
+            if ( pWorker->pMan->pPars->fVerbose )
+                Abc_Print( 1, "super_prove: engine=%s using &pdr on the current GIA\n", Cec_ManSuperEngineName(Engine) );
+            return Pdr2_ManSolveGia( pGia, &Pars );
         }
         if ( Engine == SUPER_PDR2_T )
         {
             Pars.fUseAbs = 1;
-            Pars.fBlockInduct ^= 1;
+            Pars.fBlockInduct = 1;
         }
         if ( Engine == SUPER_PDR2_SIM )
         {
             // A complementary search uses simulation weakening and relative induction.
-            Pars.nBmcTime = 0;
-            Pars.nAbsRuns = 0;
             Pars.nLiftSim = 2;
             Pars.nMicMode = 1;
             Pars.fBlockInduct = 1;
         }
         pAig = Gia_ManToAigSimple( pGia );
-        Result = Pdr2_ManSolve( pAig, &Pars );
+        if ( ABC_HAS_THREAD_LOCAL && Gia_ManAndNum(pGia) >= 500000 )
+        {
+            const char * pKeys[] = { "PDR2_COMPACT", "PDR2_LAZYCNF" };
+            const char * pValues[] = { "1", "1" };
+            Gip_Options_t Options;
+            abctime Deadline = pWorker->Deadline, Now = Abc_Clock(), Reserve = 0;
+            memset( &Options, 0, sizeof(Options) );
+            Options.nOptions = 2;
+            Options.pKeys = pKeys;
+            Options.pValues = pValues;
+            // Large persistent runs need time to release their frame solvers before the command deadline.
+            if ( pWorker->fPersistent && Deadline > Now )
+            {
+                abctime MaxReserve = (Gia_ManAndNum(pGia) >= 1000000 ? 40 : 10) * (abctime)CLOCKS_PER_SEC;
+                Reserve = (Deadline - Now) / 16;
+                if ( Reserve > MaxReserve ) Reserve = MaxReserve;
+                Pars.timePolicyStop = pWorker->Deadline = Deadline - Reserve;
+                Pars.nTimeOut = Abc_MaxInt(1, (int)((pWorker->Deadline - Now + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC));
+            }
+            if ( pWorker->pMan->pPars->fVerbose )
+                Abc_Print( 1, "super_prove: engine=%s uses lazy PDR frame CNF, cleanup reserve=%.3f sec\n",
+                    Cec_ManSuperEngineName(Engine), (double)Reserve / CLOCKS_PER_SEC );
+            Gip_OptionsPush( &Options );
+            Result = Pdr2_ManSolve( pAig, &Pars );
+            Gip_OptionsPop( &Options );
+            pWorker->Deadline = Deadline;
+        }
+        else
+            Result = Pdr2_ManSolve( pAig, &Pars );
         pGia->pCexSeq = pAig->pSeqModel; pAig->pSeqModel = NULL;
         Aig_ManStop( pAig );
     }
-    else if ( Engine == SUPER_PDR || Engine == SUPER_PDR_T || Engine == SUPER_PDR_T_OR )
+    else if ( Engine == SUPER_PDR_CLASSIC )
     {
         Pdr_Par_t Pars;
+        if ( !pWorker->fRaw && Gia_ManPoNum(pGia) > 1 )
+        {
+            // Run one correspondence pass, then keep the remaining slice for concrete PDR.
+            pWorker->fRaw = 1;
+            Result = Cec_SuperCorrProbe( pWorker, 1 );
+            pWorker->fRaw = 0;
+            Cec_SuperLaneWinner( pWorker, Engine, Result );
+            if ( Result >= 0 || Cec_SuperStop(pWorker) ) return Result;
+            pWorker->pSolvedBy = Cec_ManSuperEngineName( Engine );
+        }
         Pdr_ManSetDefaultParams( &Pars );
-        Pars.nTimeOut = pWorker->Seconds;
+        Pars.nTimeOut = Abc_MaxInt( 1, (int)((pWorker->Deadline - Abc_Clock() +
+            CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC) );
         Pars.fSilent = 1;
-        Pars.fUseAbs = Engine != SUPER_PDR;
-        Pars.fTsimStop = 1;
         Pars.pFuncStop = Cec_SuperStopId;
         pAig = Gia_ManToAigSimple( pGia );
         Result = Pdr_ManSolve( pAig, &Pars );
@@ -2972,40 +3556,35 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
     else if ( Engine == SUPER_BMC3_CADICAL )
     {
         Bmc_GiaPar_t Pars;
-        Bmc_Shared_t Shared = { Cec_SuperBmcFrames, pWorker->pMan };
         Bmc_GiaSetDefaultParams( &Pars );
+        Pars.nLutSize = 5;
+        Pars.nFramesJump = 6;
+        Pars.pShared = fShare ? &Shared : NULL;
+        Pars.fTernaryPrefix = Pars.fWindowProof = 1;
         Pars.nTimeOut = pWorker->Seconds;
         Pars.nMemoryLimit = pWorker->pMan->pPars->nBmcMemory;
         Pars.TimeToStop = pWorker->Deadline;
         Pars.fSilent = 1;
         Pars.pFuncStop = Cec_SuperStop;
         Pars.pStopData = pWorker;
-        if ( pWorker->pMan->pPars->iEngine == SUPER_BMC3_CADICAL_GLUCOSE ) Pars.pShared = &Shared;
         Result = Bmc_GiaPerform( pGia, &Pars );
         if ( pWorker->pMan->pPars->fVerbose )
-            Abc_Print( 1, "super_prove: bmc3-cadical safe=%d shared=%d queries=%d "
+            Abc_Print( 1, "super_prove: bmc3-jump safe=%d queries=%d "
                 "memory_stop=%d estimated_peak=%.1f MiB\n",
-                Pars.nFramesDone, Pars.nFramesShared, Pars.nQueries, Pars.fMemoryLimit, Pars.MemoryPeakMB );
+                Pars.nFramesDone, Pars.nQueries, Pars.fMemoryLimit, Pars.MemoryPeakMB );
     }
-    else if ( Engine == SUPER_BMC3_CLASSIC || Engine == SUPER_BMC3_GLUCOSE )
+    else if ( Engine == SUPER_BMCG_CADICAL )
     {
-        Saig_ParBmc_t Pars;
-        Bmc_Shared_t Shared = { Cec_SuperBmcFrames, pWorker->pMan };
-        Bmc_Stats_t Stats;
-        Saig_ParBmcSetDefaultParams( &Pars );
+        Bmc_AndPar_t Pars;
+        memset( &Pars, 0, sizeof(Pars) );
+        Pars.nProcs = Pars.nFramesAdd = 1;
+        Pars.pShared = fShare ? &Shared : NULL;
         Pars.nTimeOut = pWorker->Seconds;
-        Pars.fSilent = 1;
-        Pars.fUseGlucose = Engine == SUPER_BMC3_GLUCOSE;
-        Pars.pFuncStop = Cec_SuperStopId;
-        pAig = Gia_ManToAigSimple( pGia );
-        Result = Saig_ManBmcScalablePortfolio( pAig, &Pars, pWorker->pMan->pPars->nBmcMemory,
-            pWorker->pMan->pPars->iEngine == SUPER_BMC3_CADICAL_GLUCOSE ? &Shared : NULL, &Stats );
+        Pars.fNotVerbose = 1;
+        Result = Bmcg_ManPerformPortfolio( pGia, &Pars, pWorker->pMan->pPars->nBmcMemory,
+            Cec_SuperStop, pWorker );
         if ( pWorker->pMan->pPars->fVerbose )
-            Abc_Print( 1, "super_prove: %s safe=%d shared=%d memory_stop=%d estimated_peak=%.1f MiB\n",
-                Cec_ManSuperEngineName(Engine), Pars.iFrame + 1, Stats.nFramesShared,
-                Stats.fMemoryLimit, Stats.MemoryPeakMB );
-        pGia->pCexSeq = pAig->pSeqModel; pAig->pSeqModel = NULL;
-        Aig_ManStop( pAig );
+            Abc_Print( 1, "super_prove: bmcg-cadical last frame=%d\n", Pars.iFrame );
     }
     else if ( Engine == SUPER_RAR )
     {
@@ -3025,36 +3604,43 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
             Abc_Print( 1, "super_prove: rarity seed=%d model=%d\n", pWorker->RarSeed, pWorker->Generation );
         Result = Cec_SuperRarity( pWorker );
     }
-    else if ( Engine == SUPER_SIM4 )
-    {
-        Ssw_ParSim4_t Pars;
-        Ssw_Sim4SetDefaultParams( &Pars );
-        Pars.nTimeOut = pWorker->Seconds;
-        Pars.TimeToStop = pWorker->Deadline;
-        Pars.nMemoryLimit = 2048;
-        Pars.fSilent = 1;
-        Pars.pFuncStop = Cec_SuperStop;
-        Pars.pStopData = pWorker;
-        Result = Ssw_Sim4Perform( pGia, &Pars );
-        if ( Result != 0 ) Result = -1;
-    }
     else if ( Engine == SUPER_KIND )
     {
         Cec_ParKind_t Pars;
+        abctime Start = Abc_Clock();
         Cec_ManKindSetDefaultParams( &Pars );
         Pars.nTimeOutMs = 1000 * pWorker->Seconds;
         Pars.TimeToStop = pWorker->Deadline;
         Pars.nAndMax = 0;
         Pars.nFramesMax = 8;
         Pars.nConfLimit = 0;
+        Pars.fUseCadical = pWorker->Generation > 0 && Gia_ManPoNum(pGia) > 1;
         Pars.pFuncStop = Cec_SuperStopId;
         Result = Cec_GiaKind( pGia, &Pars );
+        if ( Result < 0 && !pWorker->Generation && !pWorker->pMan->pPars->iEngine &&
+             pWorker->pMan->nWorkers >= 4 && pWorker->Seconds == 2 && Gia_ManPoNum(pGia) == 1 &&
+             Pars.nQueries == 8 && Abc_Clock() - Start < CLOCKS_PER_SEC / 4 && !Cec_SuperStop(pWorker) )
+        {
+            abctime Limit = Start + (abctime)6 * CLOCKS_PER_SEC;
+            if ( Limit > pWorker->pMan->Deadline ) Limit = pWorker->pMan->Deadline;
+            if ( Limit > pWorker->Deadline )
+            {
+                pWorker->Deadline = Pars.TimeToStop = Limit;
+                pWorker->Seconds = 1 + (int)((Limit - Start - 1) / CLOCKS_PER_SEC);
+                Pars.nTimeOutMs = 6000;
+                Pars.nFramesMax = 24;
+                if ( pWorker->pMan->pPars->fVerbose )
+                    Abc_Print( 1, "super_prove: kind extending to depth 24 after eight quick step queries\n" );
+                Result = Cec_GiaKind( pGia, &Pars );
+            }
+        }
     }
     else if ( Engine == SUPER_FLA )
     {
         Fla_Par_t Pars;
         if ( Gia_ManPoNum(pGia) != 1 ) return -1;
         Fla_ManSetDefaultParams( &Pars );
+        Pars.fUseAmpdr = 1;
         Pars.nTimeOut = pWorker->Seconds;
         Pars.fUseThread = 0;
         Pars.fSilent = 1;
@@ -3063,40 +3649,7 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
         Pars.pStopData = pWorker;
         Result = Gia_ManPerformFla( pGia, &Pars );
     }
-    else if ( Engine == SUPER_ABS )
-    {
-        Abs2_Par_t Pars;
-        Abs2_SetDefaultParams( &Pars );
-        Pars.nTimeOut = pWorker->Seconds;
-        Pars.pFuncStop = Cec_SuperStop;
-        Pars.pStopData = pWorker;
-        Result = Abs2_ManPerform( pGia, &Pars );
-        // This is a bounded abstraction experiment, never a safety proof.
-        if ( Result != 0 ) Result = -1;
-    }
-    else if ( Engine == SUPER_INT )
-    {
-        Imc_Par_t Pars;
-        Imc_ManSetDefaultParams( &Pars );
-        Pars.nTimeOut = pWorker->Seconds;
-        Result = Imc_ManPerformWithStop( pGia, &Pars, Cec_SuperStop, pWorker );
-    }
-    else if ( Engine == SUPER_INT_OLD )
-    {
-        Inter_ManParams_t Pars;
-        int Frame;
-        if ( !Gia_ManPiNum(pGia) ) return -1;
-        Inter_ManSetDefaultParams( &Pars );
-        Pars.nSecLimit = pWorker->Seconds;
-        Pars.TimeToStop = pWorker->Deadline;
-        Pars.pFuncStop = Cec_SuperStopId;
-        pAig = Gia_ManToAigSimple( pGia );
-        Result = Inter_ManPerformInterpolation( pAig, &Pars, &Frame );
-        pGia->pCexSeq = pAig->pSeqModel; pAig->pSeqModel = NULL;
-        Aig_ManStop( pAig );
-        if ( Result == 0 && !pGia->pCexSeq ) Result = -1;
-    }
-    else if ( Engine == SUPER_GLA || Engine == SUPER_GLA_PDR || Engine == SUPER_GLA_PDR_ORIGINAL )
+    else if ( Engine == SUPER_GLA_PDR2 )
     {
         Abs_Par_t Pars;
         if ( Gia_ManPoNum(pGia) != 1 || !Gia_ManPiNum(pGia) ) return -1;
@@ -3108,7 +3661,7 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
         // The callback runs on this worker and creates no helper threads.
         Pars.fCallProver = 0;
         Pars.pFuncStop = Cec_SuperStopId;
-        Pars.pFuncProve = Engine != SUPER_GLA ? Cec_SuperGlaProve : NULL;
+        Pars.pFuncProve = Cec_SuperGlaProve;
         Pars.pProveData = pWorker;
         Vec_IntFreeP( &pWorker->vGlaClasses );
         pWorker->fGlaSat = 0;
@@ -3133,7 +3686,7 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
         }
         Aig_ManStop( pAig );
     }
-    else if ( Engine == SUPER_SCNEW || Engine == SUPER_SCORR3 || Engine == SUPER_SCORR4 )
+    else if ( Engine == SUPER_SCNEW || Engine == SUPER_SCORR4 )
     {
         Cec_ParCor_t Pars;
         Cec_ManCorSetDefaultParams( &Pars );
@@ -3143,26 +3696,18 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
         Pars.pFunc = (void *)Cec_SuperStop;
         Pars.pData = pWorker;
         pNew = Engine == SUPER_SCNEW ? Cec_ManLSCorrespondence(pGia, &Pars) :
-            Engine == SUPER_SCORR3 ? Cec_ManLSCorrespondence3(pGia, &Pars)
-                                    : Cec_ManLSCorrespondence4(pGia, &Pars, 4, 0);
+            Cec_ManLSCorrespondence4(pGia, &Pars, 4, 0);
     }
-    else if ( Engine == SUPER_DRWSAT )
-        pNew = Drw_ManRwsatWithStop( pGia, 0, 0, Cec_SuperStop, pWorker );
     if ( pNew )
     {
-        // Correspondence can export duplicate ANDs. DRWSAT already hashes
-        // its result, so it needs no second normalization here.
-        if ( Engine != SUPER_DRWSAT )
-        {
-            pNorm = Gia_ManDupNormalize( pNew, 1 );
-            Gia_ManStop( pNew );
-            pNew = pNorm;
-        }
+        pNorm = Gia_ManDupNormalize( pNew, 1 );
+        Gia_ManStop( pNew );
+        pNew = pNorm;
         Gia_ManStop( pGia );
         pGia = pNew; Cec_SuperSetGia( pWorker, pGia );
         Result = Cec_SuperConstant( pGia );
         if ( Result != -1 ) return Result;
-        if ( Engine != SUPER_DRWSAT && !pWorker->fRaw &&
+        if ( !pWorker->fRaw &&
              pWorker->pMan->pPars->fRewrite && !Cec_SuperStop(pWorker) )
         {
             pNew = Drw_ManRwsatWithStop( pGia, 0, 0, Cec_SuperStop, pWorker );
@@ -3194,128 +3739,51 @@ static int Cec_SuperSolve( Cec_SuperWorker_t * pWorker )
 ***********************************************************************/
 static void Cec_SuperSchedule( Cec_SuperMan_t * p )
 {
-    static const int Engines[] = { SUPER_KIND, SUPER_GLA_PDR, SUPER_PDR2_T_QUICK,
-        SUPER_RAR, SUPER_BMC3_GLUCOSE, SUPER_PDR2_QUICK,
-        SUPER_SCORR4, SUPER_SYN2_SCORR, SUPER_BMC3_CADICAL, SUPER_SIM4, SUPER_PDR_T_SCORR,
-        SUPER_GLA_PDR_ORIGINAL,
-        SUPER_INT_OLD, SUPER_FLA, SUPER_SCORR, SUPER_PDR_T, SUPER_SCORR3, SUPER_PDR, SUPER_BMC3_CLASSIC };
-    int i, Engine, fSmall = Gia_ManAndNum(p->pInitial) < 10000;
-    int fMulti = Gia_ManPoNum(p->pInitial) > 1;
-    int fTemporal = Gia_ManPoNum(p->pInitial) == 1 && Gia_ManRegNum(p->pInitial) <= 256 &&
-        Gia_ManAndNum(p->pInitial) < 100000 && p->pPars->nProcs >= 4;
-    p->fRpmEarly = !p->fEarlyAbs && !fMulti && p->pPars->nProcs >= 6 &&
-        Gia_ManRegNum(p->pInitial) <= 1024 && Gia_ManAndNum(p->pInitial) < 30000 &&
-        Gia_ManPiNum(p->pInitial) > Gia_ManRegNum(p->pInitial);
-    int fPhaseEarly = fTemporal && !fMulti && Gia_ManPiNum(p->pInitial) <= Gia_ManRegNum(p->pInitial) &&
-        Gia_ManAndNum(p->pInitial) < 10000;
+    int nRegs = Gia_ManRegNum(p->pInitial), nAnds = Gia_ManAndNum(p->pInitial);
+    int nPis = Gia_ManPiNum(p->pInitial), fMulti = Gia_ManPoNum(p->pInitial) > 1;
+    int fPhase = !fMulti && nRegs <= 256 && nAnds < 10000 && nPis <= nRegs;
+    int fRetime = fMulti && nRegs >= 512 && nRegs <= 10000 && nAnds >= 10000 && nAnds <= 100000;
     p->Head = p->Tail = 0;
     if ( p->pPars->iEngine )
-        p->Queue[p->Tail++] = p->pPars->iEngine;
-    else
     {
-        if ( p->pWlc && p->pWlc->nObjs[WLC_OBJ_ARI_MULTI] )
-            p->Queue[p->Tail++] = SUPER_UFAR;
-        if ( p->fComb )
-        {
-            p->Queue[p->Tail++] = SUPER_COMB;
-            return;
-        }
-        for ( i = 0; i < (int)(sizeof(Engines) / sizeof(int)); i++ )
-        {
-            if ( i == 6 && p->fRpmEarly ) p->Queue[p->Tail++] = SUPER_PDR_T_SCORR;
-            Engine = Engines[i];
-            // Keep both persistent concrete searches in the opening six tasks.
-            if ( fSmall )
-            {
-                if ( Engine == SUPER_KIND ) Engine = SUPER_PDR2_QUICK;
-                else if ( Engine == SUPER_PDR2_QUICK ) Engine = SUPER_KIND;
-            }
-            if ( !p->fEarlyAbs )
-            {
-                if ( Engine == SUPER_PDR2_T_QUICK ) Engine = SUPER_PDR_T_SCORR;
-                else if ( Engine == SUPER_PDR_T_SCORR ) Engine = SUPER_PDR2_T_QUICK;
-            }
-            if ( fMulti )
-            {
-                if ( Engine == SUPER_GLA_PDR ) Engine = SUPER_SCORR4;
-                else if ( Engine == SUPER_SCORR4 ) Engine = SUPER_GLA_PDR;
-            }
-            if ( fPhaseEarly && Engine == SUPER_GLA_PDR ) Engine = SUPER_PHASE_SCORR;
-            if ( Gia_ManRegNum(p->pInitial) > 512 )
-            {
-                if ( Engine == SUPER_SIM4 ) Engine = SUPER_BMC3_CADICAL;
-                else if ( Engine == SUPER_BMC3_CADICAL ) Engine = SUPER_SIM4;
-            }
-            // Retiming exposes register invariants in larger multi-output cones.
-            if ( Engine == SUPER_SYN2_SCORR && fMulti &&
-                 Gia_ManRegNum(p->pInitial) >= 512 && Gia_ManRegNum(p->pInitial) <= 10000 &&
-                 Gia_ManAndNum(p->pInitial) >= 10000 && Gia_ManAndNum(p->pInitial) <= 100000 )
-                Engine = SUPER_RETIME_SCORR;
-            // Complement the persistent PDR2 model with a reachable-state prefix.
-            if ( Engine == SUPER_INT_OLD && !fMulti && p->pPars->nProcs >= 4 &&
-                 Gia_ManRegNum(p->pInitial) >= 4096 && Gia_ManRegNum(p->pInitial) <= 8192 &&
-                 Gia_ManAndNum(p->pInitial) >= 100000 && Gia_ManAndNum(p->pInitial) <= 250000 ) Engine = SUPER_INT_SYN2;
-            if ( Engine == SUPER_GLA_PDR_ORIGINAL && fTemporal ) Engine = SUPER_GLA_TEMPORAL;
-            if ( Engine == SUPER_PDR_T_SCORR && p->fRpmEarly ) Engine = SUPER_PDR2_RPM;
+        Cec_SuperEnqueue( p, p->pPars->iEngine, 0 );
+        return;
+    }
+    if ( p->pWlc && p->pWlc->nObjs[WLC_OBJ_ARI_MULTI] ) Cec_SuperEnqueue( p, SUPER_UFAR, 0 );
+    if ( p->fComb ) { Cec_SuperEnqueue( p, SUPER_COMB, 0 ); return; }
+    p->fLongCorrRetry = fMulti && nRegs <= 128 && nAnds >= 100000 && nPis >= 32 * nRegs;
+    p->fRpmEarly = !p->fEarlyAbs && !fMulti && nRegs <= 1024 && nAnds < 30000 && nPis > nRegs;
+    if ( p->fRpmEarly )
+    {
 #ifdef ABC_USE_CUDD
-            if ( Engine == SUPER_PDR2_RPM && Gia_ManRegNum(p->pInitial) >= 32 &&
-                 Gia_ManRegNum(p->pInitial) <= 128 && Gia_ManAndNum(p->pInitial) >= 1000 &&
-                 Gia_ManAndNum(p->pInitial) < 10000 )
-                Engine = SUPER_BDD_SIMPLIFY;
+        if ( nRegs >= 32 && nRegs <= 128 && nAnds >= 1000 && nAnds < 10000 )
+            Cec_SuperEnqueue( p, SUPER_BDD_SIMPLIFY, 0 );
+        else
 #endif
-            p->Queue[p->Tail++] = Engine;
-            if ( i == 9 )
-            {
-                if ( fTemporal ) p->Queue[p->Tail++] = SUPER_PDR2_TEMPORAL;
-                if ( p->pPars->nProcs >= 4 && Gia_ManRegNum(p->pInitial) <= 10000 &&
-                     Gia_ManObjNum(p->pInitial) <= 250000 )
-                    p->Queue[p->Tail++] = fPhaseEarly ? SUPER_GLA_PDR : SUPER_PHASE_SCORR;
-                if ( !fMulti && p->pPars->nProcs >= 4 &&
-                     Gia_ManRegNum(p->pInitial) <= 512 && Gia_ManObjNum(p->pInitial) <= 30000 )
-                    p->Queue[p->Tail++] = SUPER_PDR2_STARTUP;
-            }
-        }
+            Cec_SuperEnqueue( p, SUPER_PDR2_RPM, 0 );
     }
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Queues a deferred or longer attempt without duplicate entries.]
-
-  Description [The caller holds the scheduling mutex.]
-
-  SideEffects [May compact the pending queue.]
-
-  SeeAlso     [Cec_SuperWorker]
-
-***********************************************************************/
-static void Cec_SuperEnqueue( Cec_SuperMan_t * p, int Engine, int fPriority )
-{
-    int i;
-    for ( i = p->Head; i < p->Tail; i++ )
-        if ( p->Queue[i] == Engine )
-        {
-            if ( fPriority )
-            {
-                memmove( p->Queue + p->Head + 1, p->Queue + p->Head, sizeof(int) * (i - p->Head) );
-                p->Queue[p->Head] = Engine;
-            }
-            return;
-        }
-    if ( p->Tail == SUPER_QUEUE && p->Head )
-    {
-        memmove( p->Queue, p->Queue + p->Head, sizeof(int) * (p->Tail - p->Head) );
-        p->Tail -= p->Head;
-        p->Head = 0;
-    }
-    assert( p->Tail < SUPER_QUEUE );
-    if ( fPriority )
-    {
-        memmove( p->Queue + p->Head + 1, p->Queue + p->Head, sizeof(int) * (p->Tail - p->Head) );
-        p->Queue[p->Head] = Engine;
-        p->Tail++;
-    }
-    else p->Queue[p->Tail++] = Engine;
+    if ( fPhase ) Cec_SuperEnqueue( p, SUPER_PHASE_SCORR, 0 );
+    Cec_SuperEnqueue( p, fMulti ? SUPER_SCORR4 : SUPER_GLA_PDR2, 0 );
+    Cec_SuperEnqueue( p, SUPER_RAR, 0 );
+    Cec_SuperEnqueue( p, SUPER_PDR2_QUICK, 0 );
+    Cec_SuperEnqueue( p, SUPER_BMC3_CADICAL, 0 );
+    p->fEarlyInt = !fMulti && nRegs >= 128 && 4 * (ABC_INT64_T)nPis >= 3 * (ABC_INT64_T)nRegs &&
+        nAnds >= 18 * (ABC_INT64_T)nRegs && nAnds < 500000;
+    if ( p->fEarlyInt ) Cec_SuperEnqueue( p, SUPER_INT, 0 );
+    Cec_SuperEnqueue( p, SUPER_KIND, 0 );
+    Cec_SuperEnqueue( p, p->fEarlyAbs ? SUPER_PDR2_T_QUICK : SUPER_PDR2_SCORR, 0 );
+    Cec_SuperEnqueue( p, fMulti ? SUPER_GLA_PDR2 : SUPER_SCORR4, 0 );
+    if ( p->fEarlyAbs && Gia_ManObjNum(p->pInitial) <= 100000 )
+        Cec_SuperEnqueue( p, SUPER_SYN2_SCORR, 0 );
+    Cec_SuperEnqueue( p, SUPER_BMCG_CADICAL, 0 );
+    if ( fRetime ) Cec_SuperEnqueue( p, SUPER_RETIME_SCORR, 0 );
+    if ( Gia_ManObjNum(p->pInitial) <= 100000 ) Cec_SuperEnqueue( p, SUPER_SYN2_SCORR, 0 );
+    Cec_SuperEnqueue( p, p->fEarlyAbs ? SUPER_PDR2_SCORR : SUPER_PDR2_T_QUICK, 0 );
+    if ( nRegs <= 10000 && Gia_ManObjNum(p->pInitial) <= 250000 ) Cec_SuperEnqueue( p, SUPER_PHASE_SCORR, 0 );
+    Cec_SuperEnqueue( p, SUPER_PDR2_SIM, 0 );
+    if ( fMulti && nAnds < 250000 && !p->fLongCorrRetry ) Cec_SuperEnqueue( p, SUPER_PDR_CLASSIC, 0 );
+    Cec_SuperEnqueue( p, SUPER_FLA, 0 );
+    Cec_SuperEnqueue( p, SUPER_INT, 0 );
 }
 
 /**Function*************************************************************
@@ -3339,8 +3807,15 @@ static int Cec_SuperNext( Cec_SuperWorker_t * pWorker )
         int Position = p->Head;
         if ( p->StartupState != 2 )
             for ( ; Position < p->Tail; Position++ )
-                if ( p->Queue[Position] == SUPER_RAR || p->Queue[Position] == SUPER_BMC3_GLUCOSE ||
-                     p->Queue[Position] == SUPER_UFAR ) break;
+            {
+                int Engine = p->Queue[Position], nObjs = Gia_ManObjNum(p->pInitial);
+                if ( Engine == SUPER_RAR || Engine == SUPER_UFAR ||
+                     (Engine == SUPER_BMC3_CADICAL &&
+                      (p->fEarlyAbs || Gia_ManRegNum(p->pInitial) < 1024 || nObjs > 1000000)) ||
+                     (Engine == SUPER_BDD_SIMPLIFY && p->pPars->fRewrite) ||
+                     ((Engine == SUPER_PDR2_QUICK || Engine == SUPER_PDR2_T_QUICK) &&
+                      p->fEarlyAbs && nObjs <= 1000000) ) break;
+            }
         if ( Position < p->Tail )
         {
             abctime Now = Abc_Clock(), Budget;
@@ -3349,37 +3824,14 @@ static int Cec_SuperNext( Cec_SuperWorker_t * pWorker )
             memmove( p->Queue + p->Head + 1, p->Queue + p->Head, sizeof(int) * (Position - p->Head) );
             p->Queue[p->Head] = Engine;
             pWorker->Engine = p->Queue[p->Head++];
-            if ( !p->pPars->iEngine && pWorker->Engine == SUPER_GLA_TEMPORAL && p->nWorkers < 4 )
-                pWorker->Engine = SUPER_GLA_PDR_ORIGINAL;
-            if ( !p->pPars->iEngine &&
-                 (pWorker->Engine == SUPER_PDR2_RPM || pWorker->Engine == SUPER_BDD_SIMPLIFY) && p->nWorkers < 6 )
-                pWorker->Engine = SUPER_PDR_T_SCORR;
-            fOriginal = pWorker->Engine == SUPER_BDD_SIMPLIFY ||
-                pWorker->Engine == SUPER_PDR2_STARTUP || pWorker->Engine == SUPER_INT_SYN2 ||
-                pWorker->Engine == SUPER_PHASE_SCORR ||
-                pWorker->Engine == SUPER_PDR2_RPM ||
-                pWorker->Engine == SUPER_GLA_PDR_ORIGINAL || pWorker->Engine == SUPER_BMC3_GLUCOSE ||
-                pWorker->Engine == SUPER_UFAR || pWorker->Engine == SUPER_INT_OLD ||
-                pWorker->Engine == SUPER_PDR2_QUICK || pWorker->Engine == SUPER_PDR2_T_QUICK ||
-                pWorker->Engine == SUPER_PDR2_SIM_QUICK || pWorker->Engine == SUPER_PDR2_TEMPORAL ||
-                pWorker->Engine == SUPER_GLA_TEMPORAL ||
-                pWorker->Engine == SUPER_BMC3_CADICAL || pWorker->Engine == SUPER_BMC3_CADICAL_GLUCOSE ||
-                pWorker->Engine == SUPER_RAR || pWorker->Engine == SUPER_RAR_SCNEW ||
-                (pWorker->Engine == SUPER_PDR_T_SCORR && (p->pPars->iEngine || !p->fEarlyAbs)) ||
-                pWorker->Engine == SUPER_SIM4 || pWorker->Engine == SUPER_SYN2_SCORR ||
-                pWorker->Engine == SUPER_RETIME_SCORR;
-            if ( !p->pPars->iEngine )
-            {
-                // Reserve a bounded complementary search for the available graph size.
-                if ( pWorker->Engine == SUPER_BMC3_CADICAL &&
-                     (p->nWorkers < 4 || Gia_ManRegNum(p->pInitial) > 2048) ) continue;
-                if ( pWorker->Engine == SUPER_SIM4 && p->nWorkers < 4 ) continue;
-                if ( pWorker->Engine == SUPER_INT_SYN2 && p->nWorkers < 4 ) continue;
-                if ( pWorker->Engine == SUPER_PHASE_SCORR && p->nWorkers < 4 ) continue;
-                if ( pWorker->Engine == SUPER_PDR2_STARTUP && p->nWorkers < 4 ) continue;
-                if ( pWorker->Engine == SUPER_PDR2_TEMPORAL && p->nWorkers < 4 ) continue;
-                if ( pWorker->Engine == SUPER_SYN2_SCORR && Gia_ManObjNum(p->pInitial) > 100000 ) continue;
-            }
+            if ( Engine == SUPER_INT && !p->pPars->iEngine && !p->nIntSecondsLeft ) continue;
+            fOriginal = Engine == SUPER_RAR || Engine == SUPER_BMC3_CADICAL || Engine == SUPER_BDD_SIMPLIFY ||
+                Engine == SUPER_PHASE_SCORR || Engine == SUPER_PDR2_RPM || Engine == SUPER_UFAR ||
+                Engine == SUPER_PDR_CLASSIC ||
+                Engine == SUPER_PDR2_QUICK || Engine == SUPER_PDR2_T_QUICK ||
+                (Engine == SUPER_PDR2_SCORR && (p->pPars->iEngine || !p->fEarlyAbs)) ||
+                Engine == SUPER_SYN2_SCORR || Engine == SUPER_RETIME_SCORR ||
+                (Engine == SUPER_INT && p->Generation == 0);
             pWorker->Generation = fOriginal ? 0 : p->Generation;
             if ( p->Running[pWorker->Engine] )
             {
@@ -3394,32 +3846,35 @@ static int Cec_SuperNext( Cec_SuperWorker_t * pWorker )
             p->Running[pWorker->Engine] = 1;
             pWorker->fInterrupted = 0;
             pWorker->fMerged = 0;
-            if ( pWorker->Engine == SUPER_RAR || pWorker->Engine == SUPER_RAR_SCNEW )
+            if ( pWorker->Engine == SUPER_RAR )
                 pWorker->RarSeed = (113 + 23 * p->nRarRuns++) % 1000;
-            pWorker->fPersistent = !p->pPars->iEngine &&
-                ((p->fPersistentBmc && pWorker->Engine == SUPER_BMC3_GLUCOSE) ||
-                 (p->fPersistentPdr && pWorker->Engine == SUPER_PDR2_QUICK) ||
-                 (p->fPersistentExtra && ((p->fRpmEarly ?
-                    (pWorker->Engine == SUPER_PDR2_RPM || pWorker->Engine == SUPER_BDD_SIMPLIFY) :
-                    pWorker->Engine == (p->fEarlyAbs ? SUPER_PDR2_T_QUICK : SUPER_PDR_T_SCORR)) ||
-                    pWorker->Engine == SUPER_RAR)));
+            pWorker->fPersistent = Cec_SuperPersistentEngine(p, Engine) &&
+                p->ActivePersistent - p->fPhaseExtended < Abc_MinInt( 4, p->nWorkers - 2 );
             Budget = pWorker->fPersistent || pWorker->Engine == SUPER_COMB ||
                 p->pPars->iEngine ? p->Deadline - Now : (abctime)15 * CLOCKS_PER_SEC;
             if ( !p->pPars->iEngine && !pWorker->fPersistent )
             {
-                if ( pWorker->Engine == SUPER_SCORR4 ) Budget = (abctime)5 * CLOCKS_PER_SEC;
-                if ( pWorker->Engine == SUPER_GLA_PDR || pWorker->Engine == SUPER_GLA_PDR_ORIGINAL )
-                    Budget = (abctime)10 * CLOCKS_PER_SEC;
-                if ( pWorker->Engine == SUPER_INT_OLD ) Budget = (abctime)8 * CLOCKS_PER_SEC;
-                if ( pWorker->Engine == SUPER_KIND ) Budget = (abctime)2 * CLOCKS_PER_SEC;
-                if ( pWorker->Engine == SUPER_UFAR ) Budget = (abctime)30 * CLOCKS_PER_SEC;
-                if ( pWorker->Engine == SUPER_SIM4 )
-                    Budget = (abctime)(Gia_ManRegNum(p->pInitial) > 512 &&
-                        Gia_ManRegNum(p->pInitial) <= 2048 ? 5 : 15) * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_SCORR4 )
+                    Budget = (abctime)(p->fCompactMulti ? 8 : 5) * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_GLA_PDR2 ) Budget = (abctime)10 * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_KIND )
+                    Budget = (abctime)(p->fCompactMulti && pWorker->Generation ? 24 : 2) * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_PDR2_SIM && p->fEarlyAbs && pWorker->Generation && p->pStartup &&
+                     5 * (ABC_INT64_T)Gia_ManAndNum(p->pBest) <= 4 * (ABC_INT64_T)Gia_ManAndNum(p->pStartup) )
+                    Budget = (abctime)45 * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_PDR_CLASSIC ) Budget = (abctime)105 * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_UFAR ) Budget = (abctime)30 * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_INT )
+                {
+                    int Seconds = Abc_MinInt(p->nIntSecondsLeft, pWorker->Generation ? 120 : 60);
+                    Budget = (abctime)Seconds * CLOCKS_PER_SEC;
+                }
                 if ( pWorker->Engine == SUPER_SYN2_SCORR && Gia_ManAndNum(p->pInitial) < 10000 )
                     Budget = (abctime)3 * CLOCKS_PER_SEC;
+                if ( Engine == SUPER_SCORR4 && p->fLongCorrRetry && Retry == 10 && !pWorker->Generation )
+                    Retry = 60;
                 if ( Retry ) Budget = (abctime)Retry * CLOCKS_PER_SEC;
-                if ( p->nWorkers < 4 && pWorker->Engine != SUPER_PDR_T_OR )
+                if ( p->nWorkers < 4 )
                 {
                     abctime Share = (p->Deadline - p->Start) / (p->nWorkers == 1 ? 8 : 4);
                     if ( !Retry && Budget > Share ) Budget = Share;
@@ -3429,8 +3884,10 @@ static int Cec_SuperNext( Cec_SuperWorker_t * pWorker )
             if ( pWorker->Deadline > p->Deadline ) pWorker->Deadline = p->Deadline;
             pWorker->Seconds = (int)((pWorker->Deadline - Now + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC);
             pWorker->Seconds = Abc_MaxInt( 1, pWorker->Seconds );
+            if ( Engine == SUPER_INT && !p->pPars->iEngine )
+                p->nIntSecondsLeft -= pWorker->Seconds;
             // Gia_ManDup writes Value in its source. Keep copies serialized.
-            Cec_SuperSetGia( pWorker, Gia_ManDup(fOriginal ? p->pInitial :
+            Cec_SuperSetGia( pWorker, Cec_SuperCopyPlain(fOriginal ? p->pInitial :
                 pWorker->Engine == SUPER_KIND && pWorker->Generation == 0 ? p->pKind : p->pBest) );
             pWorker->fInitial = fOriginal;
             Abc_CexFreeP( &pWorker->pGia->pCexSeq );
@@ -3466,6 +3923,278 @@ static int Cec_SuperNext( Cec_SuperWorker_t * pWorker )
     return HaveTask;
 }
 
+typedef struct Cec_SuperConeProof_t_
+{
+    Gia_Man_t * pGia, * pHash;
+    Vec_Int_t * vMap, * vRepr, * vFree, * vCost, * vUsed, * vQueued, * vCheck, * vStack;
+    int (*pStop)(void *);
+    void * pData;
+    unsigned nVisits;
+} Cec_SuperConeProof_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Hashes a cone under the candidate register substitutions.]
+
+  Description [Returns the resulting literal or -1 on interruption.]
+
+  SideEffects [Caches literals and justification costs.]
+
+  SeeAlso     [Cec_SuperConeReasons]
+
+***********************************************************************/
+static int Cec_SuperConeValue( Cec_SuperConeProof_t * p, int Lit )
+{
+    int Root = Abc_Lit2Var(Lit), Id, r, Rep, ci, a, b, value, cost, ca, cb;
+    Gia_Obj_t * pObj;
+    Vec_IntPush( p->vStack, Root );
+    while ( Vec_IntSize(p->vStack) )
+    {
+        Id = Vec_IntEntryLast(p->vStack);
+        if ( Vec_IntEntry(p->vMap, Id) >= 0 )
+        {
+            Vec_IntPop(p->vStack);
+            continue;
+        }
+        if ( !(p->nVisits++ & 511) && p->pStop && p->pStop(p->pData) ) return -1;
+        pObj = Gia_ManObj(p->pGia, Id);
+        cost = 0;
+        if ( Gia_ObjIsCi(pObj) )
+        {
+            ci = Gia_ObjCioId(pObj);
+            if ( ci < Gia_ManPiNum(p->pGia) )
+                value = Gia_ManAppendCi(p->pHash);
+            else
+            {
+                r = ci - Gia_ManPiNum(p->pGia);
+                Rep = Vec_IntEntry(p->vRepr, r);
+                cost = Rep != r;
+                value = 0;
+                if ( Rep >= 0 )
+                {
+                    value = Vec_IntEntry(p->vFree, Rep);
+                    if ( value == -1 )
+                    {
+                        value = Gia_ManAppendCi(p->pHash);
+                        Vec_IntWriteEntry( p->vFree, Rep, value );
+                    }
+                }
+            }
+        }
+        else
+        {
+            assert( Gia_ObjIsAnd(pObj) );
+            a = Gia_ObjFaninId0(pObj, Id);
+            b = Gia_ObjFaninId1(pObj, Id);
+            if ( Vec_IntEntry(p->vMap, a) < 0 ) { Vec_IntPush(p->vStack, a); continue; }
+            if ( Vec_IntEntry(p->vMap, b) < 0 ) { Vec_IntPush(p->vStack, b); continue; }
+            ca = Vec_IntEntry(p->vCost,a); cb = Vec_IntEntry(p->vCost,b);
+            a = Vec_IntEntry(p->vMap, a) ^ Gia_ObjFaninC0(pObj);
+            b = Vec_IntEntry(p->vMap, b) ^ Gia_ObjFaninC1(pObj);
+            value = Gia_ManHashAnd( p->pHash, a, b );
+            if ( !a && !b ) cost = Abc_MinInt(ca,cb);
+            else if ( !a || !b ) cost = !a ? ca : cb;
+            else cost = Abc_MinInt(1<<26, ca+cb);
+        }
+        Vec_IntWriteEntry( p->vCost, Id, cost );
+        Vec_IntWriteEntry( p->vMap, Id, value );
+        Vec_IntPop( p->vStack );
+    }
+    return Vec_IntEntry(p->vMap, Root) ^ Abc_LitIsCompl(Lit);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects register assumptions needed to justify a literal.]
+
+  Description [When either input forces an AND to zero, prefers the cheaper
+  justification. Returns zero on interruption.]
+
+  SideEffects [Queues the corresponding next-state checks.]
+
+  SeeAlso     [Cec_SuperConeValue]
+
+***********************************************************************/
+static int Cec_SuperConeReasons( Cec_SuperConeProof_t * p, int lit )
+{
+    int id, r, a, b, va, vb;
+    Gia_Obj_t * obj;
+    Vec_IntPush(p->vStack, Abc_Lit2Var(lit));
+    while ( Vec_IntSize(p->vStack) )
+    {
+        id = Vec_IntPop(p->vStack);
+        if ( !id || Vec_IntEntry(p->vUsed,id) ) continue;
+        if ( !(p->nVisits++ & 511) && p->pStop && p->pStop(p->pData) ) return 0;
+        Vec_IntWriteEntry(p->vUsed,id,1);
+        obj = Gia_ManObj(p->pGia,id);
+        if ( Gia_ObjIsCi(obj) )
+        {
+            r = Gia_ObjCioId(obj) - Gia_ManPiNum(p->pGia);
+            if ( r >= 0 && Vec_IntEntry(p->vRepr,r) != r && !Vec_IntEntry(p->vQueued,r) )
+            {
+                Vec_IntWriteEntry(p->vQueued,r,1);
+                Vec_IntPush(p->vCheck,r);
+            }
+            continue;
+        }
+        a = Gia_ObjFaninId0(obj,id);
+        b = Gia_ObjFaninId1(obj,id);
+        va = Vec_IntEntry(p->vMap,a) ^ Gia_ObjFaninC0(obj);
+        vb = Vec_IntEntry(p->vMap,b) ^ Gia_ObjFaninC1(obj);
+        if ( va == 0 && (vb || Vec_IntEntry(p->vCost,a) <= Vec_IntEntry(p->vCost,b)) )
+            Vec_IntPush(p->vStack,a);
+        else if ( !vb )
+            Vec_IntPush(p->vStack,b);
+        else
+            Vec_IntPushTwo(p->vStack,a,b);
+    }
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Proposes constant and equivalent registers by simulation.]
+
+  Description [The caller must check each assumption used in the proof.
+  Returns NULL on interruption.]
+
+  SideEffects []
+
+  SeeAlso     [Cec_SuperConeValue]
+
+***********************************************************************/
+static Vec_Int_t * Cec_SuperConeCandidates( Gia_Man_t * p, int nFrames, int (*pStop)(void *), void * pData )
+{
+    int i, f, nRegs = Gia_ManRegNum(p), Class;
+    Gia_Obj_t * obj;
+    word seed = ABC_CONST(0x35e19b402a71c58d), value;
+    Vec_Int_t * repr = Vec_IntStartFull(nRegs), * ids = NULL, * first = NULL;
+    Vec_Wrd_t * values = NULL, * state = NULL, * sig = NULL;
+    if ( !nFrames ) return repr;
+    values = Vec_WrdStart(Gia_ManObjNum(p)); state = Vec_WrdStart(nRegs); sig = Vec_WrdStart(nRegs+1);
+    for ( f = 0; f < nFrames; ++f )
+    {
+        if ( pStop && pStop(pData) ) goto cancel;
+        Gia_ManForEachPi( p, obj, i )
+        {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            Vec_WrdWriteEntry( values, Gia_ObjId(p,obj), seed );
+        }
+        Gia_ManForEachRo( p, obj, i )
+            Vec_WrdWriteEntry( values, Gia_ObjId(p,obj), Vec_WrdEntry(state,i) );
+        Gia_ManForEachAnd( p, obj, i )
+        {
+            word a = Vec_WrdEntry(values, Gia_ObjFaninId0(obj,i));
+            word b = Vec_WrdEntry(values, Gia_ObjFaninId1(obj,i));
+            if ( !(i & 2047) && pStop && pStop(pData) ) goto cancel;
+            Vec_WrdWriteEntry( values, i, (Gia_ObjFaninC0(obj) ? ~a : a) & (Gia_ObjFaninC1(obj) ? ~b : b) );
+        }
+        Gia_ManForEachRi( p, obj, i )
+        {
+            word old = Vec_WrdEntry(sig,i+1);
+            value = Vec_WrdEntry(values, Gia_ObjFaninId0p(p,obj));
+            if ( Gia_ObjFaninC0(obj) ) value = ~value;
+            Vec_WrdWriteEntry( state, i, value );
+            Vec_WrdWriteEntry( sig, i+1, ((old << 17) | (old >> 47)) ^ value );
+        }
+    }
+    ids = Hsh_WrdManHashArray(sig,1);
+    first = Vec_IntStartFull(nRegs+1);
+    for ( i = 0; i < nRegs; ++i )
+    {
+        Class = Vec_IntEntry(ids,i+1);
+        if ( Class == 0 ) continue;
+        if ( Vec_IntEntry(first,Class) < 0 ) Vec_IntWriteEntry(first,Class,i);
+        Vec_IntWriteEntry(repr,i,Vec_IntEntry(first,Class));
+    }
+    goto finish;
+cancel:
+    Vec_IntFreeP( &repr );
+finish:
+    Vec_IntFreeP(&ids); Vec_IntFreeP(&first);
+    Vec_WrdFree(values); Vec_WrdFree(state); Vec_WrdFree(sig);
+    return repr;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks a register invariant in the support of the properties.]
+
+  Description [Each assumed constant or equality encountered in a property
+  or transition adds a next-state obligation. A proof requires all outputs
+  to be zero and all retained obligations to hold for arbitrary inputs and
+  free state bits. Every initial state bit is zero. Simulation proposes
+  equalities only. An unsuccessful or interrupted check is inconclusive.]
+
+  SideEffects [Uses private vectors and a temporary combinational AIG.]
+
+***********************************************************************/
+static int Cec_SuperProveRegisterCone( Gia_Man_t * pGia, int nSimFrames, int nPassMax,
+    int (*pStop)(void *), void * pData, int * pnPass, int * pnCheck )
+{
+    Cec_SuperConeProof_t Man, * p = &Man;
+    Gia_Obj_t * pObj;
+    Vec_Int_t * vDrop;
+    int i, k, r, rep, a, b, result = -1, regs = Gia_ManRegNum(pGia);
+    *pnPass = *pnCheck = 0;
+    if ( !regs || !Gia_ManPoNum(pGia) || pGia->nConstrs || pGia->pMuxes ||
+         Gia_ManXorNum(pGia) || Gia_ManBufNum(pGia) || Gia_ManHasChoices(pGia) ||
+         Gia_ManBoxNum(pGia) || !Abs2_ManCheckZeroInit(pGia) || (pStop && pStop(pData)) ) return -1;
+    memset(p, 0, sizeof(*p));
+    p->pGia = pGia; p->pStop = pStop; p->pData = pData;
+    p->vRepr = Cec_SuperConeCandidates(pGia,nSimFrames,pStop,pData);
+    if ( !p->vRepr ) return -1;
+    p->vMap = Vec_IntAlloc(Gia_ManObjNum(pGia));
+    p->vCost = Vec_IntStart(Gia_ManObjNum(pGia)); p->vUsed = Vec_IntAlloc(Gia_ManObjNum(pGia));
+    p->vFree = Vec_IntAlloc(regs); p->vQueued = Vec_IntAlloc(regs);
+    p->vCheck = Vec_IntAlloc(32); p->vStack = Vec_IntAlloc(64);
+    vDrop = Vec_IntAlloc(32);
+    for ( k = 0; k < nPassMax; ++k )
+    {
+        if ( pStop && pStop(pData) ) break;
+        *pnPass = k+1;
+        p->pHash = Gia_ManStart( 1024 );
+        Gia_ManHashAlloc(p->pHash);
+        Vec_IntFill(p->vMap,Gia_ManObjNum(pGia),-1); Vec_IntWriteEntry(p->vMap,0,0);
+        Vec_IntFill(p->vFree,regs,-1); Vec_IntFill(p->vQueued,regs,0);
+        Vec_IntFill(p->vUsed,Gia_ManObjNum(pGia),0);
+        Vec_IntClear(p->vCheck); Vec_IntClear(vDrop);
+        Gia_ManForEachPo( pGia, pObj, i )
+        {
+            if ( Cec_SuperConeValue(p,Gia_ObjFaninLit0p(pGia,pObj)) != 0 ) goto done;
+            if ( !Cec_SuperConeReasons(p,Gia_ObjFaninLit0p(pGia,pObj)) ) goto done;
+        }
+        for ( i = 0; i < Vec_IntSize(p->vCheck); ++i )
+        {
+            r = Vec_IntEntry(p->vCheck,i); rep = Vec_IntEntry(p->vRepr,r);
+            a = Cec_SuperConeValue(p,Gia_ObjFaninLit0p(pGia,Gia_ManRi(pGia,r)));
+            if ( a < 0 ) goto done;
+            b = rep < 0 ? 0 : Cec_SuperConeValue(p,Gia_ObjFaninLit0p(pGia,Gia_ManRi(pGia,rep)));
+            if ( b < 0 ) goto done;
+            if ( a != b ) Vec_IntPush(vDrop,r);
+            else
+            {
+                if ( !Cec_SuperConeReasons(p,Gia_ObjFaninLit0p(pGia,Gia_ManRi(pGia,r))) ) goto done;
+                if ( rep >= 0 && !Cec_SuperConeReasons(p,Gia_ObjFaninLit0p(pGia,Gia_ManRi(pGia,rep))) ) goto done;
+            }
+        }
+        *pnCheck = Vec_IntSize(p->vCheck);
+        if ( !Vec_IntSize(vDrop) )
+        {
+            result = 1;
+            break;
+        }
+        Vec_IntForEachEntry( vDrop, r, i ) Vec_IntWriteEntry(p->vRepr,r,r);
+        Gia_ManStopP(&p->pHash);
+    }
+done:
+    Gia_ManStopP(&p->pHash);
+    Vec_IntFree(p->vMap); Vec_IntFree(p->vRepr); Vec_IntFree(p->vFree);
+    Vec_IntFree(p->vCost); Vec_IntFree(p->vUsed);
+    Vec_IntFree(p->vQueued); Vec_IntFree(p->vCheck); Vec_IntFree(p->vStack); Vec_IntFree(vDrop);
+    return result;
+}
+
 /**Function*************************************************************
 
   Synopsis    [Builds one startup model while independent searches are running.]
@@ -3488,8 +4217,52 @@ static void Cec_SuperStartup( Cec_SuperWorker_t * pWorker )
     const char * pSource = "original";
     pWorker->Deadline = p->Deadline;
     Cec_SuperLock( p );
-    pModel = Gia_ManDup( p->pInitial );
+    pModel = Cec_SuperCopyPlain( p->pInitial );
     Cec_SuperUnlock( p );
+    if ( Gia_ManRegNum(pModel) && Gia_ManObjNum(pModel) <= 100000 )
+    {
+        Bmc_GiaPar_t Pars;
+        int Result;
+        Stage = Abc_Clock();
+        Bmc_GiaSetDefaultParams( &Pars );
+        Pars.nMemoryLimit = p->pPars->nBmcMemory;
+        Pars.TimeToStop = Stage + 15 * (abctime)CLOCKS_PER_SEC / 1000;
+        Pars.pFuncStop = Cec_SuperStop;
+        Pars.pStopData = pWorker;
+        Result = Bmc_GiaTernaryProof( pModel, &Pars );
+        Cec_SuperBmcFrames( p, Pars.nFramesDone );
+        if ( p->pPars->fVerbose )
+            Abc_Print( 1, "super_prove: startup ternary safe=%d closed=%d elapsed=%.6f sec\n",
+                Pars.nFramesDone, Result == 1, (double)(Abc_Clock() - Stage) / CLOCKS_PER_SEC );
+        if ( Result == 1 )
+        {
+            pWorker->pSolvedBy = "ternary";
+            Cec_SuperPublish( pWorker, 1 );
+            Gia_ManStop( pModel );
+            return;
+        }
+    }
+    if ( p->pPars->fRewrite && Gia_ManPoNum(pModel) == 1 && Gia_ManRegNum(pModel) >= 64 &&
+         Gia_ManAndNum(pModel) >= 20000 && Gia_ManAndNum(pModel) <= 250000 && !Cec_SuperStop(pWorker) )
+    {
+        abctime Begin = Abc_Clock(), Deadline = pWorker->Deadline;
+        int Pass, Required, Result, PreviouslyStopped = pWorker->fInterrupted;
+        if ( Deadline - Begin > 12 * (abctime)CLOCKS_PER_SEC / 1000 )
+            pWorker->Deadline = Begin + 12 * (abctime)CLOCKS_PER_SEC / 1000;
+        Result = Cec_SuperProveRegisterCone( pModel, 8, 48, Cec_SuperStop, pWorker, &Pass, &Required );
+        pWorker->Deadline = Deadline;
+        pWorker->fInterrupted = PreviouslyStopped;
+        if ( p->pPars->fVerbose )
+            Abc_Print( 1, "super_prove: register invariant result=%d passes=%d obligations=%d elapsed=%.6f sec\n",
+                Result, Pass, Required, (double)(Abc_Clock()-Begin) / CLOCKS_PER_SEC );
+        if ( Result == 1 )
+        {
+            pWorker->pSolvedBy = "register-invariant";
+            Cec_SuperPublish( pWorker, 1 );
+            Gia_ManStop( pModel );
+            return;
+        }
+    }
     if ( p->pPars->fRewrite && !Cec_SuperStop(pWorker) )
     {
         Stage = Abc_Clock();
@@ -3505,7 +4278,7 @@ static void Cec_SuperStartup( Cec_SuperWorker_t * pWorker )
         else Gia_ManStopP( &pNext );
     }
     // Induction must keep the state removed by the later structural sweep.
-    pKind = Gia_ManDup( pModel );
+    pKind = Cec_SuperCopyPlain( pModel );
     if ( !Cec_SuperStop(pWorker) )
     {
         Stage = Abc_Clock();
@@ -3535,7 +4308,7 @@ static void Cec_SuperStartup( Cec_SuperWorker_t * pWorker )
     Cec_SuperLock( p );
     p->pStartup = pModel;
     Gia_ManStop( p->pBest );
-    p->pBest = Gia_ManDup( pModel );
+    p->pBest = Cec_SuperCopyPlain( pModel );
     Gia_ManStop( p->pKind );
     p->pKind = pKind;
     p->pSource = pSource;
@@ -3543,7 +4316,7 @@ static void Cec_SuperStartup( Cec_SuperWorker_t * pWorker )
     if ( !(p->fEarlyAbs && Gia_ManObjNum(p->pInitial) <= 1000000) )
     {
         assert( p->PrepareState[0] == 0 );
-        p->pPrepared[0] = Gia_ManDup( pModel );
+        p->pPrepared[0] = Cec_SuperCopyPlain( pModel );
         // A completed startup rewrite supplies the final sweep's input directly.
         p->PrepareSteps[0] = fRewriteDone ? (fSweepDone ? 3 : 2) : 0;
         p->PrepareLimit[0] = fRewriteDone && !fSweepDone ? Sweep : 0;
@@ -3562,6 +4335,31 @@ static void Cec_SuperStartup( Cec_SuperWorker_t * pWorker )
 
 /**Function*************************************************************
 
+  Synopsis    [Samples the resident memory of the whole ABC process in MiB.]
+
+  Description [Returns a negative value when a sample is unavailable.]
+
+  SideEffects []
+
+  SeeAlso     [Cec_SuperWorker]
+
+***********************************************************************/
+static double Cec_SuperProcessRssMiB( void )
+{
+#if defined(__linux__)
+    FILE * pFile;
+    unsigned long nResident;
+    long PageSize = sysconf( _SC_PAGESIZE );
+    if ( PageSize <= 0 || (pFile = fopen("/proc/self/statm", "r")) == NULL ) return -1;
+    if ( fscanf(pFile, "%*s %lu", &nResident) != 1 ) nResident = 0;
+    fclose( pFile );
+    if ( nResident ) return (double)nResident * PageSize / (1024 * 1024);
+#endif
+    return -1;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Owns its frame and solver data until cooperative completion.]
 
   Description []
@@ -3576,9 +4374,22 @@ static void * Cec_SuperWorker( void * pArg )
     Cec_SuperWorker_t * pWorker = (Cec_SuperWorker_t *)pArg;
     Cec_SuperMan_t * p = pWorker->pMan;
     Cec_SuperWorker_t * pPreviousWorker = s_pSuperWorker;
-    Abc_Frame_t * pFrame = Abc_FrameCreate(), * pPrevious = Abc_FrameEnter(pFrame);
+    Abc_Frame_t * pFrame = Abc_FrameCreateChildMode(1), * pPrevious = Abc_FrameEnter(pFrame);
+    const char * pJftrKeys[] = { "PDR2_JFTR_CONFS", "PDR2_JFTR_SCOPE" };
+    const char * pJftrValues[] = { p->pPars->fDisableJftr ? "0" : "8", "63" };
+    Gip_Options_t Options, JftrOptions;
     int fStartup;
+    memset( &JftrOptions, 0, sizeof(JftrOptions) );
+    JftrOptions.nOptions = 2;
+    JftrOptions.pKeys = pJftrKeys;
+    JftrOptions.pValues = pJftrValues;
     s_pSuperWorker = pWorker;
+    memset( &Options, 0, sizeof(Options) );
+    Options.fIsolate = 1;
+    // Nested GLA, FLA and UFAR calls initialize their own PDR parameters in this scope.
+    if ( p->pPars->fDisableJftr )
+        Options.pOverrides = &JftrOptions;
+    Gip_OptionsPush( &Options );
     Cec_SuperLock( p );
     fStartup = p->StartupState == 0;
     if ( fStartup ) p->StartupState = 1;
@@ -3587,21 +4398,37 @@ static void * Cec_SuperWorker( void * pArg )
     while ( Cec_SuperNext(pWorker) )
     {
         abctime Start = Abc_Clock(), CpuStart = p->pPars->fVerbose ? Abc_ThreadClock() : 0;
-        int Result = Cec_SuperSolve( pWorker );
+        double Rss = -1;
+        abctime Elapsed;
+        int Result;
+        pWorker->pPdr2Options = &JftrOptions;
+        pWorker->fQuickPdr = pWorker->Engine == SUPER_PDR2_QUICK;
+        Result = Cec_SuperSolve( pWorker );
+        Elapsed = Abc_Clock() - Start;
         if ( Result >= 0 ) Cec_SuperPublish( pWorker, Result );
         Abc_CexFreeP( &pWorker->pCheckedCex );
         Gia_ManStopP( &pWorker->pGia );
         pWorker->fInitial = 0;
         Vec_IntFreeP( &pWorker->vGlaClasses );
+        if ( p->pPars->fVerbose ) Rss = Cec_SuperProcessRssMiB();
         Cec_SuperLock( p );
         p->Active--;
         p->ActivePersistent -= pWorker->fPersistent;
+        if ( pWorker->Engine == SUPER_PHASE_SCORR ) p->fPhaseExtended = 0;
         p->Running[pWorker->Engine] = 0;
         if ( p->Result < 0 && !p->pPars->iEngine && !pWorker->fPersistent )
         {
+            if ( pWorker->Engine == SUPER_INT )
+            {
+                int Used = (int)((Elapsed + CLOCKS_PER_SEC - 1) / CLOCKS_PER_SEC);
+                p->nIntSecondsLeft += Abc_MaxInt( 0, pWorker->Seconds - Used );
+                if ( pWorker->Generation == 0 && p->Generation && p->nIntSecondsLeft )
+                    Cec_SuperEnqueue( p, SUPER_INT, 0 );
+            }
             if ( p->Deferred[pWorker->Engine] && p->Started[pWorker->Engine] < p->Generation )
-                Cec_SuperEnqueue( p, pWorker->Engine, 1 );
-            else if ( Result < 0 && p->Started[pWorker->Engine] <= pWorker->Generation &&
+                Cec_SuperEnqueue( p, pWorker->Engine, pWorker->Engine != SUPER_INT );
+            else if ( pWorker->Engine != SUPER_INT && pWorker->Engine != SUPER_PDR_CLASSIC && Result < 0 &&
+                      p->Started[pWorker->Engine] <= pWorker->Generation &&
                       Abc_Clock() >= pWorker->Deadline && pWorker->Deadline < p->Deadline )
             {
                 p->RetryBudget[pWorker->Engine] = Abc_MinInt( 86400, 2 * pWorker->Seconds );
@@ -3609,16 +4436,19 @@ static void * Cec_SuperWorker( void * pArg )
             }
             p->Deferred[pWorker->Engine] = 0;
         }
-        assert( p->Active >= p->ActivePersistent && p->ActivePersistent >= 0 && p->ActivePersistent <= 4 );
+        assert( p->Active >= p->ActivePersistent && p->ActivePersistent >= p->fPhaseExtended );
+        assert( p->ActivePersistent <= Abc_MaxInt(0, Abc_MinInt(4, p->nWorkers - 2)) + p->fPhaseExtended );
         Cec_SuperWake( p );
         if ( p->pPars->fVerbose )
-            Abc_Print( 1, "super_prove: stop worker=%d engine=%s result=%d elapsed=%.3f sec cpu=%.3f sec\n",
+            Abc_Print( 1, "super_prove: stop worker=%d engine=%s result=%d elapsed=%.3f sec"
+                " cpu=%.3f sec process_rss_mib=%.1f\n",
                 pWorker->Id, Cec_ManSuperEngineName(pWorker->Engine), Result,
                 (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC,
-                (double)(Abc_ThreadClock() - CpuStart) / CLOCKS_PER_SEC );
+                (double)(Abc_ThreadClock() - CpuStart) / CLOCKS_PER_SEC, Rss );
         Cec_SuperUnlock( p );
     }
     s_pSuperWorker = pPreviousWorker;
+    Gip_OptionsPop( &Options );
     Abc_FrameLeave( pPrevious );
     Abc_FrameDestroy( pFrame );
     return NULL;
@@ -3647,6 +4477,22 @@ static void Cec_SuperReport( Gia_Man_t * pGia, Cec_ParSuper_t * pPars, int Resul
 
 /**Function*************************************************************
 
+  Synopsis    [Checks the deadline during shared property preprocessing.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     [Cec_SuperProve]
+
+***********************************************************************/
+static int Cec_SuperIsoStop( void * pData )
+{
+    return Abc_Clock() >= *(abctime *)pData;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Runs the bounded native portfolio and retains the input miter.]
 
   Description []
@@ -3663,11 +4509,15 @@ static int Cec_SuperProve( Gia_Man_t * pGia, Wlc_Ntk_t * pWlc, Cec_ParSuper_t * 
     int i, nWorkers, nCreated = 0, Result;
 #ifdef SUPER_USE_PTHREADS
     pthread_t * pThreads;
+    pthread_attr_t * pAttr = NULL;
+#if defined(__APPLE__) && defined(__MACH__)
+    pthread_attr_t Attr;
+#endif
 #endif
     if ( !pGia || !pPars || pPars->nProcs < 1 || pPars->nProcs > 256 ||
          pPars->nTimeOut < 1 || pPars->nTimeOut > 86400 ||
          pPars->nBmcMemory < 0 || pPars->nBmcMemory > 65536 ||
-         pPars->iEngine < 0 || pPars->iEngine >= SUPER_ENGINES ||
+         pPars->iEngine < 0 || pPars->iEngine >= SUPER_PUBLIC_END ||
          (pPars->iEngine == SUPER_UFAR && !pWlc) ||
          pGia->nConstrs || !Abs2_ManCheckZeroInit(pGia) ||
          Gia_ManHasChoices(pGia) || pGia->pMuxes || Gia_ManXorNum(pGia) ||
@@ -3686,6 +4536,27 @@ static int Cec_SuperProve( Gia_Man_t * pGia, Wlc_Ntk_t * pWlc, Cec_ParSuper_t * 
         Cec_SuperReport( pGia, pPars, Result, p->Start );
         return Result;
     }
+    if ( !pPars->iEngine && Gia_ManPoNum(pGia) == 1 && Gia_ManRegNum(pGia) >= 32 &&
+         Gia_ManRegNum(pGia) <= 128 && Gia_ManPiNum(pGia) > Gia_ManRegNum(pGia) && Gia_ManAndNum(pGia) <= 10000 )
+    {
+        abctime Start = Abc_Clock(), Cpu = pPars->fVerbose ? Abc_ThreadClock() : 0;
+        int nVisited;
+        Result = Cec_GiaSuperReachInputs( pGia, 8192, Start + 12 * (abctime)CLOCKS_PER_SEC / 1000,
+                                         NULL, NULL, &nVisited );
+        if ( pPars->fVerbose )
+            Abc_Print( 1, "super_prove: quantified reach states=%d result=%d elapsed=%.6f sec cpu=%.6f sec\n",
+                nVisited, Result, (double)(Abc_Clock()-Start) / CLOCKS_PER_SEC,
+                (double)(Abc_ThreadClock()-Cpu) / CLOCKS_PER_SEC );
+        if ( Result >= 0 )
+        {
+            pPars->pWinner = "input-quantified reach";
+            if ( pPars->fVerbose )
+                Abc_Print( 1, "super_prove: answer=%.6f sec shutdown=0.000000 sec\n",
+                    (double)(Abc_Clock()-p->Start) / CLOCKS_PER_SEC );
+            Cec_SuperReport( pGia, pPars, Result, p->Start );
+            return Result;
+        }
+    }
     p->pOriginal = pGia;
     p->pWlc = pWlc;
     // &miter can interleave new XOR gates and outputs. Normalize and hash
@@ -3695,12 +4566,40 @@ static int Cec_SuperProve( Gia_Man_t * pGia, Wlc_Ntk_t * pWlc, Cec_ParSuper_t * 
     p->pSource = "original";
     p->Result = -1;
     p->Deadline = p->Start + (abctime)pPars->nTimeOut * CLOCKS_PER_SEC;
-    p->pBest = Gia_ManDup( p->pInitial );
-    p->pKind = Gia_ManDup( p->pInitial );
+    if ( pPars->fUseIso )
+    {
+        abctime Start = Abc_Clock();
+        abctime Deadline = Start + 2 * (abctime)CLOCKS_PER_SEC;
+        Gia_Man_t * pIso = NULL;
+        if ( Deadline > p->Deadline ) Deadline = p->Deadline;
+        if ( Gia_ManPoNum(p->pInitial) > 1 )
+        {
+            p->vIsoPos = Gia_ManIsoOutputReprs( p->pInitial, Deadline );
+            if ( p->vIsoPos )
+                pIso = Gia_ManDupCones( p->pInitial, Vec_IntArray(p->vIsoPos), Vec_IntSize(p->vIsoPos), 0 );
+        }
+        else
+            pIso = Bmc_GiaReduceIso( p->pInitial, &p->vIsoPos, pPars->nBmcMemory, Cec_SuperIsoStop, &Deadline, 0 );
+        if ( pIso )
+        {
+            Gia_ManStop( p->pInitial );
+            p->pInitial = pIso;
+        }
+        if ( pPars->fVerbose )
+            Abc_Print( 1, "super_prove: iso outputs=%d->%d ands=%d->%d elapsed=%.6f sec\n",
+                Gia_ManPoNum(pGia), Gia_ManPoNum(p->pInitial), Gia_ManAndNum(pGia),
+                Gia_ManAndNum(p->pInitial), (double)(Abc_Clock() - Start) / CLOCKS_PER_SEC );
+    }
+    p->pBest = Cec_SuperCopyPlain( p->pInitial );
+    p->pKind = Cec_SuperCopyPlain( p->pInitial );
     p->StartupState = pPars->iEngine ? 2 : 0;
     // Select the complementary persistent proof by interface size.
     p->fEarlyAbs = Gia_ManRegNum(p->pInitial) >= 1024 &&
         Gia_ManPiNum(p->pInitial) >= Gia_ManRegNum(p->pInitial);
+    p->fCompactMulti = Gia_ManPoNum(p->pInitial) > 1 && Gia_ManPoNum(p->pInitial) <= 64 &&
+        Gia_ManRegNum(p->pInitial) >= 256 && Gia_ManRegNum(p->pInitial) <= 2048 &&
+        Gia_ManPiNum(p->pInitial) <= 2 * Gia_ManRegNum(p->pInitial) &&
+        Gia_ManAndNum(p->pInitial) <= 32 * Gia_ManRegNum(p->pInitial);
     p->fComb = !Gia_ManRegNum(p->pBest);
     Cec_SuperSchedule( p );
     nWorkers = pPars->iEngine ? 1 : Abc_MinInt(pPars->nProcs, p->Tail);
@@ -3717,29 +4616,49 @@ static int Cec_SuperProve( Gia_Man_t * pGia, Wlc_Ntk_t * pWlc, Cec_ParSuper_t * 
 #ifdef SUPER_USE_PTHREADS
     if ( pthread_mutex_init(&p->Mutex, NULL) )
     {
+        Vec_IntFreeP( &p->vIsoPos );
         ABC_FREE(pWorkers); Gia_ManStop(p->pBest); Gia_ManStop(p->pInitial); Gia_ManStop(p->pKind);
         return -3;
     }
     if ( pthread_cond_init(&p->Cond, NULL) )
     {
         pthread_mutex_destroy(&p->Mutex);
+        Vec_IntFreeP( &p->vIsoPos );
         ABC_FREE(pWorkers); Gia_ManStop(p->pBest); Gia_ManStop(p->pInitial); Gia_ManStop(p->pKind);
         return -3;
     }
     pThreads = ABC_ALLOC( pthread_t, nWorkers );
+#if defined(__APPLE__) && defined(__MACH__)
+    // Deep correspondence traversals can exceed the default macOS worker stack.
+    if ( pthread_attr_init(&Attr) )
+        nWorkers = 1;
+    else
+    {
+        pAttr = &Attr;
+        if ( pthread_attr_setstacksize(pAttr, 8u * 1024 * 1024) )
+            nWorkers = 1;
+    }
+#endif
     Cec_SuperLock( p );
     for ( i = 1; i < nWorkers; i++ )
     {
-        if ( pthread_create(pThreads + nCreated, NULL, Cec_SuperWorker, pWorkers + i) ) break;
+        if ( pthread_create(pThreads + nCreated, pAttr, Cec_SuperWorker, pWorkers + i) ) break;
         nCreated++;
     }
+#if defined(__APPLE__) && defined(__MACH__)
+    if ( pAttr ) pthread_attr_destroy( pAttr );
+#endif
     // Base persistence on workers actually created, including the caller.
     p->fPersistentBmc = nCreated + 1 >= 4;
     p->fPersistentPdr = nCreated + 1 >= 4;
     p->fPersistentExtra = nCreated + 1 >= 6;
     p->nWorkers = nCreated + 1;
-    Cec_SuperUnlock( p );
 #endif
+    p->nIntSecondsLeft = pPars->nTimeOut / (p->nWorkers < 4 ? 8 : 4);
+    if ( p->fEarlyInt && p->nWorkers >= 4 )
+        p->nIntSecondsLeft = Abc_MaxInt( p->nIntSecondsLeft,
+            Abc_MinInt(45, pPars->nTimeOut - pPars->nTimeOut / 4) );
+    Cec_SuperUnlock( p );
     // The caller is a worker; there is no extra spinning controller core.
     Cec_SuperWorker( pWorkers );
 #ifdef SUPER_USE_PTHREADS
@@ -3752,6 +4671,7 @@ static int Cec_SuperProve( Gia_Man_t * pGia, Wlc_Ntk_t * pWlc, Cec_ParSuper_t * 
 #endif
     Result = p->Result;
     pGia->pCexSeq = p->pCex;
+    Vec_IntFreeP( &p->vIsoPos );
     Gia_ManStop( p->pBest );
     Gia_ManStop( p->pInitial );
     Gia_ManStopP( &p->pStartup );

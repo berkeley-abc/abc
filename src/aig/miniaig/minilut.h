@@ -69,13 +69,13 @@ struct Mini_Lut_t_
          ((type *) malloc(sizeof(type) * (num))))
 
 // compute truth table size measured in unsigned's
-static int  Mini_LutWordNum( int LutSize ) 
+static inline int  Mini_LutWordNum( int LutSize )
 {
     return LutSize > 5 ? 1 << (LutSize-5) : 1;
 }
 
 // internal procedures
-static void Mini_LutGrow( Mini_Lut_t * p, int nCapMin )
+static inline void Mini_LutGrow( Mini_Lut_t * p, int nCapMin )
 {
     if ( p->nCap >= nCapMin )
         return;
@@ -85,7 +85,7 @@ static void Mini_LutGrow( Mini_Lut_t * p, int nCapMin )
     assert( p->pArray );
     assert( p->pTruths );
 }
-static void Mini_LutPush( Mini_Lut_t * p, int nVars, int * pVars, unsigned * pTruth )
+static inline void Mini_LutPush( Mini_Lut_t * p, int nVars, int * pVars, unsigned * pTruth )
 {
     int i, nWords = Mini_LutWordNum(p->LutSize);
     if ( p->nSize == p->nCap )
@@ -108,32 +108,32 @@ static void Mini_LutPush( Mini_Lut_t * p, int nVars, int * pVars, unsigned * pTr
 }
 
 // accessing fanins
-static int Mini_LutNodeFanin( Mini_Lut_t * p, int Id, int k )
+static inline int Mini_LutNodeFanin( Mini_Lut_t * p, int Id, int k )
 {
     assert( Id >= 0 && Id < p->nSize );
     return p->pArray[p->LutSize*Id+k];
 }
-static unsigned * Mini_LutNodeTruth( Mini_Lut_t * p, int Id )    
+static inline unsigned * Mini_LutNodeTruth( Mini_Lut_t * p, int Id )
 { 
     assert( Id >= 0 && Id < p->nSize ); 
     return p->pTruths + Id * Mini_LutWordNum(p->LutSize);
 }
 
 // working with LUTs
-static int      Mini_LutNodeConst0()                           { return 0;                    }
-static int      Mini_LutNodeConst1()                           { return 1;                    }
+static inline int      Mini_LutNodeConst0()                           { return 0;                    }
+static inline int      Mini_LutNodeConst1()                           { return 1;                    }
 
-static int      Mini_LutNodeNum( Mini_Lut_t * p )              { return p->nSize;             }
-static int      Mini_LutNodeIsConst( Mini_Lut_t * p, int Id )  { assert( Id >= 0 ); return Id == 0 || Id == 1; }
-static int      Mini_LutNodeIsPi( Mini_Lut_t * p, int Id )     { assert( Id >= 0 ); return Id > 1 && Mini_LutNodeFanin( p, Id, 0 ) == MINI_LUT_NULL; }
-static int      Mini_LutNodeIsPo( Mini_Lut_t * p, int Id )     { assert( Id >= 0 ); return Id > 1 && Mini_LutNodeFanin( p, Id, 0 ) != MINI_LUT_NULL && Mini_LutNodeFanin( p, Id, 1 ) == MINI_LUT_NULL2; }
-static int      Mini_LutNodeIsNode( Mini_Lut_t * p, int Id )   { assert( Id >= 0 ); return Id > 1 && Mini_LutNodeFanin( p, Id, 0 ) != MINI_LUT_NULL && Mini_LutNodeFanin( p, Id, 1 ) != MINI_LUT_NULL2; }
+static inline int      Mini_LutNodeNum( Mini_Lut_t * p )              { return p->nSize;             }
+static inline int      Mini_LutNodeIsConst( Mini_Lut_t * p, int Id )  { (void)p; assert( Id >= 0 ); return Id == 0 || Id == 1; }
+static inline int      Mini_LutNodeIsPi( Mini_Lut_t * p, int Id )     { assert( Id >= 0 ); return Id > 1 && Mini_LutNodeFanin( p, Id, 0 ) == MINI_LUT_NULL; }
+static inline int      Mini_LutNodeIsPo( Mini_Lut_t * p, int Id )     { assert( Id >= 0 ); return Id > 1 && Mini_LutNodeFanin( p, Id, 0 ) != MINI_LUT_NULL && Mini_LutNodeFanin( p, Id, 1 ) == MINI_LUT_NULL2; }
+static inline int      Mini_LutNodeIsNode( Mini_Lut_t * p, int Id )   { assert( Id >= 0 ); return Id > 1 && Mini_LutNodeFanin( p, Id, 0 ) != MINI_LUT_NULL && Mini_LutNodeFanin( p, Id, 1 ) != MINI_LUT_NULL2; }
 
-static int      Mini_LutSize( Mini_Lut_t * p )                 { return p->LutSize;           }
+static inline int      Mini_LutSize( Mini_Lut_t * p )                 { return p->LutSize;           }
 
 // working with sequential AIGs
-static int      Mini_LutRegNum( Mini_Lut_t * p )               { return p->nRegs;             }
-static void     Mini_LutSetRegNum( Mini_Lut_t * p, int n )     { p->nRegs = n;                }
+static inline int      Mini_LutRegNum( Mini_Lut_t * p )               { return p->nRegs;             }
+static inline void     Mini_LutSetRegNum( Mini_Lut_t * p, int n )     { p->nRegs = n;                }
 
 // iterators through objects
 #define Mini_LutForEachPi( p, i )    for (i = 2; i < Mini_LutNodeNum(p); i++) if ( !Mini_LutNodeIsPi(p, i) )   {} else 
@@ -144,7 +144,7 @@ static void     Mini_LutSetRegNum( Mini_Lut_t * p, int n )     { p->nRegs = n;  
 #define Mini_LutForEachFanin( p, i, Fan, k ) for (k = 0; (k < p->LutSize) && (Fan = Mini_LutNodeFanin(p, i, k)) < MINI_LUT_NULL2; k++) 
 
 // constructor/destructor
-static Mini_Lut_t * Mini_LutStart( int LutSize )
+static inline Mini_Lut_t * Mini_LutStart( int LutSize )
 {
     Mini_Lut_t * p; int i;
     assert( LutSize >= 2 && LutSize <= 16 );
@@ -161,13 +161,13 @@ static Mini_Lut_t * Mini_LutStart( int LutSize )
         p->pTruths[Mini_LutWordNum(p->LutSize) + i] = ~0;
     return p;
 }
-static void Mini_LutStop( Mini_Lut_t * p )
+static inline void Mini_LutStop( Mini_Lut_t * p )
 {
     MINI_LUT_FREE( p->pArray );
     MINI_LUT_FREE( p->pTruths );
     MINI_LUT_FREE( p );
 }
-static void Mini_LutPrintStats( Mini_Lut_t * p )
+static inline void Mini_LutPrintStats( Mini_Lut_t * p )
 {
     int i, nPis, nPos, nNodes;
     nPis = 0;
@@ -181,7 +181,7 @@ static void Mini_LutPrintStats( Mini_Lut_t * p )
         nNodes++;
     printf( "PI = %d. PO = %d. LUT = %d. FF = %d.\n", nPis, nPos, nNodes, p->nRegs );
 }
-static void Mini_LutPrint( Mini_Lut_t * p )
+static inline void Mini_LutPrint( Mini_Lut_t * p )
 {
     int i, k, Fan;
     printf( "MiniLUT statistics: " );
@@ -213,7 +213,7 @@ static void Mini_LutPrint( Mini_Lut_t * p )
 }
 
 // serialization
-static void Mini_LutDump( Mini_Lut_t * p, char * pFileName )
+static inline void Mini_LutDump( Mini_Lut_t * p, char * pFileName )
 {
     FILE * pFile;
     int RetValue;
@@ -228,9 +228,10 @@ static void Mini_LutDump( Mini_Lut_t * p, char * pFileName )
     RetValue = (int)fwrite( &p->LutSize, sizeof(int), 1, pFile );
     RetValue = (int)fwrite( p->pArray,   sizeof(int), p->nSize * p->LutSize, pFile );
     RetValue = (int)fwrite( p->pTruths,  sizeof(int), p->nSize * Mini_LutWordNum(p->LutSize), pFile );
+    (void)RetValue;
     fclose( pFile );
 }
-static Mini_Lut_t * Mini_LutLoad( char * pFileName )
+static inline Mini_Lut_t * Mini_LutLoad( char * pFileName )
 {
     Mini_Lut_t * p;
     FILE * pFile;
@@ -250,6 +251,7 @@ static Mini_Lut_t * Mini_LutLoad( char * pFileName )
     p->pTruths = MINI_LUT_ALLOC( unsigned, p->nCap * Mini_LutWordNum(p->LutSize) );
     RetValue = (int)fread( p->pArray,   sizeof(int), p->nCap * p->LutSize, pFile );
     RetValue = (int)fread( p->pTruths,  sizeof(int), p->nCap * Mini_LutWordNum(p->LutSize), pFile );
+    (void)RetValue;
     fclose( pFile );
     return p;
 }
@@ -257,12 +259,12 @@ static Mini_Lut_t * Mini_LutLoad( char * pFileName )
 
 // creating nodes 
 // (constant nodes are created when LUT manager is created)
-static int Mini_LutCreatePi( Mini_Lut_t * p )
+static inline int Mini_LutCreatePi( Mini_Lut_t * p )
 {
     Mini_LutPush( p, 0, NULL, NULL );
     return p->nSize - 1;
 }
-static int Mini_LutCreatePo( Mini_Lut_t * p, int Var0 )
+static inline int Mini_LutCreatePo( Mini_Lut_t * p, int Var0 )
 {
     assert( Var0 >= 0 && Var0 < p->nSize );
     Mini_LutPush( p, 1, &Var0, NULL );
@@ -272,7 +274,7 @@ static int Mini_LutCreatePo( Mini_Lut_t * p, int Var0 )
 }
 
 // create LUT
-static int Mini_LutCreateNode( Mini_Lut_t * p, int nVars, int * pVars, unsigned * pTruth )
+static inline int Mini_LutCreateNode( Mini_Lut_t * p, int nVars, int * pVars, unsigned * pTruth )
 {
     assert( nVars >= 0 && nVars <= p->LutSize );
     Mini_LutPush( p, nVars, pVars, pTruth );
@@ -280,7 +282,7 @@ static int Mini_LutCreateNode( Mini_Lut_t * p, int nVars, int * pVars, unsigned 
 }
 
 // procedure to check the topological order during AIG construction
-static int Mini_LutCheck( Mini_Lut_t * p )
+static inline int Mini_LutCheck( Mini_Lut_t * p )
 {
     int status = 1;
     int i, k, iFaninVar;

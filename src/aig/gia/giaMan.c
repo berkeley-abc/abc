@@ -59,6 +59,7 @@ Gia_Man_t * Gia_ManStart( int nObjsMax )
     Gia_Man_t * p;
     assert( nObjsMax > 0 );
     p = ABC_CALLOC( Gia_Man_t, 1 );
+    p->dSavedArea = -1;
     p->nObjsAlloc = nObjsMax;
     p->pObjs = ABC_CALLOC( Gia_Obj_t, nObjsMax );
     p->pObjs->iDiff0 = p->pObjs->iDiff1 = GIA_NONE;
@@ -587,10 +588,32 @@ void Gia_ManPrintStats( Gia_Man_t * p, Gps_Par_t * pPars )
 //    Gia_ManSatExperiment( p );
     if ( p->pReprs && p->pNexts )
         Gia_ManEquivPrintClasses( p, 0, 0.0 );
-    if ( Gia_ManHasMapping(p) && (pPars == NULL || !pPars->fSkipMap) )
-        Gia_ManPrintMappingStats( p, pPars ? pPars->pDumpFile : NULL );
-    else if ( pPars && pPars->pDumpFile )
-        Gia_ManLogAigStats( p, pPars->pDumpFile );
+    // Timing walks expect real inputs (including register outputs) before
+    // box outputs. This differs from the serialized order for explicit flops.
+    {
+        Gia_Man_t * pMap = p;
+        int fLuts = Gia_ManHasMapping(p) && (!pPars || !pPars->fSkipMap);
+        int fCells = pPars && !pPars->fSkipMap && Gia_ManHasCellMapping(p);
+        if ( (fLuts || fCells) && Gia_ManIsSeqWithBoxes(p) && Gia_ManIsNormalized(p) )
+        {
+            extern void Gia_ManTransferCellMapping( Gia_Man_t *, Gia_Man_t * );
+            pMap = Gia_ManDupUnshuffleInputs(p);
+            pMap->nRegs = 0;
+            if ( fLuts ) Gia_ManTransferMapping(pMap, p);
+            if ( fCells ) Gia_ManTransferCellMapping(pMap, p);
+            pMap->pManTime = p->pManTime;
+        }
+        if ( fLuts )
+            Gia_ManPrintMappingStats( pMap, pPars ? pPars->pDumpFile : NULL );
+        else if ( pPars && pPars->pDumpFile )
+            Gia_ManLogAigStats( p, pPars->pDumpFile );
+        if ( fCells ) Gia_ManPrintCellMappingStats( pMap );
+        if ( pMap != p )
+        {
+            pMap->pManTime = NULL;
+            Gia_ManStop(pMap);
+        }
+    }
     if ( pPars && pPars->fNpn && Gia_ManHasMapping(p) )
         Gia_ManPrintNpnClasses( p );
     if ( p->vPacking )

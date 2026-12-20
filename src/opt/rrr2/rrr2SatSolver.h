@@ -23,6 +23,7 @@
 #include <algorithm>
 
 #include <sat/bsat/satSolver.h>
+#include "misc/util/utilSignal.h"
 
 #include "rrr2Parameter.h"
 #include "rrr2Utils.h"
@@ -380,6 +381,8 @@ namespace rrr2 {
     status(false),
     target(-1),
     fUpdate(false) {
+    if(Util_StopGet().test)
+      sat_solver_set_stop_func(pSat, [](int) { return Util_StopRequested(); });
     ResetSummary();
   }
 

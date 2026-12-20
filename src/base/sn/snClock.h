@@ -38,6 +38,9 @@ typedef struct sn_clock_options_t
     // each state's guarded update AND trigger function. Not a time-step model,
     // sequential AIG, or delta-cycle/glitch proof. Requires transition + names.
     bool state_actions;
+    // Complementary views for one shared primary reset: 1 = reset actions;
+    // 2 = outputs/actions with every asynchronous state proved asserted.
+    unsigned reset_mode;
     bool verbose; // per-bit identity/phase manifest; summaries always printed
     // Opt-in SEC extraction; ordinary @blast behavior is unchanged. The caller
     // owns init_bits (raw 0/1/X, one per state bit) and optional clock metadata.
@@ -53,8 +56,8 @@ typedef struct sn_clock_options_t
 typedef struct sn_clock_state_t
 {
     uint32_t occurrence, object, bit;
-    int next, clock, phase;
-    bool cell, explicit_init, latch;
+    int next, clock, phase, async_control, async_value;
+    bool cell, explicit_init, latch, async_state;
 } sn_clock_state_t;
 
 static inline int sn_clock_co(Gia_Man_t* gia, uint32_t index)
@@ -134,7 +137,8 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     Vec_Int_t *unused_cis = Vec_IntAlloc(20);
     sn_vec_t states;
     int cycle_ci = -1, outputs = 0, primary_inputs = 0, retained_inputs = 0, common_clock = -1;
-    int macro_inputs = 0, macro_outputs = 0, final_outputs = 0;
+    int macro_inputs = 0, macro_outputs = 0, final_outputs = 0, named_outputs = 0;
+    size_t async_bits = 0;
     int* final_aliases = NULL;
     int* final_roots = NULL;
     signed char** phase_maps = NULL;
@@ -152,6 +156,27 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     { *reason = "free SEC initial state requires raw SEC extraction"; goto cleanup; }
     if (options.state_actions && (!options.transition || !options.named_states || options.assume_zero))
     { *reason = "state-action proof requires named free state, not a sequential or zero-start model"; goto cleanup; }
+    if (options.reset_mode > 2 || (options.reset_mode &&
+        (!options.state_actions || options.allow_macros || options.sec_raw || options.sec_free_init)))
+    { *reason = "reset proof views require closed named state actions without SEC or macro cuts"; goto cleanup; }
+    if (options.reset_mode == 2)
+    {
+        sn_clock_options_t check = options;
+        Gia_Man_t* reset;
+        size_t constrained = 0;
+        for (size_t i = 0; options.pi_values && i < options.pi_count; ++i)
+            constrained += options.pi_values[i] >= 0;
+        if (constrained != 1)
+        { *reason = "asserted reset proof requires exactly one scalar input constraint"; goto cleanup; }
+        // Two cofactors cover one reset input, not mixed independent resets.
+        // Check the unconstrained control cones before applying the cofactor.
+        check.reset_mode = 1; check.pi_values = NULL; check.pi_count = 0;
+        check.init_bits = NULL; check.sec_state_keys = check.sec_display_names = NULL;
+        check.clock_input = check.clock_edge = NULL;
+        reset = sn_design_clock_abstract(design, top, check, NULL, reason);
+        if (!reset) goto cleanup;
+        Gia_ManStop(reset);
+    }
     blast.mode = SN_BLAST_COMB;
     blast.opaque_sequential_gates = true;
     blast.probe_all_register_controls = true;
@@ -199,6 +224,8 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             int value = options.pi_values && (size_t)primary_inputs < options.pi_count ?
                 options.pi_values[primary_inputs] : -1;
             if (value < -1 || value > 1) { *reason = "invalid input constraint"; goto cleanup; }
+            if (options.reset_mode == 1 && value >= 0)
+            { *reason = "reset-action correspondence must retain every primary input unconstrained"; goto cleanup; }
             Vec_IntWriteEntry(aliases, (int)i, value);
             retained_inputs += value < 0;
             ++primary_inputs;
@@ -246,6 +273,9 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         int reset = sn_clock_control(source, reg, SN_REG_RESET, (flags & SN_REG_RESET_NEGEDGE) != 0) ^
             ((flags & SN_REG_RESET_NEGEDGE) != 0);
         bool latch = (flags & SN_REG_LATCH) != 0;
+        if (options.reset_mode && (latch ||
+            ((flags & SN_REG_SET_ASYNC) && (flags & SN_REG_RESET_ASYNC))))
+        { *reason = "reset proof views support flip-flops with at most one asynchronous control"; goto cleanup; }
         if (latch && !options.state_actions)
         { *reason = "transparent latch prevents a closed edge-triggered model"; goto cleanup; }
         if (latch)
@@ -285,6 +315,15 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             record->clock = clock; record->phase = phase;
             record->cell = false; record->explicit_init = explicit_init;
             record->latch = latch;
+            if (options.reset_mode && (flags & (SN_REG_SET_ASYNC | SN_REG_RESET_ASYNC)))
+            {
+                record->async_state = true;
+                record->async_control = flags & SN_REG_SET_ASYNC ? set : reset;
+                record->async_value = (flags & SN_REG_SET_ASYNC ? 1 :
+                    reg->control_co_begin[SN_REG_RESET_VALUE] == SN_INVALID_ID ? 0 :
+                    sn_clock_co(source, reg->control_co_begin[SN_REG_RESET_VALUE] + bit)) ^ phase;
+                ++async_bits;
+            }
         }
     }
     for (size_t i = 0; i < boundary.primitives.size; ++i)
@@ -316,6 +355,10 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         // are then unreachable under this explicit contract.
         if (!sn_seq_proof_eligible(&info, options.state_actions))
         { *reason = info.abstract_reason; sn_seq_info_destroy(&info); goto cleanup; }
+        if (options.reset_mode && (info.latch ||
+            (info.state->clear != SN_LIB_NONE && info.state->preset != SN_LIB_NONE)))
+        { *reason = "reset proof views support cells with at most one asynchronous control and no latch";
+          sn_seq_info_destroy(&info); goto cleanup; }
         // As with native registers, the composed clear/preset roots are
         // retained and must be proved inactive before a SEC model is returned.
         if (info.latch && !options.state_actions)
@@ -372,6 +415,14 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         record->clock = values[clk >> 1] ^ (clk & 1); record->phase = phase;
         record->cell = true; record->explicit_init = false;
         record->latch = info.latch;
+        if (options.reset_mode && (info.state->clear != SN_LIB_NONE || info.state->preset != SN_LIB_NONE))
+        {
+            sn_expr_lit_t control = info.graph.roots[info.state->clear != SN_LIB_NONE ? SN_SEQ_CLEAR : SN_SEQ_PRESET];
+            record->async_state = true;
+            record->async_control = values[control >> 1] ^ (control & 1);
+            record->async_value = (info.state->preset != SN_LIB_NONE) ^ phase;
+            ++async_bits;
+        }
         if (info.latch)
             record->next = Gia_ManHashMux(source, record->clock, record->next, state);
         ABC_FREE(values);
@@ -384,6 +435,15 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     for (size_t i = 0; i < states.size; ++i)
         Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).clock);
     Vec_IntAppend(roots, asyncs);
+    if (options.reset_mode)
+    {
+        if (states.size > (size_t)(INT_MAX - Vec_IntSize(roots)) / 2)
+        { *reason = "reset proof output count exceeds the AIG limit"; goto cleanup; }
+        for (size_t i = 0; i < states.size; ++i)
+            Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).async_control);
+        for (size_t i = 0; i < states.size; ++i)
+            Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).async_value);
+    }
     Gia_ManHashStop(source);
     joined = sn_gia_substitute_cis_tracked(source, Vec_IntArray(aliases), Vec_IntArray(roots), Vec_IntSize(roots), reason, &cycle_ci, unused_cis);
     if (joined && report)
@@ -438,19 +498,57 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         if (options.clock_input) *options.clock_input = clock_ci;
         if (options.clock_edge) *options.clock_edge = common_clock & 1;
     }
-    for (int i = 0; i < Vec_IntSize(asyncs); ++i)
+    for (int i = 0; !options.reset_mode && i < Vec_IntSize(asyncs); ++i)
         if (sn_clock_co(joined, (uint32_t)(outputs + 2 * states.size + i)) != 0)
         { *reason = "asynchronous controls are not proved inactive under the supplied input constraints"; goto cleanup; }
     final_aliases = ABC_ALLOC(int, Gia_ManCiNum(joined));
     if (states.size > (size_t)(INT_MAX - outputs) / (options.state_actions ? 2 : 1))
     { *reason = "state proof output count exceeds the AIG limit"; goto cleanup; }
-    final_outputs = outputs + (int)states.size * (options.state_actions ? 2 : 1);
+    named_outputs = options.reset_mode == 1 ? 0 : outputs;
+    final_outputs = named_outputs + (int)states.size * (options.state_actions ? 2 : 1);
     final_roots = ABC_ALLOC(int, final_outputs);
     if (!final_aliases || !final_roots) { *reason = "allocation failure finalizing clock model"; goto cleanup; }
     for (int i = 0; i < Gia_ManCiNum(joined); ++i) final_aliases[i] = -1;
     if (!options.state_actions && common_clock >= 0)
         final_aliases[Gia_ObjCioId(Gia_ManObj(joined, Abc_Lit2Var(common_clock)))] = 1 ^ (common_clock & 1);
     for (int i = 0; i < final_outputs; ++i) final_roots[i] = sn_clock_co(joined, (uint32_t)i);
+    if (options.reset_mode)
+    {
+        size_t offset = outputs + 2 * states.size + Vec_IntSize(asyncs);
+        int common_reset = -1;
+        if (Gia_ManCiNum(joined) != retained_inputs + (int)states.size)
+        { *reason = "reset proof state correspondence disagrees with the joined interface"; goto cleanup; }
+        if (options.reset_mode == 2 && !async_bits)
+        { *reason = "asserted reset proof requires asynchronous state"; goto cleanup; }
+        for (size_t i = 0; i < states.size; ++i)
+        {
+            const sn_clock_state_t* state = &sn_vec_at(sn_clock_state_t, &states, i);
+            int control = sn_clock_co(joined, (uint32_t)(offset + i));
+            int value = sn_clock_co(joined, (uint32_t)(offset + states.size + i));
+            if (value > 1)
+            { *reason = "reset proof requires a constant forced value for each state bit"; goto cleanup; }
+            if (options.reset_mode == 1)
+            {
+                if (state->async_state)
+                {
+                    Gia_Obj_t* node = Gia_ManObj(joined, Abc_Lit2Var(control));
+                    if (!Gia_ObjIsCi(node) || Gia_ObjCioId(node) >= retained_inputs ||
+                        (common_reset >= 0 && common_reset != control))
+                    { *reason = "reset proof requires one shared primary-input reset projection"; goto cleanup; }
+                    common_reset = control;
+                }
+                final_roots[i] = control;
+                final_roots[states.size + i] = value;
+            }
+            else if (state->async_state)
+            {
+                if (control != 1)
+                { *reason = "asserted reset proof requires every asynchronous control proved active"; goto cleanup; }
+                final_aliases[retained_inputs + i] = value;
+                final_roots[outputs + i] = value;
+            }
+        }
+    }
     result = sn_gia_substitute_cis(joined, final_aliases, final_roots, final_outputs, reason, &cycle_ci);
     if (!result) goto cleanup;
     Gia_ManSetRegNum(result, options.transition ? 0 : (int)states.size);
@@ -482,7 +580,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             ++input_index;
             free(name);
         }
-        for (size_t i = 0; i < boundary.cos.size; ++i)
+        for (size_t i = 0; options.reset_mode != 1 && i < boundary.cos.size; ++i)
         {
             const sn_blast_boundary_bit_t* bit = &sn_vec_at(sn_blast_boundary_bit_t, &boundary.cos, i);
             if (bit->kind != SN_BLAST_BOUNDARY_TOP_PO) continue;
@@ -598,10 +696,11 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 { free(name.text); *reason = "named state correspondence requires unique source identities"; goto cleanup; }
                 for (int direction = 0; direction < 2; ++direction)
                 {
+                    if (!direction && options.reset_mode == 2 && state->async_state) continue;
                     char* label = ABC_ALLOC(char, strlen(name.text) + 20);
                     if (options.state_actions)
                         sprintf(label, "%s-%s:%s", state->latch ? "latch" : "ff",
-                                direction ? "action" : "state", name.text);
+                                direction ? (options.reset_mode == 1 ? "reset-active" : "action") : "state", name.text);
                     else
                         sprintf(label, "%s:%s", direction ? "next" : "state", name.text);
                     Vec_PtrPush(direction ? result->vNamesOut : result->vNamesIn, label);
@@ -620,10 +719,10 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             for (size_t i = 0; i < states.size; ++i)
             {
                 const sn_clock_state_t* state = &sn_vec_at(sn_clock_state_t, &states, i);
-                const char* action = (const char*)Vec_PtrEntry(result->vNamesOut, outputs + (int)i);
+                const char* action = (const char*)Vec_PtrEntry(result->vNamesOut, named_outputs + (int)i);
                 const char* identity = strchr(action, ':') + 1;
                 char* label = ABC_ALLOC(char, strlen(identity) + 20);
-                sprintf(label, "%s:%s", state->latch ? "latch-gate" : "ff-clock", identity);
+                sprintf(label, "%s:%s", options.reset_mode == 1 ? "ff-reset-value" : state->latch ? "latch-gate" : "ff-clock", identity);
                 Vec_PtrPush(result->vNamesOut, label);
             }
     }
@@ -646,7 +745,21 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         if (macro_inputs || macro_outputs)
             fprintf(report, "Macro contract: %d free output bits / %d observed input bits; no macro transition semantics. NOT a closed sequential model.\n",
                     macro_inputs, macro_outputs);
-        if (options.state_actions)
+        if (options.reset_mode)
+        {
+            fprintf(report, "Reset proof view: %s; %zu asynchronous bits. Requires complementary inactive/reset/asserted CECs with matching identities; not a timing, glitch or metastability proof.\n",
+                    options.reset_mode == 1 ? "unconstrained reset-action correspondence" : "asserted state, outputs and guarded updates", async_bits);
+            for (size_t i = 0; i < states.size; ++i)
+            {
+                const sn_clock_state_t* state = &sn_vec_at(sn_clock_state_t, &states, i);
+                size_t offset = outputs + 2 * states.size + Vec_IntSize(asyncs);
+                const char* identity = strchr((const char*)Vec_PtrEntry(result->vNamesOut, named_outputs + (int)i), ':') + 1;
+                fprintf(report, "reset-state[%zu]: %s async=%d active-literal=%d forced-encoded=%d phase=%d\n",
+                        i, identity, state->async_state, sn_clock_co(joined, (uint32_t)(offset + i)),
+                        sn_clock_co(joined, (uint32_t)(offset + states.size + i)), state->phase);
+            }
+        }
+        else if (options.state_actions)
             fprintf(report, "Contract: corresponding state, outputs, guarded updates and typed clock/gate functions; arbitrary clocks; constant input constraints; async controls inactive. NOT a time-step/settling model or glitch/timing proof.\n");
         else
             fprintf(report, "Contract: sample each %s edge; outputs use current state, D updates next state; clock at active level; constrained inputs constant; async controls inactive.\n",

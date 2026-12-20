@@ -47,6 +47,9 @@ jobs:
     - name: Test Mapping Regression
       run: |
         test/mf_maprefs_overflow.sh
+        test/sopb_shared_leaf.sh
+        test/drw_dangling_node.sh
+        test/lutresyn.sh
 
     - name: Build Library
       run: |

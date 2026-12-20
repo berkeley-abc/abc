@@ -121,9 +121,11 @@ struct Abc_Frame_t_
     // inductive don't-cares
     Vec_Int_t *     vIndFlops;
     int             nIndFrames;
+    int             nGiasLutSize;   // 0 for ANDs, positive for LUT width, -1 for cell delay
 
     // new code
     Gia_Man_t *     pGia;          // alternative current network as a light-weight AIG
+    Vec_Ptr_t *     pGias;         // indexed by logic level, or packed in increasing cell delay
     Gia_Man_t *     pGia2;         // copy of the above
     Gia_Man_t *     pGiaBest;      // copy of the above
     Gia_Man_t *     pGiaBest2;     // copy of the above
@@ -159,6 +161,7 @@ struct Abc_Frame_t_
     void *          pAbcRtl;
     void *          pAbcSn;
     void *          pAbcPla;
+    void *          pAbcPa;
     Abc_Nam_t *     pJsonStrs;
     Vec_Wec_t *     vJsonObjs;
     Hsh_VecMan_t *  pHash;
@@ -177,7 +180,13 @@ struct Abc_Frame_t_
     int *           pNdrArray;
     void **         pLibHandles;   // dynamically loaded extension libraries
 
+#if !ABC_HAS_THREAD_LOCAL
+    struct Gip_Options_t_ * pGipOptions;
+#endif
     Abc_Frame_Callback_BmcFrameDone_Func pFuncOnFrameDone;
+    Abc_Nf2Cache_t  Nf2Cache;      // compiled cell libraries owned by this frame
+    word            GiasLibSignature; // library identity for saved standard-cell witnesses
+    int             fSolverChild;
 };
 
 typedef void (*Abc_Frame_Initialization_Func)( Abc_Frame_t * pAbc );
@@ -208,7 +217,9 @@ struct Abc_FrameInitializer_t_
 ////////////////////////////////////////////////////////////////////////
 
 /*=== mvMain.c ===========================================================*/
+#ifndef __cplusplus
 extern ABC_DLL int             main( int argc, char * argv[] );
+#endif
 /*=== mvInit.c ===================================================*/
 extern ABC_DLL void            Abc_FrameInit( Abc_Frame_t * pAbc );
 extern ABC_DLL void            Abc_FrameEnd( Abc_Frame_t * pAbc );

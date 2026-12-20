@@ -18,25 +18,33 @@
 
 ***********************************************************************/
 #include "snGia.h"
+#include "snBlast2.h"
 #include "snStitch.h"
-#include "misc/util/utilNam.h"
 ABC_NAMESPACE_IMPL_START
 
 extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, int fGiaSimple );
 
-Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
-    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
+/**Function*************************************************************
+
+  Synopsis    [Blasts a module and imports the resulting MiniAIG into a GIA.]
+
+***********************************************************************/
+static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
+    int fContext, sn_blast2_stats_t * pReport )
 {
-    Sn_GiaResult_t Result = {0};
+    Sn_GiaResult_t Result = {{0}};
     Gia_Man_t * pGia;
     Mini_Aig_t * pMini;
     abctime Start;
     if ( pResult ) memset(pResult, 0, sizeof(*pResult));
+    if ( pReport ) memset(pReport, 0, sizeof(*pReport));
     if ( !pDesign || Top >= pDesign->modules.size || !pOptions || !pBoundary ||
          pBoundary->occurrences.size || pBoundary->cis.size || pBoundary->cos.size )
         return NULL;
     Start = Abc_Clock();
-    pMini = sn_design_blast_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary);
+    pMini = fContext ? sn_design_blast2_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary, pReport)
+                     : sn_design_blast_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary);
     Result.BlastTime = Abc_Clock() - Start;
     if ( !pMini ) return NULL;
     Result.MiniAnds = Mini_AigAndNum(pMini);
@@ -48,15 +56,65 @@ Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
     return pGia;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Extracts a GIA using the original bit-blasting rules.]
+
+***********************************************************************/
+Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
+{
+    return Sn_DesignToGiaImpl(pDesign, Top, pOptions, pBoundary, pResult, 0, NULL);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Extracts a GIA using arrival times and per-bit timing budgets.]
+
+***********************************************************************/
+Gia_Man_t * Sn_DesignToGia2( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
+    sn_blast2_stats_t * pReport )
+{
+    return Sn_DesignToGiaImpl(pDesign, Top, pOptions, pBoundary, pResult, 1, pReport);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Finds a boundary name or its first free slot.]
+
+  Description [The table borrows the GIA's strings. A separate string pool with
+               int offsets could overflow even when the CI and CO counts fit in
+               int.]
+
+***********************************************************************/
+static char ** Sn_GiaNameSlot( char ** pSlots, size_t nSlots, const char * pName )
+{
+    size_t i = (size_t)sn_name_hash(pName) % nSlots;
+    while ( pSlots[i] && strcmp(pSlots[i], pName) )
+        if ( ++i == nSlots ) i = 0;
+    return pSlots + i;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Assigns unique boundary names in CI then CO order.]
+
+***********************************************************************/
 void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
                      sn_module_id_t Top, const sn_blast_boundary_t * pBoundary, int fOmitLoops,
-                            int * pNonCanonical, int * pDuplicates )
+                     int * pNonCanonical, int * pDuplicates )
 {
-    Abc_Nam_t * pNam = Abc_NamStart( (int)(pBoundary->cis.size + pBoundary->cos.size) + 16, 32 );
+    size_t nNames, nSlots;
+    char ** pSlots;
     int nNonCanonical = 0, nDuplicates = 0;
     size_t i;
     assert( pGia && (fOmitLoops || (size_t)Gia_ManCiNum(pGia) == pBoundary->cis.size) );
     assert( fOmitLoops || (size_t)Gia_ManCoNum(pGia) == pBoundary->cos.size );
+    nNames = (size_t)Gia_ManCiNum(pGia) + Gia_ManCoNum(pGia);
+    nSlots = nNames + nNames / 2 + 1;
+    pSlots = ABC_CALLOC( char *, nSlots );
+    assert( pSlots );
     if ( pGia->vNamesIn )
         Vec_PtrFreeFree( pGia->vNamesIn );
     if ( pGia->vNamesOut )
@@ -73,30 +131,27 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
             continue;
         bool fCanonical = true;
         char * pName = sn_blast_boundary_bit_name( pDesign, pBoundary, pBit, &fCanonical );
-        int fFound = 0, nSuffix = 1;
-        Abc_NamStrFindOrAdd( pNam, pName, &fFound );
-        if ( fFound )
+        char ** pSlot = Sn_GiaNameSlot( pSlots, nSlots, pName );
+        if ( *pSlot )
         {
-            size_t Length = strlen( pName );
+            size_t Length = strlen(pName), nSuffix = 1;
             char * pUnique = ABC_ALLOC( char, Length + 24 );
             do
-                snprintf( pUnique, Length + 24, "%s#%d", pName, ++nSuffix );
-            while ( Abc_NamStrFindOrAdd(pNam, pUnique, &fFound), fFound );
+            {
+                snprintf( pUnique, Length + 24, "%s#%zu", pName, ++nSuffix );
+                pSlot = Sn_GiaNameSlot( pSlots, nSlots, pUnique );
+            }
+            while ( *pSlot );
             free( pName );
-            pName = Abc_UtilStrsav( pUnique );
-            ABC_FREE( pUnique );
+            pName = pUnique;
             nDuplicates++;
         }
-        else
-        {
-            char * pCopy = Abc_UtilStrsav( pName );
-            free( pName );
-            pName = pCopy;
-        }
+        *pSlot = Abc_UtilStrsav( pName );
+        free( pName );
         nNonCanonical += !fCanonical;
-        Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, pName );
+        Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, *pSlot );
     }
-    Abc_NamStop( pNam );
+    ABC_FREE( pSlots );
     assert( Vec_PtrSize(pGia->vNamesIn) == Gia_ManCiNum(pGia) );
     assert( Vec_PtrSize(pGia->vNamesOut) == Gia_ManCoNum(pGia) );
     ABC_FREE( pGia->pName );

@@ -6,8 +6,7 @@ ABC_NAMESPACE_IMPL_START
 
 namespace CaDiCaL {
 
-Arena::Arena (Internal *i) {
-  memset (this, 0, sizeof *this);
+Arena::Arena (Internal *i) : from (), to () {
   internal = i;
 }
 

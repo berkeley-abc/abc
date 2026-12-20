@@ -150,9 +150,10 @@ static unsigned Imc_WalkRandom( unsigned * pSeed )
   SeeAlso     []
 
 ***********************************************************************/
-int Imc_ManWalkCached( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget, Aig_Man_t * pAig, Cnf_Dat_t * pCnf )
+int Imc_ManWalk( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget )
 {
-    int fOwn = pCnf == NULL;
+    Aig_Man_t * pAig = NULL;
+    Cnf_Dat_t * pCnf = NULL;
     CCaDiCaL * pCad = NULL;
     Vec_Int_t * vFlags = Vec_IntAlloc( 8 ), * vSoft = Vec_IntAlloc( 32 );
     Vec_Str_t * vState = NULL, * vHistory = NULL, * vSupport = NULL;
@@ -200,12 +201,9 @@ int Imc_ManWalkCached( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, a
     }
     if ( Vec_IntSize(vFlags) == 0 || Imc_WalkStop(&TimeStop) )
         goto finish;
-    if ( fOwn )
-    {
-        pAig = Gia_ManToAigSimple( pGia );
-        Aig_ManSetRegNum( pAig, 0 );
-        pCnf = Cnf_Derive( pAig, Aig_ManCoNum(pAig) );
-    }
+    pAig = Gia_ManToAigSimple( pGia );
+    Aig_ManSetRegNum( pAig, 0 );
+    pCnf = Cnf_Derive( pAig, Aig_ManCoNum(pAig) );
     pCad = ccadical_init();
     ccadical_set_option( pCad, "quiet", 1 );
     ccadical_set_option( pCad, "congruence", 0 );
@@ -336,27 +334,11 @@ finish:
     Vec_StrFreeP( &vHistory );
     if ( pCad )
         ccadical_release( pCad );
-    if ( fOwn && pCnf )
+    if ( pCnf )
         Cnf_DataFree( pCnf );
-    if ( fOwn && pAig )
+    if ( pAig )
         Aig_ManStop( pAig );
     return Result;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Runs guided simulation with an internally owned transition encoding.]
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-int Imc_ManWalk( Gia_Man_t * pGia, Imc_Par_t * pPars, abctime TimeStart, abctime Budget )
-{
-    return Imc_ManWalkCached( pGia, pPars, TimeStart, Budget, NULL, NULL );
 }
 
 ////////////////////////////////////////////////////////////////////////

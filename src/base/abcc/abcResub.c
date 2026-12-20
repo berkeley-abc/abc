@@ -1218,6 +1218,65 @@ usage:
 
 /**Function*************************************************************
 
+  Synopsis    [Runs MFS with the box interface in timing-manager order.]
+
+  Description [TIM uses PI, register output, box output order. A sequential XAIG with
+  explicit registers stores the register outputs last. Register boxes
+  already have the combinational order and require no permutation.]
+
+***********************************************************************/
+static Gia_Man_t * Abc_MfsOptimize( Gia_Man_t * g, Sfm_Par_t * pars, int nSide, int nRounds, int fSingle )
+{
+    extern Gia_Man_t * Gia_ManPerformMfs3( Gia_Man_t *, Sfm_Par_t *, int, int, int );
+    extern Gia_Man_t * Gia_ManPerformMfs( Gia_Man_t *, Sfm_Par_t * );
+    Gia_Man_t * p = g, * q;
+    int regs = Gia_ManRegNum(g);
+    if ( Gia_ManIsSeqWithBoxes(g) )
+    {
+        if ( !Gia_ManIsNormalized(g) )
+        {
+            Abc_Print(-1, "Boxed sequential MFS requires a normalized XAIG.\n");
+            return NULL;
+        }
+        p = Gia_ManDupUnshuffleInputs(g);
+        Gia_ManTransferMapping(p,g);
+        p->nRegs = 0; // DupUnshuffleInputs has already set the register count.
+        Gie_ManDupMetadata(p,g);
+    }
+    p->nRegs = 0;
+    q = nRounds ? Gia_ManPerformMfs3(p,pars,nSide,nRounds,fSingle) : Gia_ManPerformMfs(p,pars);
+    // Opaque box outputs are free variables inside SAT. Recheck both the
+    // real timing arcs and unit box depth before accepting a changed cover.
+    if ( q && Gia_ManBoxNum(p) && Gia_ManBoxNum(q) )
+    {
+        float delay = Gie_ManLutBoxDelay(q);
+        if ( delay < 0 || delay > Gie_ManLutBoxDelay(p) + pars->nGrowthLevel ||
+             Gia_ManLutLevelWithBoxes(q) > Gia_ManLutLevelWithBoxes(p) + pars->nGrowthLevel )
+        {
+            if ( pars->fVerbose ) Abc_Print( 1, "Retaining the input cover to preserve box timing.\n" );
+            Gia_ManStop(q);
+            q = Gia_ManDup(p);
+            q->vMapping = Vec_IntDup(p->vMapping);
+            Gie_ManDupMetadata(q,p);
+        }
+    }
+    Gia_ManSetRegNum(p,regs);
+    if ( q ) Gia_ManSetRegNum(q,regs);
+    if ( p != g )
+    {
+        Gia_ManStop(p);
+        if ( !q ) return NULL;
+        p = Gia_ManDupNormalize(q,0);
+        Gia_ManTransferMapping(p,q);
+        Gia_ManTransferTiming(p,q);
+        Gia_ManStop(q);
+        q = p;
+    }
+    return q;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Sweeps mapped LUTs using a persistent circuit SAT solver.]
 
   Description []
@@ -1229,10 +1288,9 @@ usage:
 ***********************************************************************/
 static int Abc_CommandAbc9Mfs3( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
-    extern Gia_Man_t * Gia_ManPerformMfs3( Gia_Man_t *, Sfm_Par_t *, int, int, int );
     Sfm_Par_t Pars, * pPars = &Pars;
     Gia_Man_t * pNew;
-    int c, nSideMax = 8, nRounds = 1, nRegs, fSingle = 0;
+    int c, nSideMax = 8, nRounds = 1, fSingle = 0;
     Sfm_ParSetDefault(pPars);
     pPars->nTfoLevMax = 5;
     pPars->nDepthMax = 100;
@@ -1279,9 +1337,9 @@ static int Abc_CommandAbc9Mfs3( Abc_Frame_t * pAbc, int argc, char ** argv )
         return 1;
     }
     if ( Gia_ManBufNum(pAbc->pGia) || Gia_ManHasChoices(pAbc->pGia) ||
-         Gia_ManMuxNum(pAbc->pGia) || Gia_ManXorNum(pAbc->pGia) || pAbc->pGia->pManTime || pAbc->pGia->pAigExtra )
+         Gia_ManMuxNum(pAbc->pGia) || Gia_ManXorNum(pAbc->pGia) )
     {
-        Abc_Print(-1,"&mfs3: Choices, explicit XOR/MUX nodes, barrier buffers, and timing boxes are not supported.\n");
+        Abc_Print(-1,"&mfs3: Choices, explicit XOR/MUX nodes and barrier buffers are not supported.\n");
         return 1;
     }
     if ( Gia_ManLutSizeMax(pAbc->pGia) > 15 )
@@ -1289,17 +1347,14 @@ static int Abc_CommandAbc9Mfs3( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print(-1,"&mfs3: LUTs with more than 15 inputs are not supported.\n");
         return 1;
     }
-    nRegs = Gia_ManRegNum(pAbc->pGia);
-    pAbc->pGia->nRegs = 0;
-    pNew = Gia_ManPerformMfs3(pAbc->pGia,pPars,nSideMax,nRounds,fSingle);
-    Gia_ManSetRegNum(pAbc->pGia,nRegs);
+    pNew = Abc_MfsOptimize(pAbc->pGia,pPars,nSideMax,nRounds,fSingle);
     if ( !pNew ) return 1;
-    Gia_ManSetRegNum(pNew,nRegs);
     Abc_FrameUpdateGia(pAbc,pNew);
     return 0;
 usage:
     Abc_Print(-2,"usage: &mfs3 [-WFDMLCNSR num] [-daesvh]\n");
     Abc_Print(-2,"\t         sweeps mapped LUTs using persistent circuit Glucose3 and bounded care\n");
+    Abc_Print( -2, "\t           only white boxes with at most 15 inputs contribute don't-cares\n" );
     Abc_Print(-2,"\t         resubstitutes LUTs with at most 8 inputs; larger LUTs are retained\n");
     Abc_Print(-2,"\t         by default an area-only sweep precedes the full sweep\n");
     Abc_Print(-2,"\t-W num : fanout depth in LUT levels, 0 disables ODCs (0..32) [default = %d]\n",pPars->nTfoLevMax);
@@ -1332,7 +1387,6 @@ usage:
 ***********************************************************************/
 int Abc_CommandAbc9Mfs( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
-    extern Gia_Man_t * Gia_ManPerformMfs( Gia_Man_t * p, Sfm_Par_t * pPars );
     Gia_Man_t * pTemp; int c;
     Sfm_Par_t Pars, * pPars = &Pars;
     Sfm_ParSetDefault( pPars );
@@ -1468,28 +1522,15 @@ int Abc_CommandAbc9Mfs( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Abc_CommandAbc9Mfs(): The current mapping has nodes with more than 15 inputs. Cannot use \"mfs\".\n" );
         return 0;
     }
-//    if ( pAbc->pGia->pAigExtra && Gia_ManPiNum(pAbc->pGia->pAigExtra) > 6 )
-//    {
-//        Abc_Print( -1, "Abc_CommandAbc9Mfs(): The current white-boxes have more than 6 inputs. Cannot use \"mfs\".\n" );
-//        return 0;
-//    }
-    if ( Gia_ManRegNum(pAbc->pGia) == 0 )
-        pTemp = Gia_ManPerformMfs( pAbc->pGia, pPars );
-    else
-    {
-        int nRegs = Gia_ManRegNum(pAbc->pGia);
-        pAbc->pGia->nRegs = 0;
-        pTemp = Gia_ManPerformMfs( pAbc->pGia, pPars );
-        Gia_ManSetRegNum( pAbc->pGia, nRegs );
-        if ( pTemp )
-            Gia_ManSetRegNum( pTemp, nRegs );
-    }
+    pTemp = Abc_MfsOptimize(pAbc->pGia,pPars,0,0,0);
+    if ( !pTemp ) return 1;
     Abc_FrameUpdateGia( pAbc, pTemp );
     return 0;
 
 usage:
     Abc_Print( -2, "usage: &mfs [-WFDMLCN <num>] [-daeblvwh]\n" );
     Abc_Print( -2, "\t           performs don't-care-based optimization of logic networks\n" );
+    Abc_Print( -2, "\t           only white boxes with at most 15 inputs contribute don't-cares\n" );
     Abc_Print( -2, "\t-W <num> : the number of levels in the TFO cone (0 <= num) [default = %d]\n",             pPars->nTfoLevMax );
     Abc_Print( -2, "\t-F <num> : the max number of fanouts to skip (1 <= num) [default = %d]\n",                pPars->nFanoutMax );
     Abc_Print( -2, "\t-D <num> : the max depth nodes to try (0 = no limit) [default = %d]\n",                   pPars->nDepthMax );
@@ -1720,6 +1761,7 @@ usage:
     Abc_Print( -2, "\t           delay mode includes structural choices and a final SAT/IF area pass\n" );
     Abc_Print( -2, "\t           unmapped inputs are first mapped with &if -K; input LUTs must fit K\n" );
     Abc_Print( -2, "\t           XAIG boxes are preserved; depth includes one level per box arc (levB)\n" );
+    Abc_Print( -2, "\t           only white boxes with at most 15 inputs contribute don't-cares\n" );
     Abc_Print( -2, "\t-K <num> : the target LUT size (2 <= num <= 6) [default = %d]\n",                        pPars->nLutSize );
     Abc_Print( -2, "\t-S <num> : the LUT structure size for delay search (1 <= num <= 3) [default = %d]\n",     pPars->nLutNum );
     Abc_Print( -2, "\t-N <num> : the cut size for delay search (K <= num <= 10) [default = %d]\n",             pPars->nCutSize );

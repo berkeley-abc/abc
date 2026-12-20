@@ -1163,6 +1163,7 @@ static inline sn_module_id_t sn_design_opt_dff_module(sn_design_t* design, sn_mo
     design->modules.size--;
     sn_name_remove_last(&design->names, temporary_name_id);
     source->copy_module = mapped_id;
+    sn_place_notify_remap(design, source, final_module, mapped_id);
     assert(sn_module_is_topo(final_module));
 
     // Analysis appends fresh constants to the source module after its PO
@@ -1227,7 +1228,8 @@ static inline sn_module_id_t sn_design_opt_dff_hierarchy(sn_design_t* design, sn
                                                          sn_dff_map_stats_t* returned_stats)
 {
     assert(design && top_id < design->modules.size && options);
-    sn_dff_map_stats_t stats = {0};
+    sn_dff_map_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
     sn_dff_count_regs(design, top_id, &stats.regs_before, &stats.reg_bits_before);
 
     size_t original_count = design->modules.size;

@@ -26,10 +26,10 @@
 
 ABC_NAMESPACE_IMPL_START
 
-extern int CecZ_ManComputeEquivs( Gia_Man_t * p, Vec_Int_t * vOrigins, Vec_Int_t * vEquivs, int nConfs, int nConfsChoice,
-                                  int fVerbose );
-extern Gia_Man_t * Gia_ManDc3SnapshotsMore( Gia_Man_t * p, int fKeep, int fVerbose, Gia_Man_t ** ppSnapshot,
-                                            Vec_Ptr_t * vLabels, int fMore );
+extern int CecZ_ManComputeEquivsTimed( Gia_Man_t * p, Vec_Int_t * vOrigins, Vec_Int_t * vEquivs, int nConfs, int nConfsChoice,
+                                  int fVerbose, abctime Deadline );
+extern Gia_Man_t * Gia_ManDc3SnapshotsTimed( Gia_Man_t * p, int fKeep, int fVerbose, Gia_Man_t ** ppSnapshot,
+                                            Vec_Ptr_t * vLabels, int fMore, abctime Deadline );
 extern void Gia_ManRemoveBadChoices( Gia_Man_t * p );
 
 /**Function*************************************************************
@@ -484,7 +484,7 @@ static void Dch2_AddLocal( Gia_Man_t * p, int fVerbose )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * Dch2_Collect( Gia_Man_t * p, int nSnapshots )
+static Gia_Man_t * Dch2_Collect( Gia_Man_t * p, int nSnapshots, int fUseClassHead )
 {
     Gia_Man_t * q = Gia_ManStart( Gia_ManObjNum( p ) );
     Vec_Int_t * vTail = Vec_IntStart( Gia_ManObjNum( p ) );
@@ -514,10 +514,13 @@ static Gia_Man_t * Dch2_Collect( Gia_Man_t * p, int nSnapshots )
              Gia_ObjIsAnd( Gia_ManObj( q, Lit >> 1 ) ) && !Gia_ObjHasRepr( q, Lit >> 1 ) && !Gia_ObjNext( q, Lit >> 1 ) )
         {
             // Choice links store IDs; the mapper recovers polarity from phases.
-            Prev = Vec_IntEntry( vTail, Root >> 1 );
-            Gia_ObjSetNext( q, Prev ? Prev : Root >> 1, Lit >> 1 );
-            Vec_IntWriteEntry( vTail, Root >> 1, Lit >> 1 );
-            Gia_ObjSetRepr( q, Lit >> 1, Root >> 1 );
+            // Hashing another snapshot may reuse a member as its root.
+            // Append at the class tail to preserve the member's existing successor.
+            int Head = fUseClassHead ? Gia_ObjReprSelf( q, Root >> 1 ) : Root >> 1;
+            Prev = Vec_IntEntry( vTail, Head );
+            Gia_ObjSetNext( q, Prev ? Prev : Head, Lit >> 1 );
+            Vec_IntWriteEntry( vTail, Head, Lit >> 1 );
+            Gia_ObjSetRepr( q, Lit >> 1, Head );
         }
         o->Value = Root;
     }
@@ -684,7 +687,7 @@ static Gia_Man_t * Dch2_Export( Gia_Man_t * p )
 
 ***********************************************************************/
 static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int nConfsChoice, int fKeepLevel,
-                                 int fSweep, int fMore, int fVerbose )
+                                 int fSweep, int fMore, int fVerbose, abctime Deadline, Gia_Man_t * pExtra )
 {
     Gia_Man_t *pLast, *pMiddle = NULL, *pMiter, *pChoices, *pNew;
     Vec_Ptr_t *vSnapshots, *vLabels;
@@ -696,9 +699,13 @@ static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int 
     if ( !p || ( nSnapshots != 2 && nSnapshots != 3 ) || nConfs < 0 || nConfsChoice < 0 || Gia_ManHasChoices( p ) ||
          Gia_ManMuxNum( p ) || Gia_ManXorNum( p ) || Gia_ManBufNum( p ) || Gia_ManObjNum( p ) > INT_MAX / 16 )
         return NULL;
+    if ( pExtra && ( !fSweep || Gia_ManHasChoices( pExtra ) || Gia_ManMuxNum( pExtra ) || Gia_ManXorNum( pExtra ) ||
+                     Gia_ManBufNum( pExtra ) || Gia_ManRegNum( pExtra ) || Gia_ManRegNum( p ) ||
+                     Gia_ManCiNum( pExtra ) != Gia_ManCiNum( p ) || Gia_ManCoNum( pExtra ) != Gia_ManCoNum( p ) ) )
+        return NULL;
     if ( Gia_ManIsSeqWithBoxes( p ) && !Gia_ManIsNormalized( p ) ) return NULL;
     vLabels = Vec_PtrAlloc( nSnapshots );
-    pLast = Gia_ManDc3SnapshotsMore( p, fKeepLevel, fVerbose, &pMiddle, vLabels, fMore );
+    pLast = Gia_ManDc3SnapshotsTimed( p, fKeepLevel, fVerbose, &pMiddle, vLabels, fMore, Deadline );
     if ( !pLast )
     {
         if ( pMiddle ) Gia_ManStop( pMiddle );
@@ -717,6 +724,12 @@ static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int 
     }
     else
         Vec_PtrPush( vSnapshots, p );
+    if ( pExtra )
+    {
+        // Unlabeled: only simulation and SAT relate the extra structure to the others.
+        Vec_PtrPush( vSnapshots, pExtra );
+        Vec_PtrPushFirst( vLabels, Vec_IntStartFull( Gia_ManObjNum( pExtra ) ) );
+    }
     Merge = Abc_Clock();
     pMiter = Gia_ManChoiceMiter( vSnapshots );
     vOrigins = Vec_IntStart( Gia_ManObjNum( pMiter ) );
@@ -740,7 +753,7 @@ static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int 
         // Identity here adds no unproved relation to those exact merges.
         for ( k = 0; k < Gia_ManObjNum(pReduced); k++ ) Vec_IntPush( vEquivs, 2*k );
     }
-    else if ( !CecZ_ManComputeEquivs( pReduced, vOrigins, vEquivs, nConfs, nConfsChoice, fVerbose ) )
+    else if ( !CecZ_ManComputeEquivsTimed( pReduced, vOrigins, vEquivs, nConfs, nConfsChoice, fVerbose, Deadline ) )
     {
         Gia_ManStop( pMiter );
         Gia_ManStop( pReduced );
@@ -758,7 +771,7 @@ static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int 
     Vec_IntFree( vOrigins );
     Sweep = Abc_Clock() - Sweep;
     Export = Abc_Clock();
-    pChoices = Dch2_Collect( pMiter, nSnapshots );
+    pChoices = Dch2_Collect( pMiter, nSnapshots, Deadline != 0 );
     Gia_ManStop( pMiter );
     Dch2_AddLocal( pChoices, fVerbose );
     pNew = Dch2_Export( pChoices );
@@ -780,6 +793,16 @@ static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int 
 
 /**Function*************************************************************
 
+  Synopsis    [Collects choices from two or three snapshots under a deadline.]
+
+***********************************************************************/
+Gia_Man_t * Gia_ManDch2SnapshotsTimed( Gia_Man_t * p, int nSnapshots, int fKeepLevel, abctime Deadline )
+{
+    return Dch2_Perform( p, nSnapshots, 100, 30, fKeepLevel, 1, 0, 0, Deadline, NULL );
+}
+
+/**Function*************************************************************
+
   Synopsis    [Collects construction and SAT-proved synthesis choices.]
 
   Description [Preserves the existing DCH2 command and resource limits.]
@@ -789,9 +812,14 @@ static Gia_Man_t * Dch2_Perform( Gia_Man_t * p, int nSnapshots, int nConfs, int 
   SeeAlso     []
 
 ***********************************************************************/
+Gia_Man_t * Gia_ManDch2Timed( Gia_Man_t * p, int fKeepLevel, abctime Deadline )
+{
+    return Dch2_Perform( p, 2, 100, 30, fKeepLevel, 1, 0, 0, Deadline, NULL );
+}
+
 Gia_Man_t * Gia_ManDch2( Gia_Man_t * p, int nSnapshots, int nConfs, int nConfsChoice, int fKeepLevel, int fVerbose )
 {
-    return Dch2_Perform( p, nSnapshots, nConfs, nConfsChoice, fKeepLevel, 1, 0, fVerbose );
+    return Dch2_Perform( p, nSnapshots, nConfs, nConfsChoice, fKeepLevel, 1, 0, fVerbose, 0, NULL );
 }
 
 /**Function*************************************************************
@@ -808,9 +836,33 @@ Gia_Man_t * Gia_ManDch2( Gia_Man_t * p, int nSnapshots, int nConfs, int nConfsCh
   SeeAlso     []
 
 ***********************************************************************/
+Gia_Man_t * Gia_ManDch2ConstructTimed( Gia_Man_t * p, int fKeepLevel, int fVerbose, abctime Deadline )
+{
+    return Dch2_Perform( p, 2, 0, 0, fKeepLevel, 0, 1, fVerbose, Deadline, NULL );
+}
+
 Gia_Man_t * Gia_ManDch2Construct( Gia_Man_t * p, int fKeepLevel, int fVerbose )
 {
-    return Dch2_Perform( p, 2, 0, 0, fKeepLevel, 0, 1, fVerbose );
+    return Gia_ManDch2ConstructTimed( p, fKeepLevel, fVerbose, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Construction-proved choices that keep the input structure.]
+
+  Description [Like Gia_ManDch2Construct, plus the input itself as a third
+  snapshot. A non-NULL pExtra, with the same interface and function, joins
+  as a fourth snapshot; simulation and SAT (the &dch2 default limits) then
+  relate it to the others, and may also add relations among the rest.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+Gia_Man_t * Gia_ManDch2ConstructWith( Gia_Man_t * p, Gia_Man_t * pExtra, int fKeepLevel, int fVerbose )
+{
+    return Dch2_Perform( p, 3, 100, 30, fKeepLevel, pExtra != NULL, 1, fVerbose, 0, pExtra );
 }
 
 /**Function*************************************************************
@@ -827,7 +879,7 @@ Gia_Man_t * Gia_ManDch2Construct( Gia_Man_t * p, int fKeepLevel, int fVerbose )
 ***********************************************************************/
 Gia_Man_t * Gia_ManDch2DeriveChoices( Gia_Man_t * p )
 {
-    Gia_Man_t * q = Dch2_Collect( p, 1 );
+    Gia_Man_t * q = Dch2_Collect( p, 1, 0 );
     Gia_Man_t * r = Dch2_Export( q );
     Gia_ManStop( q );
     if ( r ) Gia_ManSetRegNum( r, Gia_ManRegNum(p) );

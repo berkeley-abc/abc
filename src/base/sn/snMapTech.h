@@ -1784,7 +1784,8 @@ static inline sn_module_id_t sn_design_map_tech_internal(sn_design_t* design, sn
                     }
             if (!plannable)
                 continue;
-            sn_tech_mem_plan_t plan = {0};
+            sn_tech_mem_plan_t plan;
+            memset(&plan, 0, sizeof(plan));
             plan.memory = memory;
             plan.memory_in = memory_in;
             plan.read = reads_found[0];
@@ -2382,6 +2383,7 @@ static inline sn_module_id_t sn_design_map_tech_internal(sn_design_t* design, sn
     design->modules.size--;
     sn_name_remove_last(&design->names, temporary_name_id);
     source->copy_module = mapped_id;
+    sn_place_notify_remap(design, source, final_module, mapped_id);
     assert(sn_module_is_topo(final_module));
 
     free(omit);
@@ -2448,7 +2450,8 @@ static inline void sn_tech_count_hierarchy_instances(const sn_design_t* design, 
             }
             continue;
         }
-        sn_tech_map_stats_t total = {0};
+        sn_tech_map_stats_t total;
+        memset(&total, 0, sizeof(total));
         for (size_t i = 0; i < module->type_objects[SN_INST].size; i++)
         {
             sn_module_id_t child_id = sn_inst_module_id(module, sn_vec_at(sn_obj_id_t, &module->type_objects[SN_INST], i));
@@ -2554,6 +2557,8 @@ static inline sn_module_id_t sn_design_map_tech_hierarchy(sn_design_t* design, s
                 free(discarded);
             }
             design->modules.size = original_count;
+            if (design->placement)
+                design->placement_hooks->truncate(design->placement, original_count);
             for (sn_module_id_t reachable = 0; reachable < original_count; reachable++)
                 if (states[reachable])
                 {
@@ -2581,7 +2586,8 @@ static inline sn_module_id_t sn_design_map_tech_hierarchy(sn_design_t* design, s
         }
     }
 
-    sn_tech_map_stats_t stats = {0};
+    sn_tech_map_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
     sn_module_id_t result = replacements[top_id];
     sn_tech_count_hierarchy_instances(design, result, &stats);
     sn_vec_destroy(&postorder);

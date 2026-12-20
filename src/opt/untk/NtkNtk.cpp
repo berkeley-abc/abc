@@ -1213,7 +1213,7 @@ void ComputeMaxBW(Wlc_Ntk_t * p, const vector<int>& vec_ids, int& max_input_bw, 
     }
 }
 
-// Solves a bit-blasted abstraction using PDR2.
+// Solves a bit-blasted abstraction using &pdr.
 // The backend is fixed. The caller owns the returned trace, whose inputs and initial registers
 // follow the original abstraction.
 // Replaces the caller's counterexample and honors cancellation.
@@ -1248,6 +1248,7 @@ int SolveAbstractModel( Wlc_Ntk_t * pNtk, Abc_Cex_t ** ppCex, const string * pFi
     if ( pAig->pSpec == NULL )
         pAig->pSpec = Abc_UtilStrsav( pSolve->pName ? pSolve->pName : pSolve->pSpec );
     Pdr2_ManSetDefaultParams( &Pars );
+    Pars.iSchedule = PDR2_SCHED_AMPDR_CHECKED;
     Pars.nTimeOut = Abc_MaxInt( 0, nTimeOut );
     Pars.fVerifyComplete = 1;
     Pars.RunId = RunId;
@@ -1260,7 +1261,7 @@ int SolveAbstractModel( Wlc_Ntk_t * pNtk, Abc_Cex_t ** ppCex, const string * pFi
             *ppCex = Abc_CexDup( pAig->pSeqModel, Gia_ManRegNum(pGia) );
         if ( !*ppCex || !Gia_ManVerifyCex(pGia, *ppCex, 0) )
         {
-            Abc_Print( 1, "Warning: UFAR rejected a counterexample from PDR2.\n" );
+            Abc_Print( 1, "Warning: UFAR rejected a counterexample from &pdr.\n" );
             Abc_CexFreeP( ppCex );
             Result = -1;
         }

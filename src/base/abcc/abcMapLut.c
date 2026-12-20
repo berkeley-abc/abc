@@ -17,6 +17,7 @@
 ***********************************************************************/
 
 #include "abcc.h"
+#include "bool/lms/lms.h"
 #include "base/main/mainInt.h"
 #include "aig/gia/giaAig.h"
 #include "map/fpga/fpga.h"
@@ -31,7 +32,8 @@ ABC_NAMESPACE_IMPL_START
 ///                           DECLARATIONS                           ///
 ////////////////////////////////////////////////////////////////////////
 
-static int Abc_CommandLutAbsorb                ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandLutAbsorb              ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandLutResyn               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutpack                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutmin                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandTrace                  ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -44,6 +46,7 @@ static int Abc_CommandSuperChoiceLut         ( Abc_Frame_t * pAbc, int argc, cha
 //static int Abc_CommandFpga                   ( Abc_Frame_t * pAbc, int argc, char ** argv );
 //static int Abc_CommandFpgaFast               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandIf                     ( Abc_Frame_t * pAbc, int argc, char ** argv );
+extern int Abc_CommandDaomap                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandIfif                   ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandSeqFpga                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9False              ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -55,6 +58,7 @@ static int Abc_CommandAbc9Iff                ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Iiff               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9If2                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9If3                ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9If4                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9If2Old             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Sif                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Jf                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -65,6 +69,7 @@ static int Abc_CommandAbc9Of                 ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Pack               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Edge               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9SatLut             ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9LutAbsorb          ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9LNetMap            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Unmap              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Trace              ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -85,6 +90,7 @@ static int Abc_CommandAbc9Trace              ( Abc_Frame_t * pAbc, int argc, cha
 void Abc_InitMapLut( Abc_Frame_t * pAbc )
 {
     Cmd_CommandAdd( pAbc, "Synthesis",    "lutabsorb",     Abc_CommandLutAbsorb,        1 );
+    Cmd_CommandAdd( pAbc, "Synthesis",    "lutresyn",      Abc_CommandLutResyn,         1 );
     Cmd_CommandAdd( pAbc, "Synthesis",    "lutpack",       Abc_CommandLutpack,          1 );
     Cmd_CommandAdd( pAbc, "Synthesis",    "lutmin",        Abc_CommandLutmin,           1 );
     Cmd_CommandAdd( pAbc, "Synthesis",    "trace",         Abc_CommandTrace,            0 );
@@ -97,6 +103,7 @@ void Abc_InitMapLut( Abc_Frame_t * pAbc )
 //    Cmd_CommandAdd( pAbc, "FPGA mapping", "fpga",          Abc_CommandFpga,             1 );
 //    Cmd_CommandAdd( pAbc, "FPGA mapping", "ffpga",         Abc_CommandFpgaFast,         1 );
     Cmd_CommandAdd( pAbc, "FPGA mapping", "if",            Abc_CommandIf,               1 );
+    Cmd_CommandAdd( pAbc, "FPGA mapping", "daomap",        Abc_CommandDaomap,           1 );
     Cmd_CommandAdd( pAbc, "FPGA mapping", "ifif",          Abc_CommandIfif,             1 );
 //    Cmd_CommandAdd( pAbc, "Sequential",   "sfpga",         Abc_CommandSeqFpga,          1 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&false",        Abc_CommandAbc9False,        0 );
@@ -108,6 +115,7 @@ void Abc_InitMapLut( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&iiff",         Abc_CommandAbc9Iiff,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&if2",          Abc_CommandAbc9If2,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&if3",          Abc_CommandAbc9If3,          0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&if4",          Abc_CommandAbc9If4,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&if2old",       Abc_CommandAbc9If2Old,       0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&sif",          Abc_CommandAbc9Sif,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&jf",           Abc_CommandAbc9Jf,           0 );
@@ -118,6 +126,7 @@ void Abc_InitMapLut( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&pack",         Abc_CommandAbc9Pack,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&edge",         Abc_CommandAbc9Edge,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&satlut",       Abc_CommandAbc9SatLut,       0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&lutabsorb",    Abc_CommandAbc9LutAbsorb,    0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&lnetmap",      Abc_CommandAbc9LNetMap,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&unmap",        Abc_CommandAbc9Unmap,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&trace",        Abc_CommandAbc9Trace,        0 );
@@ -240,6 +249,152 @@ usage:
     Abc_Print( -2, "\t-R num : the number of passes [default = %d]\n", nRounds );
     Abc_Print( -2, "\t-v     : toggles printing verbose information [default = %s]\n", fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );
+    Abc_Print( -2, "\t\n" );
+    Abc_Print( -2, "\t         This command was contributed by Longfei Fan.\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reduces the LUT count by post-mapping decomposition.]
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Abc_CommandLutResyn( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Abc_Ntk_t * pNtk = Abc_FrameReadNtk(pAbc);
+    If_LibLut_t * pLutLib = (If_LibLut_t *)Abc_FrameReadLibLut();
+    int c, nInit, nRemoved;
+    int nLutSize     = 6;
+    int nRounds      = 1;
+    int nGrowthLevel = 0;
+    int nMaxLuts     = 2;
+    int nMaxExtLuts  = 0;
+    int fVerbose     = 0;
+    float AreaGain   = 0.0;
+
+    Extra_UtilGetoptReset();
+    while ( ( c = Extra_UtilGetopt( argc, argv, "KRLMQvh" ) ) != EOF )
+    {
+        switch ( c )
+        {
+        case 'K':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-K\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nLutSize = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nLutSize < 2 || nLutSize > 6 )
+                goto usage;
+            // the library only applies at the size it was built for
+            pLutLib = NULL;
+            break;
+        case 'R':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-R\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nRounds = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nRounds < 1 )
+                goto usage;
+            break;
+        case 'L':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-L\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nGrowthLevel = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nGrowthLevel < 0 )
+                goto usage;
+            break;
+        case 'M':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-M\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nMaxLuts = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nMaxLuts < 1 || nMaxLuts > 2 )
+                goto usage;
+            break;
+        case 'Q':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-Q\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nMaxExtLuts = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nMaxExtLuts < 0 )
+                goto usage;
+            break;
+        case 'v':
+            fVerbose ^= 1;
+            break;
+        case 'h':
+            goto usage;
+        default:
+            goto usage;
+        }
+    }
+
+    if ( pNtk == NULL )
+    {
+        Abc_Print( -1, "Empty network.\n" );
+        return 1;
+    }
+    if ( !Abc_NtkIsLogic(pNtk) )
+    {
+        Abc_Print( -1, "The network should be a LUT-mapped logic network.\n" );
+        return 1;
+    }
+    if ( !Abc_NtkHasAig(pNtk) && !Abc_NtkToAig(pNtk) )
+    {
+        Abc_Print( -1, "Converting node functions to AIGs has failed.\n" );
+        return 1;
+    }
+    // The library is used only when it covers the network.  ABC starts with a
+    // built-in 4-LUT library, and a 6-LUT network under it would reject almost
+    // every rewrite, silently turning the default run into a no-op.
+    if ( pLutLib && pLutLib->LutMax < Abc_NtkGetFaninMax(pNtk) )
+        pLutLib = NULL;
+    nInit = Abc_NtkNodeNum(pNtk);
+    nRemoved = Abc_NtkLutResyn( pNtk, nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, fVerbose, pLutLib, &AreaGain );
+    if ( fVerbose )
+    {
+        Abc_Print( 1, "lutresyn: K=%d R=%d L=%d M=%d Q=%d  nodes %d -> %d (-%d)",
+            nLutSize, nRounds, nGrowthLevel, nMaxLuts, nMaxExtLuts, nInit, Abc_NtkNodeNum(pNtk), nRemoved );
+        if ( pLutLib )
+            Abc_Print( 1, "  area gain %.2f", AreaGain );
+        Abc_Print( 1, "\n" );
+    }
+    return 0;
+
+usage:
+    Abc_Print( -2, "usage: lutresyn [-KRLMQ num] [-vh]\n" );
+    Abc_Print( -2, "\t         reduces the LUT count by re-implementing fanout-free cones with up to M LUTs\n" );
+    Abc_Print( -2, "\t-K num : the max LUT size, 2..6 [default = %d]\n", 6 );
+    Abc_Print( -2, "\t-R num : the number of passes [default = %d]\n", nRounds );
+    Abc_Print( -2, "\t-L num : the allowed increase of the logic level [default = %d]\n", nGrowthLevel );
+    Abc_Print( -2, "\t-M num : the max number of LUTs produced per cone, 1..2 [default = %d]\n", 2 );
+    Abc_Print( -2, "\t-Q num : the max number of absorbed nodes with fanouts outside the MFFC [default = %d]\n", nMaxExtLuts );
+    Abc_Print( -2, "\t         a LUT library installed by \"read_lut\" makes the rewrites minimize LUT area\n" );
+    Abc_Print( -2, "\t-v     : toggles printing verbose information [default = %s]\n", fVerbose? "yes": "no" );
+    Abc_Print( -2, "\t-h     : print the command usage\n" );
+    Abc_Print( -2, "\t\n" );
+    Abc_Print( -2, "\t         This command was contributed by Longfei Fan.\n" );
     return 1;
 }
 
@@ -3409,7 +3564,6 @@ int Abc_CommandAbc9If( Abc_Frame_t * pAbc, int argc, char ** argv )
     {
         if ( !Abc_NtkRecIsRunning3() )
         {
-            extern int Abc_NtkRecStartBuiltin3( FILE * pOut, FILE * pError );
             if ( pPars->nLutSize != 6 )
             {
                 Abc_Print(-1, "Built-in LMS library has 6 inputs, but the selected cut size is %d. Use -K 6 or load a matching external LMS library.\n", pPars->nLutSize);
@@ -3770,7 +3924,7 @@ usage:
 
 /**Function*************************************************************
 
-  Synopsis    []
+  Synopsis    [Parses the options and runs the selected LUT mapper.]
 
   Description []
 
@@ -3779,17 +3933,19 @@ usage:
   SeeAlso     []
 
 ***********************************************************************/
-int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Abc_CommandAbc9If3Int( Abc_Frame_t * pAbc, int argc, char ** argv, int fV4 )
 {
     If3_Par_t Pars, * pPars = &Pars;
     Gia_Man_t * pNew;
     char * pEnd;
     long Value;
     double Delay;
+    int fArithmetic = 1;
     int c;
     If3_ManSetDefaultPars( pPars );
+    if ( fV4 ) pPars->nRemapIters = -1;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "KCFARDmadrspvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fV4 ? "KCFAREDmadrsbpvh" : "KCFARDmadrspvh")) != EOF )
     {
         switch ( c )
         {
@@ -3798,6 +3954,7 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'F':
         case 'A':
         case 'R':
+        case 'E':
             if ( globalUtilOptind >= argc ) goto usage;
             Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
             if ( pEnd == argv[globalUtilOptind] || *pEnd || Value < 0 || Value > 1000 ) goto usage;
@@ -3814,6 +3971,7 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
             }
             else if ( c == 'F' ) pPars->nFlowIters = (int)Value;
             else if ( c == 'A' ) pPars->nAreaIters = (int)Value;
+            else if ( c == 'E' ) pPars->nRemapIters = (int)Value;
             else pPars->nExploreIters = (int)Value;
             break;
         case 'D':
@@ -3824,6 +3982,7 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
             pPars->DelayTarget = (float)Delay;
             break;
         case 'm': pPars->fCutMin ^= 1; break;
+        case 'b': fArithmetic ^= 1; break;
         case 'a': pPars->fArea ^= 1; break;
         case 'd': pPars->fDiverse ^= 1; break;
         case 'r': pPars->fReverse ^= 1; break;
@@ -3839,15 +3998,41 @@ int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Empty GIA network.\n" );
         return 1;
     }
-    pNew = If3_ManPerformMapping( pAbc->pGia, pPars );
+    pNew = fV4 ? If4_ManPerformMapping( pAbc->pGia, pPars, fArithmetic ) :
+                 If3_ManPerformMapping( pAbc->pGia, pPars );
     if ( pNew == NULL )
     {
-        Abc_Print( -1, "Abc_CommandAbc9If3(): LUT mapping has failed.\n" );
+        Abc_Print( -1, "&if%d: LUT mapping has failed.\n", fV4 ? 4 : 3 );
         return 1;
     }
+    if ( !pPars->fArea && pPars->DelayTarget > 0 && pPars->Delay > pPars->DelayTarget + 1.e-4f )
+        Abc_Print( 0, "&if%d: achieved delay %.3f exceeds target %.3f.\n", fV4 ? 4 : 3, pPars->Delay, pPars->DelayTarget );
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
+    if ( fV4 )
+    {
+        Abc_Print( -2, "usage: &if4 [-KCFARE <num>] [-D float] [-madrsbpvh]\n" );
+        Abc_Print( -2, "\t           maps LUTs using shared control functions and arithmetic covers\n" );
+        Abc_Print( -2, "\t-K <num> : maximum LUT size (2 to 6) [default = 6]\n" );
+        Abc_Print( -2, "\t-C <num> : cut limit per node (1 to 32) [default = 8]\n" );
+        Abc_Print( -2, "\t-F <num> : number of area flow rounds [default = 2]\n" );
+        Abc_Print( -2, "\t-A <num> : number of exact area recovery rounds [default = 1]\n" );
+        Abc_Print( -2, "\t-R <num> : number of additional sharing recovery rounds [default = 0]\n" );
+        Abc_Print( -2, "\t-E <num> : maximum packed-cover remaps (0 disables) [default = auto]\n" );
+        Abc_Print( -2, "\t           auto tries one remap on dense 6-LUT covers without -D\n" );
+        Abc_Print( -2, "\t-D float : mapping delay constraint [default = best found]\n" );
+        Abc_Print( -2, "\t-m       : toggle truth-table cuts and support minimization [default = yes]\n" );
+        Abc_Print( -2, "\t-a       : toggle area-only mapping [default = no]\n" );
+        Abc_Print( -2, "\t-d       : toggle retaining a delay alternative [default = yes]\n" );
+        Abc_Print( -2, "\t-r       : toggle reverse exact area recovery [default = yes]\n" );
+        Abc_Print( -2, "\t-s       : toggle synthesis alternatives [default = yes]\n" );
+        Abc_Print( -2, "\t-b       : toggle arithmetic matching with 6-LUT packing [default = yes]\n" );
+        Abc_Print( -2, "\t-p       : toggle LUT network resynthesis [default = yes]\n" );
+        Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
+        Abc_Print( -2, "\t-h       : print the command usage\n" );
+        return 1;
+    }
     Abc_Print( -2, "usage: &if3 [-KCFAR num] [-D float] [-madrspvh]\n" );
     Abc_Print( -2, "\t           performs delay-constrained LUT area recovery on the GIA\n" );
     Abc_Print( -2, "\t           uses construction-proved alternatives and LUT-directed resynthesis\n" );
@@ -3862,11 +4047,31 @@ usage:
     Abc_Print( -2, "\t-a       : toggles area-only mapping [default = %s]\n", pPars->fArea ? "yes" : "no" );
     Abc_Print( -2, "\t-d       : toggles retaining a delay alternative [default = %s]\n", pPars->fDiverse ? "yes" : "no" );
     Abc_Print( -2, "\t-r       : toggles reverse exact-area recovery [default = %s]\n", pPars->fReverse ? "yes" : "no" );
-    Abc_Print( -2, "\t-s       : toggles synthesis alternatives for plain AIGs [default = %s]\n", pPars->fSynthesis ? "yes" : "no" );
+    Abc_Print( -2, "\t-s       : toggles construction-proved synthesis alternatives [default = %s]\n", pPars->fSynthesis ? "yes" : "no" );
     Abc_Print( -2, "\t-p       : toggles LUT-network resynthesis [default = %s]\n", pPars->fPack ? "yes" : "no" );
     Abc_Print( -2, "\t-v       : toggles printing verbose information [default = %s]\n", pPars->fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-h       : print the command usage\n" );
     return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs delay-constrained LUT area recovery.]
+
+***********************************************************************/
+int Abc_CommandAbc9If3( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9If3Int( pAbc, argc, argv, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs LUT mapping with shared control functions.]
+
+***********************************************************************/
+int Abc_CommandAbc9If4( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9If3Int( pAbc, argc, argv, 1 );
 }
 
 /**Function*************************************************************
@@ -5504,11 +5709,128 @@ usage:
   SeeAlso     []
 
 ***********************************************************************/
+int Abc_CommandAbc9LutAbsorb( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    extern int Gia_ManLutAbsorb( Gia_Man_t * p, int nLutSize, int nFanoutMax, int nRounds, int fVerbose, If_LibLut_t * pLutLib, float * pfAreaGain );
+    Gia_Man_t * pGia = pAbc->pGia;
+    If_LibLut_t * pLutLib = (If_LibLut_t *)Abc_FrameReadLibLut();
+    int c, nInit, nRemoved, nLutSizeMax;
+    int nLutSize   = pLutLib? Abc_MinInt(6, pLutLib->LutMax) : 6;
+    int nFanoutMax = 8;
+    int nRounds    = 1;
+    int fVerbose   = 0;
+    float AreaGain = 0.0;
+
+    Extra_UtilGetoptReset();
+    while ( ( c = Extra_UtilGetopt( argc, argv, "KMRvh" ) ) != EOF )
+    {
+        switch ( c )
+        {
+        case 'K':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-K\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nLutSize = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nLutSize < 2 || nLutSize > IF_MAX_LUTSIZE )
+            {
+                Abc_Print( -1, "The LUT size (%d) should be between 2 and %d.\n", nLutSize, IF_MAX_LUTSIZE );
+                return 1;
+            }
+            // if the LUT size is specified, disable the library
+            pLutLib = NULL;
+            break;
+        case 'M':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-M\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nFanoutMax = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nFanoutMax < 2 )
+                goto usage;
+            break;
+        case 'R':
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-R\" should be followed by an integer.\n" );
+                goto usage;
+            }
+            nRounds = atoi(argv[globalUtilOptind]);
+            globalUtilOptind++;
+            if ( nRounds < 1 )
+                goto usage;
+            break;
+        case 'v':
+            fVerbose ^= 1;
+            break;
+        case 'h':
+            goto usage;
+        default:
+            goto usage;
+        }
+    }
+
+    if ( pGia == NULL )
+    {
+        Abc_Print( -1, "Empty GIA network.\n" );
+        return 1;
+    }
+    if ( !Gia_ManHasMapping(pGia) )
+    {
+        Abc_Print( -1, "The current AIG has no LUT mapping. Run \"&if\".\n" );
+        return 1;
+    }
+    if ( pLutLib && pLutLib->LutMax < 2 )
+    {
+        Abc_Print( -1, "The LUT library max LUT size (%d) is less than 2.\n", pLutLib->LutMax );
+        return 1;
+    }
+    nLutSizeMax = Gia_ManLutSizeMax( pGia );
+    if ( pLutLib && nLutSizeMax > pLutLib->LutMax )
+        Abc_Print( ABC_WARNING, "The network has LUTs with up to %d inputs, but the LUT library max is %d; candidates involving larger LUTs are skipped.\n",
+            nLutSizeMax, pLutLib->LutMax );
+    nInit = Gia_ManLutNum( pGia );
+    nRemoved = Gia_ManLutAbsorb( pGia, nLutSize, nFanoutMax, nRounds, fVerbose, pLutLib, &AreaGain );
+    Abc_Print( 1, "lutabsorb: K=%d M=%d R=%d  LUTs %d -> %d (-%d)",
+        nLutSize, nFanoutMax, nRounds, nInit, Gia_ManLutNum(pGia), nRemoved );
+    if ( pLutLib )
+        Abc_Print( 1, "  area gain %.2f", AreaGain );
+    Abc_Print( 1, "\n" );
+    return 0;
+
+usage:
+    Abc_Print( -2, "usage: &lutabsorb [-KMR <num>] [-vh]\n" );
+    Abc_Print( -2, "\t           absorbs multi-fanout LUTs of the mapped AIG into all their fanout LUTs when every result fits in K inputs\n" );
+    Abc_Print( -2, "\t-K <num> : the max LUT size after absorption (2 <= num <= %d) [default = %d]\n", IF_MAX_LUTSIZE, nLutSize );
+    Abc_Print( -2, "\t           giving -K disables the LUT library, which otherwise bounds the LUT size\n" );
+    Abc_Print( -2, "\t-M <num> : the max fanout count of a candidate LUT [default = %d]\n", nFanoutMax );
+    Abc_Print( -2, "\t-R <num> : the number of passes [default = %d]\n", nRounds );
+    Abc_Print( -2, "\t-v       : toggle printing verbose information [default = %s]\n", fVerbose? "yes": "no" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
+    Abc_Print( -2, "\t           \n" );
+    Abc_Print( -2, "\t           This command was contributed by Longfei Fan.\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    []
+
+  Description []
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
 int Abc_CommandAbc9LNetMap( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     extern Abc_Ntk_t * Gia_ManPerformLNetMap( Gia_Man_t * p, int GroupSize, int fUseFixed, int fTryNew, int fVerbose );
     Abc_Ntk_t * pTemp;
-    char * pFileName = NULL;
     int c, fTryNew = 1, nIns = 6, nOuts = 2, fUseFixed = 0, fVerbose = 0;
     Extra_UtilGetoptReset();
     while ( ( c = Extra_UtilGetopt( argc, argv, "IOfxvh" ) ) != EOF )
@@ -5561,7 +5883,6 @@ int Abc_CommandAbc9LNetMap( Abc_Frame_t * pAbc, int argc, char ** argv )
             return 0;
         }
         fclose( pFile );
-        pFileName = argv[globalUtilOptind];
     }
     pTemp = Gia_ManPerformLNetMap( pAbc->pGia, nOuts, fUseFixed, fTryNew, fVerbose );
     Abc_FrameReplaceCurrentNetwork( pAbc, pTemp );

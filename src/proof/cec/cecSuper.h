@@ -39,9 +39,11 @@ typedef struct Cec_ParSuper_t_
     int nTimeOut;           // total time limit in seconds
     int nBmcMemory;         // estimated MiB budget per concrete BMC lane (0 = unlimited)
     int iEngine;            // 0 = automatic; otherwise a selected experiment
+    int fUseIso;            // reduce sequentially isomorphic properties before starting workers
     int fRewrite;           // use balance-free drwsat before races and after correspondence
     int fVerbose;           // report worker starts, reductions, and finishes
     int fSilent;            // suppress the final result line
+    int fDisableJftr;       // disable justification-frontier search in all &pdr calls
     int nStarted;           // output: number of engine invocations
     int nReduced;           // output: number of accepted smaller models
     const char * pWinner;   // output: winning engine, or NULL
@@ -59,6 +61,8 @@ extern int          Cec_ManSuperEngineId( const char * pName );
 // 0 (original CEX checked), -1 (undecided), -2 (unsupported input or parameters),
 // or -3 (worker synchronization initialization failed).
 // Retains the original graph and stores a checked trace in pGia->pCexSeq.
+extern int          Cec_GiaSuperReachInputs( Gia_Man_t * pGia, int nStatesMax, abctime Deadline,
+                        int (*pStop)(void *), void * pData, int * pnVisited );
 extern int          Cec_GiaSuperProve( Gia_Man_t * pGia, Cec_ParSuper_t * pPars );
 // Builds an XOR miter from two equally wide word-level outputs, then races
 // UFAR/PDR2 with the bit-level portfolio. The caller owns the returned GIA.

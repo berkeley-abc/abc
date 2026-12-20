@@ -91,11 +91,12 @@ static inline bool sn_design_map_lut_hierarchy(sn_design_t* design, sn_module_id
                                                 unsigned processes, bool extract_only,
                                                 sn_map_lut_stats_t* returned_stats)
 {
-    sn_map_lut_stats_t stats = {0};
+    sn_map_lut_stats_t stats;
     size_t module_count;
     bool* reachable;
     sn_vec_t pending;
     sn_vec_t jobs;
+    memset(&stats, 0, sizeof(stats));
     stats.failed_module = SN_INVALID_ID;
     assert(design && root < design->modules.size && map_partition && processes >= 1);
     module_count = design->modules.size;

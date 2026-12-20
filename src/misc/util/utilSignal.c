@@ -41,6 +41,25 @@ ABC_NAMESPACE_IMPL_START
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
 
+static ABC_THREAD_LOCAL Util_Stop_t s_Stop;
+
+Util_Stop_t Util_StopGet( void )
+{
+    return s_Stop;
+}
+
+Util_Stop_t Util_StopSet( Util_Stop_t hook )
+{
+    Util_Stop_t prior = s_Stop;
+    s_Stop = hook;
+    return prior;
+}
+
+int Util_StopRequested( void )
+{
+    return s_Stop.test && s_Stop.test(s_Stop.data);
+}
+
 int Util_SignalSystem(const char* cmd)
 {
 #if defined(__wasm)

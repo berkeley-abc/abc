@@ -55,6 +55,9 @@ jobs:
     - name: Test Mapping Regression
       run: |
         ABC=./build/abc test/mf_maprefs_overflow.sh
+        ABC=./build/abc test/sopb_shared_leaf.sh
+        ABC=./build/abc test/drw_dangling_node.sh
+        ABC=./build/abc test/lutresyn.sh
 
     - name: Test Library
       run: |

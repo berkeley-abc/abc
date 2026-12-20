@@ -192,6 +192,13 @@ int Gia_ManMulFindOne( Gia_Man_t * p, Vec_Wec_t * vXors, Vec_Int_t * vSet, Vec_I
                 Vec_IntWriteEntry(vObjs, k++, Obj2);
             }
         }
+        // A shared XOR cone may combine disjoint operand sets. Stop if
+        // no remaining pair connects to the current product.
+        if ( k == Vec_IntSize(vObjs) )
+        {
+            Vec_IntFree( vObjs );
+            return 0;
+        }
         Vec_IntShrink( vObjs, k );
     }
     Vec_IntSort( vA, 0 );

@@ -305,9 +305,9 @@ static inline void Vec_BitWriteEntry( Vec_Bit_t * p, int i, int Entry )
 {
     assert( i >= 0 && i < p->nSize );
     if ( Entry == 1 )
-        p->pArray[i >> 5] |=  (1 << (i & 31));
+        p->pArray[i >> 5] |=  (1u << (i & 31));
     else if ( Entry == 0 )
-        p->pArray[i >> 5] &= ~(1 << (i & 31));
+        p->pArray[i >> 5] &= ~(1u << (i & 31));
     else assert(0);
 }
 static inline int Vec_BitAddEntry( Vec_Bit_t * p, int i )
@@ -409,36 +409,21 @@ static inline void Vec_BitFillExtra( Vec_Bit_t * p, int nSize, int Fill )
         Vec_BitGrow( p, p->nCap < ABC_INT_MAX/2 ? 2 * p->nCap : ABC_INT_MAX );
 
     assert( p->nSize < nSize );
-    if ( (p->nSize >> 5) == (nSize >> 5) )
     {
-        unsigned Mask = (~(~0u << (nSize-p->nSize)) << (p->nSize & 31));
-        if ( Fill == 1 )
-            p->pArray[nSize >> 5] |= Mask;
-        else if ( Fill == 0 )
-            p->pArray[nSize >> 5] &= ~Mask;
-        else assert( 0 );
-    }
-    else
-    {
-        unsigned Mask1 = (p->nSize & 31) ? ~0u << (p->nSize & 31) : 0;
-        unsigned Mask2 = (nSize & 31)    ? ~(~0u << (nSize & 31)) : 0;
-        int w1 = (p->nSize >> 5);
-        int w2 = (nSize >> 5);
-        if ( Fill == 1 )
+        int First = p->nSize >> 5;
+        int Last = (nSize - 1) >> 5;
+        unsigned MaskFirst = ~0u << (p->nSize & 31);
+        unsigned MaskLast = ~0u >> (31 - ((nSize - 1) & 31));
+        assert( Fill == 0 || Fill == 1 );
+        if ( First == Last ) MaskFirst &= MaskLast;
+        if ( Fill ) p->pArray[First] |= MaskFirst;
+        else        p->pArray[First] &= ~MaskFirst;
+        if ( First < Last )
         {
-            p->pArray[w1] |= Mask1;
-            p->pArray[w2] |= Mask2;
-            for ( i = w1 + 1; i < w2; i++ )
-                p->pArray[i] = ~0;
+            for ( i = First + 1; i < Last; i++ ) p->pArray[i] = Fill ? ~0u : 0;
+            if ( Fill ) p->pArray[Last] |= MaskLast;
+            else        p->pArray[Last] &= ~MaskLast;
         }
-        else if ( Fill == 0 )
-        {
-            p->pArray[w1] &= ~Mask1;
-            p->pArray[w2] &= ~Mask2;
-            for ( i = w1 + 1; i < w2; i++ )
-                p->pArray[i] = 0;
-        }
-        else assert( 0 );
     }
     p->nSize = nSize;
 }
@@ -531,9 +516,9 @@ static inline void Vec_BitPush( Vec_Bit_t * p, int Entry )
             Vec_BitGrow( p, p->nCap < ABC_INT_MAX/2 ? 2 * p->nCap : ABC_INT_MAX );
     }
     if ( Entry == 1 )
-        p->pArray[p->nSize >> 5] |=  (1 << (p->nSize & 31));
+        p->pArray[p->nSize >> 5] |=  (1u << (p->nSize & 31));
     else if ( Entry == 0 )
-        p->pArray[p->nSize >> 5] &= ~(1 << (p->nSize & 31));
+        p->pArray[p->nSize >> 5] &= ~(1u << (p->nSize & 31));
     else assert( 0 );
     p->nSize++;
 }

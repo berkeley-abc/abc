@@ -25,7 +25,7 @@ static void Dar_ResubCexStart( Dar_Resub_t * p )
 
 static void Dar_ResubCexStop( Dar_Resub_t * p )
 {
-    Dar_ResubCex_t zero = {0}, * s = p->pCex ? p->pCex : &zero;
+    Dar_ResubCex_t zero = {{{0}}}, * s = p->pCex ? p->pCex : &zero;
     if ( p->fProfile && p->fCexColumns )
         printf("DAR_CEX_COLUMNS enabled=1 active=%d check=%d cut=%d words32=%d builds=%lld queries=%lld columns=%lld pool_pair_visits=%lld applicability_words=%lld intersection_words=%lld full_predicates=%lld full_rejected=%lld full_exact=%lld predicate_words32=%lld query_audits=%lld refine_audits=%lld invalid=%lld\n",
             p->pCex != NULL, p->fCexCheck, p->nLeavesMax, p->nWords,

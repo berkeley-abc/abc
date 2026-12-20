@@ -40,31 +40,31 @@ ABC_NAMESPACE_IMPL_START
 
   Synopsis    [Derives the initial state after backward retiming.]
 
-  Description []
+  Description [Returns the SAT status and sets pvInit to the state on SAT.]
                
   SideEffects []
 
   SeeAlso     []
 
 ***********************************************************************/
-Vec_Int_t * Saig_ManRetimeInitState( Aig_Man_t * p )
+int Saig_ManRetimeInitState( Aig_Man_t * p, Vec_Int_t ** pvInit )
 {
     int nConfLimit = 1000000;
-    Vec_Int_t * vCiIds, * vInit = NULL;
+    Vec_Int_t * vCiIds;
     Cnf_Dat_t * pCnf;
     sat_solver * pSat;
     Aig_Obj_t * pObj;
     int i, RetValue, * pModel;
+    *pvInit = NULL;
     // solve the SAT problem
     pCnf = Cnf_DeriveSimpleForRetiming( p );
     pSat = (sat_solver *)Cnf_DataWriteIntoSolver( pCnf, 1, 0 );
     if ( pSat == NULL )
     {
         Cnf_DataFree( pCnf );
-        return NULL;
+        return l_False;
     }
     RetValue = sat_solver_solve( pSat, NULL, NULL, (ABC_INT64_T)nConfLimit, (ABC_INT64_T)0, (ABC_INT64_T)0, (ABC_INT64_T)0 );
-    assert( RetValue != l_Undef );
     // create counter-example
     if ( RetValue == l_True )
     {
@@ -74,19 +74,19 @@ Vec_Int_t * Saig_ManRetimeInitState( Aig_Man_t * p )
             Vec_IntPush( vCiIds, pCnf->pVarNums[pObj->Id] );
         // create the model
         pModel = Sat_SolverGetModel( pSat, vCiIds->pArray, vCiIds->nSize );
-        vInit = Vec_IntAllocArray( pModel, Aig_ManCiNum(p) );
+        *pvInit = Vec_IntAllocArray( pModel, Aig_ManCiNum(p) );
         Vec_IntFree( vCiIds );
     }
     sat_solver_delete( pSat );
     Cnf_DataFree( pCnf );
-    return vInit;
+    return RetValue;
 }
 
 /**Function*************************************************************
 
   Synopsis    [Uses UNSAT core to find the part of AIG to be excluded.]
 
-  Description [Returns the number of the PO that appears in the UNSAT core.]
+  Description [Returns the index of a PO in the UNSAT core, or -1 if none is found.]
                
   SideEffects []
 
@@ -122,10 +122,14 @@ int Saig_ManRetimeUnsatCore( Aig_Man_t * p, int fVerbose )
     sat_solver_store_mark_roots( pSat ); 
     // solve the problem
     RetValue = sat_solver_solve( pSat, NULL, NULL, (ABC_INT64_T)nConfLimit, (ABC_INT64_T)0, (ABC_INT64_T)0, (ABC_INT64_T)0 );
-    assert( RetValue != l_Undef );
-    assert( RetValue == l_False );
-    pSatCnf = sat_solver_store_release( pSat ); 
+    if ( RetValue == l_False )
+        pSatCnf = sat_solver_store_release( pSat );
     sat_solver_delete( pSat );
+    if ( pSatCnf == NULL )
+    {
+        Cnf_DataFree( pCnf );
+        return -1;
+    }
     // derive the UNSAT core
     pManProof = Intp_ManAlloc();
     vCore = (Vec_Int_t *)Intp_ManUnsatCore( pManProof, (Sto_Man_t *)pSatCnf, 0, fVeryVerbose );
@@ -569,7 +573,7 @@ Aig_Man_t * Saig_ManRetimeMinAreaBackward( Aig_Man_t * pNew, int fVerbose )
     Aig_Man_t * pInit, * pFinal;
     Vec_Ptr_t * vBadRegs, * vCut;
     Vec_Int_t * vInit;
-    int iBadReg;
+    int RetValue, iBadReg;
     // transform the AIG to have no bad registers
     vBadRegs = Saig_ManGetRegistersToExclude( pNew );
     if ( fVerbose && Vec_PtrSize(vBadRegs) )
@@ -587,8 +591,8 @@ Aig_Man_t * Saig_ManRetimeMinAreaBackward( Aig_Man_t * pNew, int fVerbose )
         }
         // derive the initial state
         pInit = Saig_ManRetimeDupInitState( pNew, vCut );
-        vInit = Saig_ManRetimeInitState( pInit );
-        if ( vInit != NULL )
+        RetValue = Saig_ManRetimeInitState( pInit, &vInit );
+        if ( RetValue == l_True )
         {
             pFinal = Saig_ManRetimeDupBackward( pNew, vCut, vInit );
             Vec_IntFree( vInit );
@@ -597,9 +601,11 @@ Aig_Man_t * Saig_ManRetimeMinAreaBackward( Aig_Man_t * pNew, int fVerbose )
             return pFinal;
         }
         Vec_PtrFree( vCut );
-        // there is no initial state - find the offending output
-        iBadReg = Saig_ManRetimeUnsatCore( pInit, fVerbose );
+        // Only a proved conflict can identify a register to exclude.
+        iBadReg = RetValue == l_False ? Saig_ManRetimeUnsatCore( pInit, fVerbose ) : -1;
         Aig_ManStop( pInit );
+        if ( iBadReg < 0 )
+            return NULL;
         if ( fVerbose )
             printf( "Excluding register %d.\n", iBadReg ); 
         // prepare to remove this output

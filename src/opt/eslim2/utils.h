@@ -29,6 +29,7 @@
 
 #include "misc/util/abc_global.h"
 #include "misc/util/utilTruth.h"
+#include "misc/util/utilSignal.h"
 
 #if __cplusplus >= 202002L
   // C++20 (and later) code
@@ -106,7 +107,7 @@ namespace eSLIM2 {
   Synopsis    [Tests whether the overall elapsed-time deadline has been reached.]
 
 ***********************************************************************/
-    bool expired() const { return std::chrono::steady_clock::now() >= deadline; }
+    bool expired() const { return std::chrono::steady_clock::now() >= deadline || Util_StopRequested(); }
     // Some platforms implement Abc_Clock with process CPU time (Linux already
     // uses a monotonic clock). Always use elapsed time inside parallel windows.
     bool parallel_worker = false;

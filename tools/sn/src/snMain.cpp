@@ -39,16 +39,20 @@ static void sn_slang_usage(const char* program)
 {
     std::fprintf(stderr,
                  "\nusage: %s [-M module] [-D name[=value]]... [-B module]... [-L library]...\n"
-                 "       [-I directory]... [-F file]... [-C directory] [-P file.json]\n"
-                 "       [-e] [-a] [-g] [-i|-r] [-s|-u] [-p] [-t] [-h] -o file.sn file.sv ...\n"
+                 "       [-I directory]... [-F file]... [-m libmap]... [-l lib=file.f]... [-C directory] [-P file.json]\n"
+                 "       [-e] [-a] [-g] [-i|-r] [-s|-u] [-p] [-t] [-V] [-h] -o file.sn file.sv ...\n"
                  "    -M module\t\tselect the top module [default = unique top]\n"
                  "    -D name[=value]\tspecify a preprocessor definition; may be repeated\n"
                  "    -B module\t\timport a declared module as a black box; may be repeated\n"
                  "    -L library\t\tread a Liberty or SN library; may be repeated\n"
                  "    -I directory\tadd an include directory; may be repeated\n"
                  "    -F file\t\tadd a Verilog library source; may be repeated\n"
+                 "    -m libmap\t\tread a SystemVerilog library map (named libraries); with a config top, liblist applies\n"
+                 "    -l lib=file.f\tread a dot-f as the named library, one compilation unit (ordered files, shared macros,\n"
+                 "\t\t\tits own +define+/+incdir+); may be repeated; a config top applies its liblist\n"
                  "    -C directory\tuse this Liberty cache directory\n"
                  "    -P file.json\twrite the top-level port layout as JSON\n"
+                 "    -V\t\t\tparse all sources (including *.v) as SystemVerilog\n"
                  "    -e\t\t\tblack-box empty modules\n"
                  "    -a\t\t\tinfer memories only from attributes\n"
                  "    -g\t\t\tpreserve source metadata\n"
@@ -68,11 +72,11 @@ int main(int argc, char** argv)
     const char* top = nullptr;
     const char* output = nullptr;
     std::vector<const char*> libraries;
-    std::vector<const char*> include_directories, library_sources;
+    std::vector<const char*> include_directories, library_sources, library_maps, library_units;
     const char* library_cache = nullptr;
     const char* port_layout = nullptr;
     sn_slang_unknown_module_policy_t unknown_policy = SN_SLANG_UNKNOWN_DEFAULT;
-    bool timing = false, preserve_state = false;
+    bool timing = false, preserve_state = false, systemverilog_all = false;
     std::vector<const char*> files;
     std::vector<std::string> define_storage;
     std::vector<const char*> blackboxes;
@@ -106,6 +110,21 @@ int main(int argc, char** argv)
         else if (std::strcmp(option, "-F") == 0 && arg + 1 < argc)
         {
             library_sources.push_back(argv[arg + 1]);
+            arg += 2;
+        }
+        else if (std::strcmp(option, "-V") == 0)
+        {
+            systemverilog_all = true;
+            arg++;
+        }
+        else if (std::strcmp(option, "-l") == 0 && arg + 1 < argc)
+        {
+            library_units.push_back(argv[arg + 1]);
+            arg += 2;
+        }
+        else if (std::strcmp(option, "-m") == 0 && arg + 1 < argc)
+        {
+            library_maps.push_back(argv[arg + 1]);
             arg += 2;
         }
         else if (std::strcmp(option, "-P") == 0 && arg + 1 < argc)
@@ -229,6 +248,11 @@ int main(int argc, char** argv)
         options.include_directories = include_directories.data();
         options.library_source_count = int(library_sources.size());
         options.library_sources = library_sources.data();
+        options.library_map_count = int(library_maps.size());
+        options.library_maps = library_maps.data();
+        options.systemverilog_all = systemverilog_all;
+        options.library_unit_count = int(library_units.size());
+        options.library_units = library_units.data();
         options.port_layout_file = port_layout;
         if (!sn_slang_write_binary_files_top_options_timed((int)files.size(), files.data(), top, &options,
                                                             output, &frontend_timing))

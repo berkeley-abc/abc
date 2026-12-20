@@ -53,6 +53,7 @@ struct Cec_ParKind_t_
     int              nQueries;      // SAT calls, excluding constant obligations
     int              RunId;         // identifier passed to the stop callback
     int            (*pFuncStop)(int); // optional cooperative cancellation
+    int              fUseCadical;   // use CaDiCaL for base and induction queries
 };
 
 // Optional limits for callers embedding CEC with an absolute deadline.
@@ -450,6 +451,8 @@ extern void          Cec_ManChcSetDefaultParams( Cec_ParChc_t * p );
 extern Gia_Man_t *   Cec_ManSatSweeping( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSilent );
 extern Gia_Man_t *   Cec_ManSatSolving( Gia_Man_t * pAig, Cec_ParSat_t * pPars, int f0Proved );
 extern void          Cec_ManSimulation( Gia_Man_t * pAig, Cec_ParSim_t * pPars );
+/*=== cecSatZ.c ==========================================================*/
+extern Gia_Man_t *   CecZ_ManSimulateTestTimed( Gia_Man_t * p, Cec_ParFra_t * pPars, int nEffort, abctime Deadline );
 /*=== cecKind.c ==========================================================*/
 // Proof-only precheck on a plain, zero-initialized GIA. Unsupported inputs
 // (including nonzero/unknown vRegInits) return -1 without modifying the GIA.

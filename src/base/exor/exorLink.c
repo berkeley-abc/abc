@@ -93,15 +93,15 @@ extern byte BitCount[];
 ///                         EXORLINK INFO                            ///
 ////////////////////////////////////////////////////////////////////////
 
-const int s_ELMax = 4;
+enum { s_ELMax = 4 };
 
 // ExorLink-2: there are 4 cubes,  2 literals each, combined into 2 groups
 // ExorLink-3: there are 12 cubes, 3 literals each, combined into 6 groups
 // ExorLink-4: there are 32 cubes, 4 literals each, combined into 24 groups
 // ExorLink-5: there are 80 cubes, 5 literals each, combined into 120 groups
 // Exorlink-n: there are n*2^(n-1) cubes, n literals each, combined into n! groups
-const int s_ELnCubes[4]  = { 4, 12, 32, 80 };
-const int s_ELnGroups[4] = { 2,  6, 24, 120 };
+const int s_ELnCubes[s_ELMax]  = { 4, 12, 32, 80 };
+const int s_ELnGroups[s_ELMax] = { 2,  6, 24, 120 };
 
 // value sets of cubes X{a0}Y{b0}Z{c0}U{d0} and X{a1}Y{b1}Z{c1}U{d1}
 // used to represent the ExorLink cube generation rules

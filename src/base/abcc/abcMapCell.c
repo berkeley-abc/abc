@@ -25,7 +25,9 @@
 #include "opt/mfs/mfs.h"
 #include "opt/sfm/sfm.h"
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
+#include <math.h>
 
 ABC_NAMESPACE_IMPL_START
 
@@ -50,7 +52,9 @@ static int Abc_CommandAbc9Force              ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Embed              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Nf2                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Nf3                ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9Nf4                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Nf                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9Scmap              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Simap              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 
 
@@ -85,7 +89,9 @@ void Abc_InitMapCell( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&embed",        Abc_CommandAbc9Embed,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&nf2",          Abc_CommandAbc9Nf2,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&nf3",          Abc_CommandAbc9Nf3,          0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&nf4",          Abc_CommandAbc9Nf4,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&nf",           Abc_CommandAbc9Nf,           0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&scmap",        Abc_CommandAbc9Scmap,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&simap",        Abc_CommandAbc9Simap,        0 );
 }
 
@@ -1889,10 +1895,10 @@ int Abc_CommandAbc9Nf2( Abc_Frame_t * pAbc, int argc, char ** argv )
     char * pEnd;
     long Value;
     double Delay;
-    int c, fTied = 0;
+    int c, fTied = 0, nRecover = 0;
     Nf2_ManSetDefaultPars( pPars );
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "KCFADapqtvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "KCFARDapqtvh")) != EOF )
     {
         switch ( c )
         {
@@ -1900,6 +1906,7 @@ int Abc_CommandAbc9Nf2( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'C':
         case 'F':
         case 'A':
+        case 'R':
             if ( globalUtilOptind >= argc ) goto usage;
             Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
             if ( pEnd == argv[globalUtilOptind] || *pEnd || Value < 0 || Value > 1000 ) goto usage;
@@ -1915,6 +1922,7 @@ int Abc_CommandAbc9Nf2( Abc_Frame_t * pAbc, int argc, char ** argv )
                 pPars->nCutNum = (int)Value;
             }
             else if ( c == 'F' ) { if ( Value < 1 ) goto usage; pPars->nRounds = (int)Value; }
+            else if ( c == 'R' ) nRecover = (int)Value;
             else pPars->nRoundsEla = (int)Value;
             break;
         case 'D':
@@ -1949,15 +1957,25 @@ int Abc_CommandAbc9Nf2( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Abc_CommandAbc9Nf2(): standard-cell mapping has failed.\n" );
         return 1;
     }
+    if ( nRecover )
+    {
+        Gia_Man_t * pRecovered = Nf3_ManRecoverTimed(pNew, pPars, nRecover, 0);
+        if ( pRecovered && pRecovered != pNew )
+        {
+            if ( pNew != pAbc->pGia ) Gia_ManStop(pNew);
+            pNew = pRecovered;
+        }
+    }
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
-    Abc_Print( -2, "usage: &nf2 [-KCFA num] [-D float] [-apqtvh]\n" );
+    Abc_Print( -2, "usage: &nf2 [-KCFAR num] [-D float] [-apqtvh]\n" );
     Abc_Print( -2, "\t           performs library-guided standard-cell mapping on the GIA\n" );
     Abc_Print( -2, "\t-K num   : the maximum cut size (2 <= num <= 6) [default = %d]\n", pPars->nLutSize );
     Abc_Print( -2, "\t-C num   : the maximum retained cuts (2 <= num <= %d) [default = %d]\n", pPars->nCutNumMax, pPars->nCutNum );
     Abc_Print( -2, "\t-F num   : the number of delay and area flow rounds [default = %d]\n", pPars->nRounds < 0 ? 1 : pPars->nRounds );
     Abc_Print( -2, "\t-A num   : the number of exact area recovery iterations [default = %d]\n", pPars->nRoundsEla < 0 ? 1 : pPars->nRoundsEla );
+    Abc_Print( -2, "\t-R num   : maximum NF3 cell recovery rounds after NF2 mapping (0..1000) [default = 0]\n" );
     Abc_Print( -2, "\t           choice inputs default to 2 exact area recovery iterations\n" );
     Abc_Print( -2, "\t           reference fallback defaults to 4 flow and 2 exact area rounds\n" );
     Abc_Print( -2, "\t-D float : sets the mapping delay constraint [default = best found]\n" );
@@ -1972,7 +1990,7 @@ usage:
 
 /**Function*************************************************************
 
-  Synopsis    [Runs standard-cell mapping with structural area recovery.]
+  Synopsis    [Parses the options and runs the selected standard-cell mapper.]
 
   Description []
 
@@ -1981,17 +1999,25 @@ usage:
   SeeAlso     []
 
 ***********************************************************************/
-int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Abc_CommandAbc9Nf3Int( Abc_Frame_t * pAbc, int argc, char ** argv, int fV4 )
 {
     Jf_Par_t Pars, * pPars = &Pars;
     Gia_Man_t * pNew;
     char * pEnd;
     long Value;
     double Delay;
+    int fArithmetic = 1;
     int c, fSynthesis = 1, nRecover = 1;
     Nf3_ManSetDefaultPars( pPars );
+    if ( fV4 )
+    {
+        nRecover = 2;
+        pPars->nCutNum = 48;
+        pPars->nRounds = 3;
+        pPars->nRoundsEla = 2;
+    }
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "KCFARDasvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fV4 ? "KCFARDabpvh" : "KCFARDasvh")) != EOF )
     {
         switch ( c )
         {
@@ -2023,9 +2049,11 @@ int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
             Delay = strtod( argv[globalUtilOptind], &pEnd );
             if ( pEnd == argv[globalUtilOptind] || *pEnd || !(Delay >= 1.0/SCL_NUM && Delay < (double)SCL_INFINITY/SCL_NUM) ) goto usage;
             globalUtilOptind++;
-            pPars->MapDelayTarget = (int)(Delay * SCL_NUM);
+            pPars->MapDelayTarget = (int)(Delay * SCL_NUM + 1.e-6);
             break;
+        case 'b': fArithmetic ^= 1; break;
         case 'a': pPars->fAreaOnly ^= 1; break;
+        case 'p': pPars->fPinPerm ^= 1; break;
         case 's': fSynthesis ^= 1; break;
         case 'v': pPars->fVerbose ^= 1; break;
         default: goto usage;
@@ -2042,15 +2070,33 @@ int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "Current library is not available.\n" );
         return 1;
     }
-    pNew = Nf3_ManPerformMapping( pAbc->pGia, pPars, fSynthesis, nRecover );
+    pNew = fV4 ? Nf4_ManPerformMapping( pAbc->pGia, pPars, nRecover, fArithmetic ) :
+                 Nf3_ManPerformMapping( pAbc->pGia, pPars, fSynthesis, nRecover );
     if ( pNew == NULL )
     {
-        Abc_Print( -1, "Abc_CommandAbc9Nf3(): standard-cell mapping has failed.\n" );
+        Abc_Print( -1, "&nf%d: standard-cell mapping has failed.\n", fV4 ? 4 : 3 );
         return 1;
     }
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
+    if ( fV4 )
+    {
+        Abc_Print( -2, "usage: &nf4 [-KCFAR <num>] [-D float] [-abpvh]\n" );
+        Abc_Print( -2, "\t           maps single-output cells with repeated input pins for K >= 5\n" );
+        Abc_Print( -2, "\t-K <num> : maximum cut size (2 to 6) [default = 6]\n" );
+        Abc_Print( -2, "\t-C <num> : maximum retained cuts (2 to 127) [default = 48]\n" );
+        Abc_Print( -2, "\t-F <num> : number of delay and area flow rounds (at least 1) [default = 3]\n" );
+        Abc_Print( -2, "\t-A <num> : number of exact area recovery rounds [default = 2]\n" );
+        Abc_Print( -2, "\t-R <num> : cell recovery rounds (2 or more allow two-cell decompositions) [default = 2]\n" );
+        Abc_Print( -2, "\t-D float : mapping delay constraint [default = best found]\n" );
+        Abc_Print( -2, "\t-a       : toggle area-only mapping [default = no]\n" );
+        Abc_Print( -2, "\t-b       : toggle arithmetic matching at K = 6 [default = yes]\n" );
+        Abc_Print( -2, "\t-p       : toggle matching pin permutations [default = no]\n" );
+        Abc_Print( -2, "\t-v       : toggle verbose printout [default = no]\n" );
+        Abc_Print( -2, "\t-h       : print the command usage\n" );
+        return 1;
+    }
     Abc_Print( -2, "usage: &nf3 [-KCFAR num] [-D float] [-asvh]\n" );
     Abc_Print( -2, "\t           performs standard-cell mapping with structural area recovery\n" );
     Abc_Print( -2, "\t-K num   : the maximum cut size (2 <= num <= 6) [default = %d]\n", pPars->nLutSize );
@@ -2064,6 +2110,26 @@ usage:
     Abc_Print( -2, "\t-v       : toggles printing verbose information [default = %s]\n", pPars->fVerbose ? "yes" : "no" );
     Abc_Print( -2, "\t-h       : print the command usage\n" );
     return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs standard-cell mapping with structural area recovery.]
+
+***********************************************************************/
+int Abc_CommandAbc9Nf3( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9Nf3Int( pAbc, argc, argv, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs functional cut mapping to single-output cells.]
+
+***********************************************************************/
+int Abc_CommandAbc9Nf4( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    return Abc_CommandAbc9Nf3Int( pAbc, argc, argv, 1 );
 }
 
 /**Function*************************************************************
@@ -2402,6 +2468,85 @@ usage:
     Abc_Print( -2, "\t-f       : toggles keeping the intermediate CNF file [default = %s]\n", fKeepFile? "yes": "no" );
     Abc_Print( -2, "\t-v       : toggles verbose output [default = %s]\n", fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h       : prints the command usage\n");
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Shared-cover standard-cell mapping, aware of buffering and sizing.]
+
+  Description [Maps the current GIA into the loaded standard-cell library,
+  fast by default or with one of the quality modes -q, -r and -t, and
+  replaces it with the mapped GIA.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Abc_CommandAbc9Scmap( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * pNew, * pWork = NULL, * pIn;
+    float DelayFloor = 0;
+    int c, fFloor = 0, fQuality = 0, fRemap = 0, fTarget = 0, fSynthesis = 1, fVerbose = 0;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "Tqrtsvh")) != EOF )
+        switch ( c )
+        {
+        case 'T':
+        {
+            char * pEnd;
+            double Value;
+            if ( globalUtilOptind >= argc )
+            {
+                Abc_Print( -1, "Command line switch \"-T\" should be followed by a non-negative floating point number.\n" );
+                goto usage;
+            }
+            errno = 0;
+            Value = strtod(argv[globalUtilOptind], &pEnd);
+            if ( errno == ERANGE || pEnd == argv[globalUtilOptind] || *pEnd ||
+                 !isfinite(Value) || Value > FLT_MAX || Value < 0 )
+            {
+                Abc_Print( -1, "Command line switch \"-T\" should be followed by a non-negative floating point number.\n" );
+                goto usage;
+            }
+            DelayFloor = (float)Value;
+            fFloor = 1;
+            globalUtilOptind++;
+            break;
+        }
+        case 'q': fQuality ^= 1; break;
+        case 'r': fRemap ^= 1; break;
+        case 't': fTarget ^= 1; break;
+        case 's': fSynthesis ^= 1; break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    if ( globalUtilOptind != argc || fQuality + fRemap + fTarget > 1 || (fFloor && !fTarget) ) goto usage;
+    if ( !pAbc->pGia ) { Abc_Print(-1, "Empty GIA network.\n"); return 1; }
+    if ( !Abc_FrameReadLibGen() ) { Abc_Print(-1, "Current library is not available.\n"); return 1; }
+    if ( fSynthesis ) pWork = Gia_ManScmapChoices(pAbc->pGia, 0);
+    pIn = pWork ? pWork : pAbc->pGia;
+    pNew = fTarget ? Gia_ManScmapTarget(pIn, DelayFloor, fVerbose) :
+           fQuality || fRemap ? Gia_ManScmapQuality(pIn, fRemap, fVerbose) :
+                                Gia_ManScmap(pIn, fVerbose);
+    if ( pWork && pWork != pNew ) Gia_ManStop(pWork);
+    if ( !pNew ) { Abc_Print(-1, "SCMap: technology mapping failed.\n"); return 1; }
+    Abc_FrameUpdateGia(pAbc, pNew);
+    return 0;
+usage:
+    Abc_Print( -2, "usage: &scmap [-T <num>] [-qrtsvh]\n" );
+    Abc_Print( -2, "\t           shared-cover standard-cell mapping aware of buffering and sizing\n" );
+    Abc_Print( -2, "\t           (at most one of -q, -r and -t; -T only with -t)\n" );
+    Abc_Print( -2, "\t-T <num> : the delay floor of -t in ps (0 = the best delay found) [default = %g]\n", DelayFloor );
+    Abc_Print( -2, "\t-q       : toggle quality mapping with windows measured after buffering [default = %s]\n", fQuality ? "yes" : "no" );
+    Abc_Print( -2, "\t-r       : toggle quality mapping in a restructuring loop [default = %s]\n", fRemap ? "yes" : "no" );
+    Abc_Print( -2, "\t-t       : toggle -r followed by area recovery under a delay target [default = %s]\n", fTarget ? "yes" : "no" );
+    Abc_Print( -2, "\t-s       : toggle building synthesis choices for an AIG without choices [default = %s]\n", fSynthesis ? "yes" : "no" );
+    Abc_Print( -2, "\t-v       : toggle printing verbose information [default = %s]\n", fVerbose ? "yes" : "no" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
+    Abc_Print( -2, "\t           \n" );
+    Abc_Print( -2, "\t           This command was contributed by Anqi Lu from UC Berkeley.\n" );
     return 1;
 }
 
