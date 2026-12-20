@@ -197,13 +197,15 @@ int Dar_ManRewrite( Aig_Man_t * pAig, Dar_RwrPar_t * pPars )
         pObjNew = Dar_LibBuildBest( p ); // pObjNew can be complemented!
         pObjNew = Aig_NotCond( pObjNew, Aig_ObjPhaseReal(pObjNew) ^ pObj->fPhase );
         assert( (int)Aig_Regular(pObjNew)->Level <= Required );
-        // replace the node
-        Aig_ObjReplace( pAig, pObj, pObjNew, p->pPars->fUpdateLevel );
-        // remove dangling nodes created while building the replacement
-        // (the structure may simplify, if a cut leaf is an AND of other leaves)
+        // Protect the chosen root while removing unused parts of a folded candidate.
+        // Do this before replacement so reverse levels reflect the final fanouts.
+        Aig_ObjRef( Aig_Regular(pObjNew) );
         Vec_PtrForEachEntryStart( Aig_Obj_t *, pAig->vObjs, pTemp, j, nObjBefore )
             if ( pTemp && Aig_ObjIsNode(pTemp) && Aig_ObjRefs(pTemp) == 0 )
                 Aig_ObjDelete_rec( pAig, pTemp, 1 );
+        Aig_ObjDeref( Aig_Regular(pObjNew) );
+        // replace the node
+        Aig_ObjReplace( pAig, pObj, pObjNew, p->pPars->fUpdateLevel );
         // compare the gains
         nNodeAfter = Aig_ManNodeNum( pAig );
         assert( p->GainBest <= nNodeBefore - nNodeAfter );
