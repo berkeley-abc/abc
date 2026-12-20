@@ -106,6 +106,8 @@ int Abc_SclCheckImprovement( SC_Man * p, Abc_Obj_t * pObj, Vec_Int_t * vNodes, V
     float dGain, dGainBest;
     int i, k, gateBest;
     abctime clk;
+    if ( Abc_SclObjTwin(pObj) )
+        return 0;
 clk = Abc_Clock();
 //    printf( "%d -> %d\n", Vec_IntSize(vNodes), Vec_IntSize(vEvals) );
     // save old gate, timing, fanin load

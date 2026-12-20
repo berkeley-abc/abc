@@ -216,7 +216,7 @@ void Io_NtkEdgelistWriteOne( FILE * pFile, Abc_Ntk_t * pNtk, int fWriteLatches, 
 {
     ProgressBar * pProgress;
     Abc_Obj_t * pNode, * pLatch;
-    int i, Length;
+    int i, Length, fReported = 0;
     // write the PIs
     Io_NtkEdgelistWritePis( pFile, pNtk, fWriteLatches );
     // write the blackbox
@@ -260,8 +260,13 @@ void Io_NtkEdgelistWriteOne( FILE * pFile, Abc_Ntk_t * pNtk, int fWriteLatches, 
     Abc_NtkForEachNode( pNtk, pNode, i )
     {
         Extra_ProgressBarUpdate( pProgress, i, NULL );
-        if ( Io_NtkEdgelistWriteNode( pFile, pNode, Length, fName) ) // skip the next node
+        if ( Io_NtkEdgelistWriteNode( pFile, pNode, Length, fName ) )
             i++;
+        else if ( !fReported && Abc_NtkHasMapping(pNtk) && pNode->pData && Mio_GateReadTwin((Mio_Gate_t *)pNode->pData) )
+        {
+            printf( "Warning: Missing second output of gate(s) \"%s\".\n", Mio_GateReadName((Mio_Gate_t *)pNode->pData) );
+            fReported = 1;
+        }
     }
     // write the POs
     Io_NtkEdgelistWritePos( pFile, pNtk, fWriteLatches );
@@ -642,59 +647,38 @@ void Io_NtkEdgelistWriteSubcktFanins( FILE * pFile, Abc_Obj_t * pNode )
 
 /**Function*************************************************************
 
-  Synopsis    [Writes the primary input list.]
-
-  Description []
-               
-  SideEffects []
-
-  SeeAlso     []
+  Synopsis    [Writes a mapped cell and returns whether both outputs were written.]
 
 ***********************************************************************/
-int Io_NtkEdgelistWriteNodeGate( FILE * pFile, Abc_Obj_t * pNode, int Length, int fName)
+int Io_NtkEdgelistWriteNodeGate( FILE * pFile, Abc_Obj_t * pNode, int Length, int fName )
 {
-    static ABC_THREAD_LOCAL int fReport = 0;
     Mio_Gate_t * pGate = (Mio_Gate_t *)pNode->pData;
     Mio_Pin_t * pGatePin;
     Abc_Obj_t * pNode2;
     int i;
-    for ( pGatePin = Mio_GateReadPins(pGate), i = 0; pGatePin; pGatePin = Mio_PinReadNext(pGatePin), i++ ){
-        if (fName)
-          fprintf( pFile, "%s ", Abc_ObjName( Abc_ObjFanin(pNode,i) ) );
-        else
-          fprintf( pFile, "%d ", Abc_ObjId( Abc_ObjFanin(pNode,i) ) );
-    }
-        //fprintf( pFile, "%s=%s ", Mio_PinReadName(pGatePin), Abc_ObjName( Abc_ObjFanin(pNode,i) ) );
-    assert ( i == Abc_ObjFaninNum(pNode) );
-    if (fName)
-      fprintf( pFile, "%s", Abc_ObjName( Abc_ObjFanout0(pNode) ) );
-    else
-      fprintf( pFile, "%d", Abc_ObjId( Abc_ObjFanout0(pNode) ) );
-
-    //fprintf( pFile, "%s=%s", Mio_GateReadOutName(pGate), Abc_ObjName( Abc_ObjFanout0(pNode) ) );
-    if ( Mio_GateReadTwin(pGate) == NULL ){
-        //print gate type
-        fprintf( pFile, " %s", Mio_GateReadName(pGate) );
-        fprintf( pFile, " %lu", Mio_GateReadTruth(pGate) );
-        //Vec_Int_t * Expr = Mio_GateReadExpr(pGate);
-        //Vec_IntPrint(Expr);
-        return 0;
-    }
-    pNode2 = Abc_NtkFetchTwinNode( pNode );
-    if ( pNode2 == NULL )
+    for ( pGatePin = Mio_GateReadPins(pGate), i = 0; pGatePin; pGatePin = Mio_PinReadNext(pGatePin), i++ )
     {
-        if ( !fReport )
-            fReport = 1, printf( "Warning: Missing second output of gate(s) \"%s\".\n", Mio_GateReadName(pGate) );
-        // record of a cell with one output used
-        fprintf( pFile, " %s", Mio_GateReadName(pGate) );
-        fprintf( pFile, " %lu", Mio_GateReadTruth(pGate) );
-        return 0;
+        if ( fName )
+            fprintf( pFile, "%s ", Abc_ObjName(Abc_ObjFanin(pNode, i)) );
+        else
+            fprintf( pFile, "%u ", Abc_ObjId(Abc_ObjFanin(pNode, i)) );
     }
-    fprintf( pFile, " %s",  Abc_ObjName( Abc_ObjFanout0(pNode2) ) );
-    //print gate type
-    fprintf( pFile, " %s", Mio_GateReadName(pGate));
-    fprintf( pFile, " %lu", Mio_GateReadTruth(pGate) );
-    return 1;
+    assert( i == Abc_ObjFaninNum(pNode) );
+    if ( fName )
+        fprintf( pFile, "%s", Abc_ObjName(Abc_ObjFanout0(pNode)) );
+    else
+        fprintf( pFile, "%u", Abc_ObjId(Abc_ObjFanout0(pNode)) );
+
+    pNode2 = Abc_NtkFetchTwinNode( pNode );
+    if ( pNode2 )
+    {
+        if ( fName )
+            fprintf( pFile, " %s", Abc_ObjName(Abc_ObjFanout0(pNode2)) );
+        else
+            fprintf( pFile, " %u", Abc_ObjId(Abc_ObjFanout0(pNode2)) );
+    }
+    fprintf( pFile, " %s %llu", Mio_GateReadName(pGate), (unsigned long long)Mio_GateReadTruth(pGate) );
+    return pNode2 != NULL;
 }
 
 /**Function*************************************************************

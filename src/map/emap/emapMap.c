@@ -9,6 +9,8 @@
   Synopsis    [Cut-based mapper with priority cuts, cached matches, and
                two-output cells.]
 
+  Author      [Tharaka Sampath]
+
   Date        [20 Oct 2026]
 
   Revision    [$Id: emapMap.c,v 1.00 2026/11/13 00:00:00 hfthra Exp $]
@@ -18,7 +20,6 @@
 #include "emap.h"
 
 #include "base/abc/abc.h"
-#include "map/mio/mio.h"
 #include "misc/extra/extra.h"
 #include "misc/util/utilTruth.h"
 #include "map/scl/sclLib.h"
@@ -235,8 +236,6 @@ struct Emp_Man_t_
     int *            pTrav;
     int              nTravId;
     Vec_Int_t *      vTemp;
-    Vec_Int_t *      vSaved;                    // nodes between the roots retimed by Emp_PairCheckBetween()
-    double *         pArrSave;                  // their arrival times before
     // incremental timing: after each decision, the changed nodes are retimed with their fanout cones
     int              fIncr;                     // incremental timing is on
     int              fTrack;                    // record the changed nodes
@@ -397,11 +396,22 @@ static inline float Emp_BestCinD( Emp_Man_t * p, Emp_Best_t * pB, int k )
 {
     return p->pFams[pB->iFam].CinD[pB->iMem][k];
 }
+// An unused match can outlive its sibling. Only reciprocal matches share a cell.
+static inline Emp_Best_t * Emp_BestTwin( Emp_Man_t * p, Emp_Best_t * pB )
+{
+    Emp_Best_t * pT;
+    if ( pB->Type != EMP_MOG || pB->Twin < 0 )
+        return NULL;
+    pT = Emp_ObjBest( p, pB->Twin, pB->TwinPhase );
+    if ( pT->Type != EMP_MOG || pT->iMog != pB->iMog || pT->Twin < 0 )
+        return NULL;
+    return Emp_ObjBest(p, pT->Twin, pT->TwinPhase) == pB ? pT : NULL;
+}
 // the other output (2 * node + phase) of a two-output cell if it is in the cover, else -1
 static inline int Emp_BestTwinUsed( Emp_Man_t * p, Emp_Best_t * pB )
 {
-    int e = 2 * pB->Twin + pB->TwinPhase;
-    return pB->Type == EMP_MOG && p->pImpl[e] ? e : -1;
+    Emp_Best_t * pT = Emp_BestTwin( p, pB );
+    return pT && p->pImpl[pT - p->pBest] ? (int)(pT - p->pBest) : -1;
 }
 // returns 1 if (i, f) is the second output in the cover of a two-output cell
 static inline int Emp_ObjIsTwinSecond( Emp_Man_t * p, int i, int f )
@@ -962,9 +972,8 @@ static void Emp_LibBuildFamilies( Emp_Man_t * p, Mio_Gate_t * pGateInv )
         nPins = Mio_GateReadPinNum( pGate );
         if ( nPins < 2 || nPins > EMP_LEAF_MAX )
             continue;
-        if ( pTwin != NULL && (pGate > pTwin || Mio_GateReadPinNum(pTwin) != nPins || nPins > EMP_MOG_LEAF) )
+        if ( pTwin != NULL && (!Emap_GateIsFirst(pGate) || Mio_GateReadPinNum(pTwin) != nPins || nPins > EMP_MOG_LEAF) )
             continue;
-        //Rejects cells whose pin orders differ
         if ( pTwin != NULL && !Emp_GatesPinsSame(pGate, pTwin) )
         {
             if ( p->pPars->fUseMogs )
@@ -1025,14 +1034,16 @@ static void Emp_LibFinishCells( Emp_Man_t * p )
 {
     int i, j, k, n;
     p->nCellsAll = p->nCells;
-    qsort( p->pCells, (size_t)p->nCells, sizeof(Emp_Cell_t), Emp_CellCompareSort );
+    if ( p->nCells > 1 )
+        qsort( p->pCells, (size_t)p->nCells, sizeof(Emp_Cell_t), Emp_CellCompareSort );
     if ( !p->fNldm )
     {
         Emp_Cell_t * pNew = ABC_ALLOC( Emp_Cell_t, p->nCells );
         int nNew = 0, Beg, End;
         for ( Beg = 0; Beg < p->nCells; Beg = End )
         {
-            for ( End = Beg + 1; End < p->nCells && !Emp_CellCompare(p->pCells + Beg, p->pCells + End); End++ );
+            for ( End = Beg + 1; End < p->nCells && !Emp_CellCompare(p->pCells + Beg, p->pCells + End); End++ )
+                ;
             for ( i = Beg; i < End; i++ )
             {
                 for ( j = Beg; j < End; j++ )
@@ -1052,7 +1063,8 @@ static void Emp_LibFinishCells( Emp_Man_t * p )
     p->pGroupDelay = ABC_CALLOC( float, p->nCells + 1 );
     for ( i = 0; i < p->nCells; i = j )
     {
-        for ( j = i + 1; j < p->nCells && !Emp_CellCompare(p->pCells + i, p->pCells + j); j++ );
+        for ( j = i + 1; j < p->nCells && !Emp_CellCompare(p->pCells + i, p->pCells + j); j++ )
+            ;
         p->pGroupSize[i]  = j - i;
         p->pGroupArea[i]  = EMP_FINF;
         p->pGroupDelay[i] = EMP_FINF;
@@ -1236,7 +1248,8 @@ static int Emp_CutSetInsert( Emp_Cut_t * pSet, int nSet, int nMax, Emp_Cut_t * p
         if ( !pSet[i].fUseless || !Emp_CutIsContained(pNew, pSet + i) )
             pSet[k++] = pSet[i];
     nSet = k;
-    for ( i = nSet; i > 0 && Emp_CutCompare(pNew, pSet + i - 1) < 0; i-- );
+    for ( i = nSet; i > 0 && Emp_CutCompare(pNew, pSet + i - 1) < 0; i-- )
+        ;
     if ( i >= nMax )
         return nSet;
     for ( k = Abc_MinInt(nSet, nMax - 1); k > i; k-- )
@@ -1961,7 +1974,7 @@ static void Emp_ManSetLoads( Emp_Man_t * p )
                 for ( k = 0; k < pB->nPins; k++ )
                     Emp_LoadInc( p, 2 * pB->Leaves[k] + pB->Phases[k], pB->pCin[k], Emp_BestCinD(p, pB, k) );
         }
-    }   
+    }
 }
 // recomputes the loads and the arrival times of the current cover
 static void Emp_ManRetime( Emp_Man_t * p )
@@ -2297,7 +2310,8 @@ static Emp_Small_t * Emp_ManSmallCuts( Emp_Man_t * p, int * pBeg, int * pNum, in
             nSmallCap = Abc_MaxInt( 2 * nSmallCap, nSmall + nSet + 1024 );
             pSmall = ABC_REALLOC( Emp_Small_t, pSmall, nSmallCap );
         }
-        memcpy( pSmall + nSmall, Set, sizeof(Emp_Small_t) * nSet );
+        if ( nSet )
+            memcpy( pSmall + nSmall, Set, sizeof(Emp_Small_t) * nSet );
         pBeg[i] = nSmall;
         pNum[i] = nSet;
         nSmall += nSet;
@@ -2323,7 +2337,8 @@ static int Emp_ManFindCands( Emp_Man_t * p, Emp_Tup_t ** ppCands )
     for ( Beg = 0; Beg < nEntries; Beg = End )
     {
         for ( End = Beg + 1; End < nEntries && pEntries[End].nLeaves == pEntries[Beg].nLeaves &&
-              !memcmp(pEntries[End].Leaves, pEntries[Beg].Leaves, sizeof(int) * pEntries[Beg].nLeaves); End++ );
+              !memcmp(pEntries[End].Leaves, pEntries[Beg].Leaves, sizeof(int) * pEntries[Beg].nLeaves); End++ )
+            ;
         if ( !Emp_LeavesMatched(p, pEntries[Beg].Leaves, pEntries[Beg].nLeaves) )
             continue;
         for ( a = Beg; a < End; a++ )
@@ -2335,7 +2350,7 @@ static int Emp_ManFindCands( Emp_Man_t * p, Emp_Tup_t ** ppCands )
             // the gain is estimated for the most favorable phases of the roots
             float Gain = -EMP_FINF;
             int Ph0, Ph1;
-            //A node without a single output match is not paired
+            // A pair needs a single-output match at each root.
             if ( !Emp_ObjIsMatched(p, p0->Node) || !Emp_ObjIsMatched(p, p1->Node) )
                 continue;
             for ( Ph0 = 0; Ph0 < 2; Ph0++ )
@@ -2376,7 +2391,8 @@ static void Emp_ManSelectPairs( Emp_Man_t * p )
     Emp_Tup_t * pCands = NULL;
     int i, nCands = Emp_ManFindCands( p, &pCands );
     p->nCands = nCands;
-    qsort( pCands, (size_t)nCands, sizeof(Emp_Tup_t), Emp_CandCompare );
+    if ( nCands > 1 )
+        qsort( pCands, (size_t)nCands, sizeof(Emp_Tup_t), Emp_CandCompare );
     for ( i = 0; i < nCands; i++ )
     {
         Emp_Tup_t * pCand = pCands + i;
@@ -2774,7 +2790,8 @@ static void Emp_ObjChangeLoads( Emp_Man_t * p, int i, float Sign )
     for ( f = 0; f < 2; f++ )
     {
         Emp_Best_t * pB = Emp_ObjBest( p, i, f );
-        if ( !p->pImpl[2 * i + f] || Emp_ObjIsTwinSecond(p, i, f) )
+        // The other root still uses the shared pins until it too is rematched.
+        if ( !p->pImpl[2 * i + f] || Emp_BestTwinUsed(p, pB) >= 0 )
             continue;
         if ( pB->Type == EMP_INV )
             Emp_LoadAdd( p, i, !f, Sign * Emp_InvCin(p, pB->iMem), Sign * Emp_InvCinD(p, pB->iMem) );
@@ -2989,6 +3006,7 @@ static void Emp_ObjExact( Emp_Man_t * p, int i )
 {
     Emp_Best_t Old[2];
     float AreaOld, AreaNew;
+    int f;
     if ( !Emp_ObjIsUsed(p, i) )
     {
         Emp_ObjUpdateArr( p, i );
@@ -3002,25 +3020,32 @@ static void Emp_ObjExact( Emp_Man_t * p, int i )
     {
         Emp_ObjSetBest( p, i, Old );
         Emp_ObjUpdateArr( p, i );
+        if ( p->fTrack )
+            Emp_ManPropagate( p );
     }
     else if ( p->fTrack && !Emp_ManPropagate(p) )
     {
         Emp_ObjSetBest( p, i, Old );
         Vec_IntPush( p->vDirty, i );
-    }
-    if ( p->fTrack )
-    {
-        // propagates the undo, if any
         Emp_ManPropagate( p );
-        Emp_ManAcceptPos( p );
     }
+    // The last propagation records the outputs touched by the accepted cover.
+    if ( p->fTrack )
+        Emp_ManAcceptPos( p );
     p->fTrack = 0;
+    // An accepted single-output replacement leaves its old sibling independent.
+    for ( f = 0; f < 2; f++ )
+        if ( Old[f].Type == EMP_MOG && Old[f].Twin >= 0 && Emp_ObjBest(p, i, f)->Type != EMP_MOG )
+        {
+            Emp_Best_t * pT = Emp_ObjBest( p, Old[f].Twin, Old[f].TwinPhase );
+            if ( pT->Type == EMP_MOG && pT->Twin == i && pT->TwinPhase == f )
+                pT->Twin = pT->TwinPhase = -1;
+        }
 }
 // updates the arrival times of the nodes between the roots; returns 0 if one misses its required time
 static int Emp_PairCheckBetween( Emp_Man_t * p, int iFirst, int iLast )
 {
     int k, f, l, Beg = p->pPos[iFirst], End = p->pPos[iLast], fOk = 1;
-    Vec_IntClear( p->vSaved );
     if ( End - Beg <= 1 )
         return 1;
     Emp_TravStart( p );
@@ -3037,27 +3062,17 @@ static int Emp_PairCheckBetween( Emp_Man_t * p, int iFirst, int iLast )
         }
         if ( !fUses )
             continue;
-        Vec_IntPush( p->vSaved, i );
-        p->pArrSave[2 * i + 0] = Emp_ObjArr( p, i, 0 );
-        p->pArrSave[2 * i + 1] = Emp_ObjArr( p, i, 1 );
         Emp_ObjUpdateArr( p, i );
-        if ( Emp_ObjArr(p, i, 0) != p->pArrSave[2 * i + 0] || Emp_ObjArr(p, i, 1) != p->pArrSave[2 * i + 1] )
-            Emp_TravSetCur( p, i );
+        // A slew or one transition can change without changing the worst arrival.
+        Emp_TravSetCur( p, i );
+        // Recompute after propagation resolves provisional input arrivals.
+        if ( p->fTrack )
+            Vec_IntPush( p->vDirty, i );
         for ( f = 0; f < 2; f++ )
             if ( p->pImpl[2 * i + f] && Emp_ObjArr(p, i, f) > p->pReq[2 * i + f] + EMP_EPS )
                 fOk = 0;
     }
     return fOk;
-}
-// restores the arrival times saved by Emp_PairCheckBetween()
-static void Emp_PairRestoreBetween( Emp_Man_t * p )
-{
-    int k, i;
-    Vec_IntForEachEntry( p->vSaved, i, k )
-    {
-        Emp_ObjBest(p, i, 0)->Arr = p->pArrSave[2 * i + 0];
-        Emp_ObjBest(p, i, 1)->Arr = p->pArrSave[2 * i + 1];
-    }
 }
 // tries a two-output cell for both detached roots; returns the area added or EMP_FINF
 static float Emp_PairTryMog( Emp_Man_t * p, int * Node, int * Ph, Emp_Tup_t * pTup, Emp_MogKey_t * pKey, double * pArr, int iMem )
@@ -3086,7 +3101,8 @@ static float Emp_PairTryMog( Emp_Man_t * p, int * Node, int * Ph, Emp_Tup_t * pT
 // tries the two-output cells for the detached roots; updates the best area, arrival, and implementations
 static void Emp_PairExactMogs( Emp_Man_t * p, int * Node, float * pAreaBest, double * pArrBest, Emp_Best_t Res[2][2] )
 {
-    int Ph[2], iTup, iMem, j, t, nKeys, nTried = 0, TriedSig[64];
+    int Ph[2], iTup, iMem, j, t, nKeys, nTried = 0;
+    word TriedSig[64];
     float TriedArea[64], Area;
     double Arr[2];
     for ( iTup = p->pTupFirst[Node[0]]; iTup >= 0; iTup = p->pTups[iTup].Next )
@@ -3100,12 +3116,12 @@ static void Emp_PairExactMogs( Emp_Man_t * p, int * Node, float * pAreaBest, dou
             {
                 Emp_Mog_t * pMog = p->pMogs + pKey->iMog;
                 float AreaMog;
-                int Sig;
+                word Sig;
                 if ( !Emp_PairMogSize(p, Node, Ph, pTup, pKey, 1, Arr, &iMem) )
                     continue;
                 // skip the cell if a cheaper one with the same leaf phases was tried
                 AreaMog = p->pFams[pMog->iFam].Area[Abc_MaxInt(iMem, 0)];
-                Sig = (iTup << 8) | (Ph[0] << 7) | (Ph[1] << 6) | pMog->LeafSig;
+                Sig = ((word)iTup << 8) | (Ph[0] << 7) | (Ph[1] << 6) | pMog->LeafSig;
                 for ( t = 0; t < nTried; t++ )
                     if ( TriedSig[t] == Sig && TriedArea[t] <= AreaMog + 1e-6 )
                         break;
@@ -3181,9 +3197,9 @@ static void Emp_PairExactInt( Emp_Man_t * p, int n0, int n1, int fCheck )
     Emp_PairSetBest( p, Node, Res );
     if ( fCheck && !Emp_PairCheckBetween(p, n0, n1) )
     {
-        // a node between the roots misses its required time: roll back
-        Emp_PairRestoreBetween( p );
+        // Restore the roots before recomputing both transitions and slews.
         Emp_PairSetBest( p, Node, Old );
+        Emp_PairCheckBetween( p, n0, n1 );
     }
 }
 // the same with incremental timing: the decision is undone if an output misses the target
@@ -3266,8 +3282,10 @@ static Abc_Obj_t * Emp_ManBuild_rec( Emp_Man_t * p, Abc_Ntk_t * pNew, Vec_Int_t 
     case EMP_PI:
         return NULL;
     case EMP_CONST:
-        pObj = pB->Phases[0] ? Abc_NtkCreateNodeConst1( pNew ) : Abc_NtkCreateNodeConst0( pNew );
-        break;
+        pObj = Emap_ManBuildConst( pNew, vCopy, 2 * i + f, pB->Phases[0] );
+        if ( pObj == NULL )
+            Abc_Print( -1, "The library has no constant-%d gate.\n", pB->Phases[0] );
+        return pObj;
     case EMP_INV:
         pFanins[0] = Emp_ManBuild_rec( p, pNew, vCopy, i, !f );
         if ( pFanins[0] == NULL )
@@ -3278,6 +3296,8 @@ static Abc_Obj_t * Emp_ManBuild_rec( Emp_Man_t * p, Abc_Ntk_t * pNew, Vec_Int_t 
         break;
     case EMP_WIRE:
         pObj = Emp_ManBuild_rec( p, pNew, vCopy, pB->Leaves[0], pB->Phases[0] );
+        if ( pObj == NULL )
+            return NULL;
         break;
     case EMP_GATE:
     case EMP_MOG:
@@ -3308,11 +3328,11 @@ static Abc_Obj_t * Emp_ManBuild_rec( Emp_Man_t * p, Abc_Ntk_t * pNew, Vec_Int_t 
                 Abc_ObjAddFanin( pObj, pFanins[k] );
             break;
         }
-        // the two outputs of a cell are created in the order of their gates
+        // Create the two outputs in the same order as in the library.
         pT = Emp_ObjBest( p, pB->Twin, pB->TwinPhase );
         assert( pT->Type == EMP_MOG && pT->Twin == i && pT->TwinPhase == f && pT->iMog == pB->iMog );
         pTwin = Abc_NtkCreateNode( pNew );
-        if ( pB->pGate > pT->pGate )
+        if ( pB->Out )
             ABC_SWAP( Abc_Obj_t *, pObj, pTwin );
         pObj->pData  = pB->pGate;
         pTwin->pData = pT->pGate;
@@ -3333,24 +3353,16 @@ static Abc_Obj_t * Emp_ManBuild_rec( Emp_Man_t * p, Abc_Ntk_t * pNew, Vec_Int_t 
 static Abc_Ntk_t * Emp_ManBuild( Emp_Man_t * p )
 {
     Abc_Ntk_t * pNew;
-    Abc_Obj_t * pObj, * pObjNew, * pFanin;
+    Abc_Obj_t * pObj, * pFanin;
     Vec_Int_t * vCopy;
     int i;
-    pNew = Abc_NtkAlloc( ABC_NTK_LOGIC, ABC_FUNC_MAP, 1 );
-    pNew->pName = Extra_UtilStrsav( p->pNtk->pName ? p->pNtk->pName : "emap" );
-    pNew->pSpec = Extra_UtilStrsav( p->pNtk->pSpec );
+    pNew = Abc_NtkStartFrom( p->pNtk, ABC_NTK_LOGIC, ABC_FUNC_MAP );
     pNew->pManFunc = p->pMio;
     vCopy = Vec_IntStartFull( 2 * p->nObjs );
     Abc_NtkForEachPi( p->pNtk, pObj, i )
-    {
-        pObjNew = Abc_NtkCreatePi( pNew );
-        Abc_ObjAssignName( pObjNew, Abc_ObjName(pObj), NULL );
-        Vec_IntWriteEntry( vCopy, 2 * Abc_ObjId(pObj), Abc_ObjId(pObjNew) );
-    }
+        Vec_IntWriteEntry( vCopy, 2 * Abc_ObjId(pObj), Abc_ObjId(pObj->pCopy) );
     Abc_NtkForEachPo( p->pNtk, pObj, i )
     {
-        pObjNew = Abc_NtkCreatePo( pNew );
-        Abc_ObjAssignName( pObjNew, Abc_ObjName(pObj), NULL );
         pFanin = Emp_ManBuild_rec( p, pNew, vCopy, Abc_ObjFaninId0(pObj), Abc_ObjFaninC0(pObj) );
         if ( pFanin == NULL )
         {
@@ -3358,7 +3370,7 @@ static Abc_Ntk_t * Emp_ManBuild( Emp_Man_t * p )
             Abc_NtkDelete( pNew );
             return NULL;
         }
-        Abc_ObjAddFanin( pObjNew, pFanin );
+        Abc_ObjAddFanin( pObj->pCopy, pFanin );
     }
     Vec_IntFree( vCopy );
     if ( !Abc_NtkCheck( pNew ) )
@@ -3368,7 +3380,7 @@ static Abc_Ntk_t * Emp_ManBuild( Emp_Man_t * p )
     }
     return pNew;
 }
-static void Emp_ManPrintRound( Emp_Man_t * p, char * pTitle, float Area, double Delay )
+static void Emp_ManPrintRound( Emp_Man_t * p, const char * pTitle, float Area, double Delay )
 {
     int nFa, nHa, nMogs;
     if ( !p->pPars->fVerbose )
@@ -3399,7 +3411,7 @@ static Emp_Man_t * Emp_ManStart( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, Emap_Pa
     p->nObjs     = n;
     p->pCutBeg   = ABC_CALLOC( int, n );
     p->pCutNum   = ABC_CALLOC( int, n );
-    p->pCutSet   = ABC_ALLOC( Emp_Cut_t, pPars->nCutNum + 2 );
+    p->pCutSet   = ABC_CALLOC( Emp_Cut_t, pPars->nCutNum + 2 );
     p->pBest     = ABC_ALLOC( Emp_Best_t, 2 * n );
     p->pRefs     = ABC_CALLOC( int, 2 * n );
     p->pImpl     = ABC_CALLOC( char, 2 * n );
@@ -3416,7 +3428,6 @@ static Emp_Man_t * Emp_ManStart( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, Emap_Pa
     p->pPend     = ABC_CALLOC( char, n );
     p->pTrav     = ABC_CALLOC( int, n );
     p->vTemp     = Vec_IntAlloc( 1000 );
-    p->vSaved    = Vec_IntAlloc( 100 );
     p->vDirty    = Vec_IntAlloc( 100 );
     p->vHeap     = Vec_IntAlloc( 100 );
     p->vPoTouched = Vec_IntAlloc( 100 );
@@ -3424,7 +3435,6 @@ static Emp_Man_t * Emp_ManStart( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, Emap_Pa
     p->pPoDrv    = ABC_CALLOC( char, 2 * n );
     p->pPoArr    = ABC_CALLOC( double, 2 * n );
     p->pCommit   = ABC_CALLOC( SC_Pair, 4 * n );
-    p->pArrSave  = ABC_ALLOC( double, 2 * n );
     p->clkStart  = Abc_Clock();
     p->SensK     = 1;
     p->pGood     = ABC_ALLOC( Emp_Best_t, 2 * n );
@@ -3473,8 +3483,6 @@ static void Emp_ManStop( Emp_Man_t * p )
     ABC_FREE( p->pPend );
     ABC_FREE( p->pTrav );
     Vec_IntFree( p->vTemp );
-    Vec_IntFree( p->vSaved );
-    ABC_FREE( p->pArrSave );
     ABC_FREE( p );
 }
 static void Emp_ManInitObjs( Emp_Man_t * p )
@@ -3581,7 +3589,7 @@ static void Emp_BestSetMem( Emp_Man_t * p, int i, int f, int m )
         int e = Emp_BestFanin( p, i, f, k );
         Emp_LoadAdd( p, e >> 1, e & 1, pFam->Cin[m][k] - pFam->Cin[mOld][k], pFam->CinD[m][k] - pFam->CinD[mOld][k] );
     }
-    pT = pB->Type == EMP_MOG ? Emp_ObjBest( p, pB->Twin, pB->TwinPhase ) : NULL;
+    pT = Emp_BestTwin( p, pB );
     for ( ; pB; pB = pT, pT = NULL )
     {
         int Out = pB->Type == EMP_MOG ? pB->Out : 0;
@@ -3925,7 +3933,7 @@ static int Emp_ManTighten( Emp_Man_t * p, double * pDelay )
   SeeAlso     []
 
 ***********************************************************************/
-static float Emp_ManExactRounds( Emp_Man_t * p, int fPairs, char * pTitle, int fTighten )
+static void Emp_ManExactRounds( Emp_Man_t * p, int fPairs, const char * pTitle, int fTighten )
 {
     // the starting cover of a round, in case the budget is used up
     Emp_Best_t * pStart = p->fNldmDelay && p->pPars->nPropBudget > 0 ? ABC_ALLOC( Emp_Best_t, 2 * p->nObjs ) : NULL;
@@ -3985,7 +3993,6 @@ static float Emp_ManExactRounds( Emp_Man_t * p, int fPairs, char * pTitle, int f
         AreaPrev = Area;
     }
     ABC_FREE( pStart );
-    return Area;
 }
 
 /**Function*************************************************************
@@ -4001,7 +4008,7 @@ static float Emp_ManExactRounds( Emp_Man_t * p, int fPairs, char * pTitle, int f
   SeeAlso     []
 
 ***********************************************************************/
-static float Emp_ManAreaFlowRounds( Emp_Man_t * p, int fMogs, char * pTitle, int fTighten )
+static void Emp_ManAreaFlowRounds( Emp_Man_t * p, int fMogs, const char * pTitle, int fTighten )
 {
     // the starting cover and fanout estimates of a round, in case the round is dropped
     Emp_Best_t * pStart = p->fNldmDelay ? ABC_ALLOC( Emp_Best_t, 2 * p->nObjs ) : NULL;
@@ -4056,7 +4063,6 @@ static float Emp_ManAreaFlowRounds( Emp_Man_t * p, int fMogs, char * pTitle, int
     }
     ABC_FREE( pStart );
     ABC_FREE( pEstSave );
-    return Area;
 }
 // returns 1 if a phase of the node is the only output in the cover of a two-output cell
 static int Emp_ObjIsLoneMog( Emp_Man_t * p, int i )
@@ -4085,7 +4091,6 @@ static void Emp_ManReplaceLoneMogs( Emp_Man_t * p, float * pArea, double * pDela
     // if the cover misses the target, its own delay is the target
     if ( *pDelay > p->DelayTarget )
         p->DelayTarget = *pDelay;
-    Emp_ManSetRequired( p );
     if ( p->fNldmDelay )
     {
         p->RetimeLimit = 0;
@@ -4094,9 +4099,13 @@ static void Emp_ManReplaceLoneMogs( Emp_Man_t * p, float * pArea, double * pDela
     // a replacement may leave the other output of another cell without fanouts
     for ( r = 0; r < 10 && fChange; r++ )
     {
+        Emp_ManSetRequired( p );
         fChange = 0;
         Abc_AigForEachAnd( p->pNtk, pObj, i )
         {
+            // GENLIB does not have the incremental timing propagation used with NLDM.
+            if ( !p->fNldm )
+                Emp_ObjUpdateArr( p, i );
             if ( !Emp_ObjIsLoneMog(p, i) )
                 continue;
             Emp_ObjExact( p, i );
@@ -4145,6 +4154,9 @@ static void Emp_ManStartNldm( Emp_Man_t * p )
     Vec_FltSort( vCaps, 0 );
     p->LoadAvg = Vec_FltSize(vCaps) ? Vec_FltEntry( vCaps, Vec_FltSize(vCaps) / 2 ) : 1;
     Vec_FltFree( vCaps );
+    // The slope calculation needs two distinct loads even for zero-capacitance libraries.
+    if ( !(p->LoadAvg > 0) )
+        p->LoadAvg = 1.0f;
     p->PoLoad = Abc_FrameReadMaxLoad();
     // PI driver as in stime
     if ( Abc_FrameReadDrivingCell() )
@@ -4235,7 +4247,17 @@ Abc_Ntk_t * Emap_ManMapNew( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, Emap_Par_t *
     double Delay = 0;
     int fMogs, fMogFlow, fMogLast, fTighten, nLoneRepl = 0, nLoneKept = 0;
     assert( Abc_NtkIsStrash(pNtk) );
+    if ( pPars->nCutNum < 1 || pPars->nCutNum > EMAP_MAX_CUTS ||
+         pPars->nFlowRounds < 0 || pPars->nFlowRounds > EMAP_MAX_ROUNDS ||
+         pPars->nAreaRounds < 0 || pPars->nAreaRounds > EMAP_MAX_ROUNDS )
+        return NULL;
     p = Emp_ManStart( pNtk, pMio, pPars );
+    if ( p->pCutSet == NULL )
+    {
+        Abc_Print( -1, "Cannot allocate space for %d cuts per node.\n", pPars->nCutNum );
+        Emp_ManStop( p );
+        return NULL;
+    }
     Emp_ManStartNldm( p );
     if ( !Emp_LibPrepare( p ) )
     {
@@ -4266,20 +4288,20 @@ Abc_Ntk_t * Emap_ManMapNew( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, Emap_Par_t *
     if ( fMogFlow )
         Emp_ManSelectPairs( p );
     Emp_ManComputeOrder( p );
-    Area = Emp_ManAreaFlowRounds( p, fMogFlow, "AreaFlow", fTighten );
-    Area = Emp_ManExactRounds( p, fMogFlow, "ExactArea", fTighten );
+    Emp_ManAreaFlowRounds( p, fMogFlow, "AreaFlow", fTighten );
+    Emp_ManExactRounds( p, fMogFlow, "ExactArea", fTighten );
     if ( fMogLast )
     {
         Emp_ManSelectPairs( p );
         Emp_ManComputeOrder( p );
-        Area = Emp_ManExactRounds( p, 1, "ExactMog", 0 );
+        Emp_ManExactRounds( p, 1, "ExactMog", 0 );
         // area flow with two-output cells from the best cover (skipped with NLDM timing without a target)
         if ( !fTighten )
         {
             Emp_CoverCopy( p, p->pBest, p->pGood );
             Emp_ManUpdate( p, &Delay );
-            Area = Emp_ManAreaFlowRounds( p, 1, "AreaFlowMog", 0 );
-            Area = Emp_ManExactRounds( p, 1, "ExactMog", 0 );
+            Emp_ManAreaFlowRounds( p, 1, "AreaFlowMog", 0 );
+            Emp_ManExactRounds( p, 1, "ExactMog", 0 );
         }
     }
     // the smallest cover meeting the delay target
@@ -4303,8 +4325,11 @@ Abc_Ntk_t * Emap_ManMapNew( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, Emap_Par_t *
     if ( pPars->fVerbose )
     {
         if ( fMogs )
+        {
             printf( "Pairs: candidates %d, selected %d (placed together %d), cuts %d.  Cut memory %.2f MB.\n",
                 p->nCands, p->nPairs, p->nPairsCo, p->nTups, 1.0 * p->nCuts * sizeof(Emp_Cut_t) / (1 << 20) );
+            printf( "Two-output cells with one used output: %d replaced, %d kept.\n", nLoneRepl, nLoneKept );
+        }
         Emp_ManPrintRound( p, "Final", Area, Delay );
         if ( p->fIncrOff )
             printf( "The incremental timing budget (-B) was used up.\n" );

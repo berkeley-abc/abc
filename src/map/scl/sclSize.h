@@ -156,16 +156,10 @@ static inline int       Abc_SclObjIsMogOutput( Abc_Obj_t * pObj )
 static inline int       Abc_SclObjIsSecondTwin( Abc_Obj_t * pObj )
 {
     Abc_Obj_t * pPrev;
-    Mio_Gate_t * pGate;
     if ( !Abc_SclObjIsMogOutput(pObj) || Abc_ObjId(pObj) == 0 )
         return 0;
     pPrev = Abc_NtkObj( pObj->pNtk, Abc_ObjId(pObj) - 1 );
-    if ( pPrev == NULL || !Abc_ObjIsNode(pPrev) )
-        return 0;
-    pGate = (Mio_Gate_t *)pObj->pData;
-    if ( Mio_GateReadTwin(pGate) != (Mio_Gate_t *)pPrev->pData )
-        return 0;
-    return Abc_SclObjsHaveSameFanins( pObj, pPrev );
+    return pPrev && Abc_ObjIsNode(pPrev) && Abc_NtkFetchTwinNode(pPrev) == pObj;
 }
 static inline Abc_Obj_t * Abc_SclObjTwin( Abc_Obj_t * pObj )
 {
