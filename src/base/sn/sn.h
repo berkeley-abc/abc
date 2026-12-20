@@ -5501,24 +5501,31 @@ static inline bool sn_module_is_library_interface(const sn_module_t* module)
             pin->direction == SN_LIB_INTERNAL)
             continue;
         if (pin->invalid || (pin->kind != SN_LIB_PIN_SCALAR && pin->kind != SN_LIB_PIN_BUS) ||
-            (pin->direction != SN_LIB_INPUT && pin->direction != SN_LIB_OUTPUT))
+            (pin->direction != SN_LIB_INPUT && pin->direction != SN_LIB_OUTPUT && pin->direction != SN_LIB_INOUT))
             return false;
-        const sn_vec_t* ports = &module->type_objects[pin->direction == SN_LIB_INPUT ? SN_PI : SN_PO];
         uint32_t width = pin->kind == SN_LIB_PIN_SCALAR ? 1 :
             (uint32_t)(pin->bus_from > pin->bus_to ? pin->bus_from - pin->bus_to : pin->bus_to - pin->bus_from) + 1;
-        size_t matches = 0;
-        for (size_t i = 0; i < ports->size; ++i)
+        // An inout pin is imported as an input slot and an output slot with the same name.
+        for (int side = 0; side < 2; ++side)
         {
-            sn_obj_id_t port = sn_vec_at(sn_obj_id_t, ports, i);
-            if (sn_obj_name(module, port) &&
-                strcmp(sn_obj_name(module, port), sn_lib_name(entry->model, pin->name)) == 0 &&
-                sn_obj_width(module, port) == width && !sn_obj_is_signed(module, port))
-                ++matches;
+            bool is_input = side == 0;
+            if (pin->direction == (is_input ? SN_LIB_OUTPUT : SN_LIB_INPUT))
+                continue;
+            const sn_vec_t* ports = &module->type_objects[is_input ? SN_PI : SN_PO];
+            size_t matches = 0;
+            for (size_t i = 0; i < ports->size; ++i)
+            {
+                sn_obj_id_t port = sn_vec_at(sn_obj_id_t, ports, i);
+                if (sn_obj_name(module, port) &&
+                    strcmp(sn_obj_name(module, port), sn_lib_name(entry->model, pin->name)) == 0 &&
+                    sn_obj_width(module, port) == width && !sn_obj_is_signed(module, port))
+                    ++matches;
+            }
+            if (matches != 1)
+                return false;
+            if (is_input) ++inputs;
+            else ++outputs;
         }
-        if (matches != 1)
-            return false;
-        if (pin->direction == SN_LIB_INPUT) ++inputs;
-        else ++outputs;
     }
     return inputs == module->type_objects[SN_PI].size && outputs == module->type_objects[SN_PO].size;
 }
