@@ -170,6 +170,54 @@ static inline bool sn_lower_mem_same_clock(const sn_module_t* m, sn_obj_id_t mem
 
 /**Function*************************************************************
 
+  Synopsis    [Counts the leading words that some port address can select.]
+
+  Description [An address of w unsigned bits reaches words 0..2^w-1, a signed
+               one only the non-negative half, and a constant one only its
+               value. Words at or above the largest reach over all read and
+               write ports are never written or read, so they need no storage.]
+
+***********************************************************************/
+static inline uint32_t sn_lower_mem_reach_of(const sn_module_t* m, sn_obj_id_t addr, uint32_t depth)
+{
+    sn_obj_type_t type = sn_obj_type(m, addr);
+    uint32_t width = sn_obj_width(m, addr);
+    bool is_signed = sn_obj_is_signed(m, addr);
+    if (type == SN_CONST || type == SN_CONST0 || type == SN_CONST1)
+    {
+        if (is_signed && sn_const_bit(m, addr, width - 1)) return 0;
+        for (uint32_t j = 1; j < sn_const_word_count(width); j++)
+            if (sn_const_word(m, addr, j)) return 0;
+        uint32_t index = sn_const_word(m, addr, 0);
+        return index >= depth ? 0 : index + 1;
+    }
+    uint32_t bits = width - (is_signed ? 1 : 0);
+    return bits >= 32 || (UINT32_C(1) << bits) >= depth ? depth : UINT32_C(1) << bits;
+}
+
+static inline uint32_t sn_lower_mem_reachable_depth(const sn_module_t* m, sn_obj_id_t mem)
+{
+    uint32_t depth = sn_obj_mem_depth(m, mem), reach = 0, ports = 0;
+    for (uint32_t i = 0; i < sn_obj_mem_write_count(m, mem) && reach < depth; i++, ports++)
+    {
+        uint32_t r = sn_lower_mem_reach_of(m, sn_obj_fanin(m, sn_obj_mem_write(m, mem, i),
+                                                            SN_MEM_WRITE_ADDRESS), depth);
+        if (r > reach) reach = r;
+    }
+    for (size_t k = 0; k < m->type_objects[SN_MEM_READ].size && reach < depth; k++)
+    {
+        sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], k);
+        if (sn_obj_fanin(m, read, SN_MEM_READ_MEMORY) != mem) continue;
+        ports++;
+        uint32_t r = sn_lower_mem_reach_of(m, sn_obj_fanin(m, read, SN_MEM_READ_ADDRESS), depth);
+        if (r > reach) reach = r;
+    }
+    // Without any port the array is unobservable; keep it untouched in shape.
+    return ports ? reach : depth;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Indexes disjoint writers by word when possible.]
 
   Description [The direct map takes time linear in depth plus port count.
@@ -229,6 +277,7 @@ priority:
 static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const char** error)
 {
     uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
+    uint32_t reach = sn_lower_mem_reachable_depth(m, mem);
     uint32_t write_count = sn_obj_mem_write_count(m, mem);
     sn_obj_id_t* writers = NULL;
     *error = NULL;
@@ -243,7 +292,7 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
     bool constant_rom = sn_lower_mem_constant_rom(m, mem);
     sn_obj_id_t zero = constant_rom ? SN_INVALID_ID : sn_module_add_named_obj(m, SN_CONST0, 1, false, 0, NULL);
     sn_obj_id_t clock = write == SN_INVALID_ID ? zero : sn_obj_fanin(m, write, SN_MEM_WRITE_CLOCK);
-    sn_obj_id_t* words = (sn_obj_id_t*)malloc((size_t)depth * sizeof(sn_obj_id_t));
+    sn_obj_id_t* words = (sn_obj_id_t*)malloc(((size_t)reach + 1) * sizeof(sn_obj_id_t));
     assert(words);
     char* base = sn_lower_mem_path("", m, mem);
     char* name = (char*)malloc(strlen(base) + 32);
@@ -279,7 +328,7 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
         sec_source[sec_path_length] = 0;
     }
     assert(name);
-    for (uint32_t i = 0; i < depth; i++)
+    for (uint32_t i = 0; i < reach; i++)
     {
         if (constant_rom)
         {
@@ -331,12 +380,13 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
         sn_obj_id_t addr = sn_obj_fanin(m, read, SN_MEM_READ_ADDRESS);
         sn_obj_id_t rc = sn_obj_fanin(m, read, SN_MEM_READ_CLOCK);
         sn_obj_id_t re = sn_obj_fanin(m, read, SN_MEM_READ_ENABLE);
-        sn_obj_id_t* terms = (sn_obj_id_t*)malloc((size_t)depth * sizeof(sn_obj_id_t));
+        sn_obj_id_t* terms = (sn_obj_id_t*)malloc(((size_t)reach + 1) * sizeof(sn_obj_id_t));
         assert(terms);
         sn_obj_id_t empty = sn_module_add_named_obj(m, SN_CONST0, width, false, 0, NULL);
-        for (uint32_t i = 0; i < depth; i++)
+        for (uint32_t i = 0; i < reach; i++)
             terms[i] = sn_module_add_mux(m, sn_lower_mem_decode(m, addr, i), words[i], empty, NULL);
-        uint32_t count = depth;
+        uint32_t count = reach;
+        if (!count) terms[count++] = empty;
         while (count > 1)
         {
             uint32_t next = 0;
@@ -383,7 +433,7 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
     for (size_t i = 0; i < nmem; i++)
     {
         sn_obj_id_t mem = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_OUT], i);
-        uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
+        uint32_t width = sn_obj_width(m, mem), depth = sn_lower_mem_reachable_depth(m, mem);
         uint64_t bits = (uint64_t)width * depth;
         char* full = sn_lower_mem_path(path, m, mem);
         if (sn_lower_mem_selected(ctx, full, bits))
