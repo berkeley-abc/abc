@@ -277,6 +277,12 @@ int Abc_SclFindBestCell( SC_Man * p, Abc_Obj_t * pObj, Vec_Int_t * vRecalcs, Vec
     SC_Cell * pCellOld, * pCellNew;
     float dGain, dGainBest;
     int k, gateBest, NoChange = 0;
+    // This trial retimes one output cone and cannot resize half of a physical cell.
+    if ( Abc_SclObjTwin(pObj) )
+    {
+        *pGainBest = 0;
+        return -1;
+    }
     // save old gate, timing, fanin load
     pCellOld = Abc_SclObjCell( pObj );
     Abc_SclConeStore( p, vRecalcs );
@@ -350,7 +356,7 @@ int Abc_SclFindBypasses( SC_Man * p, Vec_Int_t * vPathNodes, int Ratio, int Notc
     Abc_NtkForEachObjVec( vPathNodes, p->pNtk, pBuf, i )
     {
         assert( pBuf->fMarkB == 0 );
-        if ( Abc_ObjFaninNum(pBuf) != 1 )
+        if ( Abc_ObjFaninNum(pBuf) != 1 || Abc_SclObjTwin(pBuf) )
             continue;
         pFanin = Abc_ObjFanin0(pBuf);
         if ( !Abc_ObjIsNode(pFanin) )
@@ -380,8 +386,8 @@ int Abc_SclFindBypasses( SC_Man * p, Vec_Int_t * vPathNodes, int Ratio, int Notc
         Abc_NodeCollectFanouts( pBuf, vFanouts );
         Vec_PtrForEachEntry( Abc_Obj_t *, vFanouts, pFanout, j )
         {
-            // skip COs
-            if ( Abc_ObjIsCo(pFanout) )
+            // A bypass cannot disconnect just one output node from a shared input pin.
+            if ( Abc_ObjIsCo(pFanout) || Abc_SclObjTwin(pFanout) )
                 continue;
             // skip non-critical fanouts
             if ( !pFanout->fMarkA )

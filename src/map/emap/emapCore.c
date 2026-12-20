@@ -17,7 +17,6 @@
 #include "emap.h"
 
 #include "base/abc/abc.h"
-#include "map/mio/mio.h"
 #include "misc/extra/extra.h"
 
 ABC_NAMESPACE_IMPL_START
@@ -530,7 +529,7 @@ static int Emap_LibPrepare( Emap_Lib_t * p, Mio_Library_t * pMio )
             continue;
         if ( pTwin != NULL )
         {
-            if ( pGate > pTwin || Mio_GateReadPinNum(pTwin) != nPins )
+            if ( !Emap_GateIsFirst(pGate) || Mio_GateReadPinNum(pTwin) != nPins )
                 continue;
             memset( Used, 0, sizeof(Used) );
             Emap_LibMogPermute_rec( p, pGate, pTwin, nPins, 0, PinToLeaf, Used );
@@ -539,7 +538,8 @@ static int Emap_LibPrepare( Emap_Lib_t * p, Mio_Library_t * pMio )
         memset( Used, 0, sizeof(Used) );
         Emap_LibPermute_rec( p, pGate, nPins, 0, PinToLeaf, Used );
     }
-    qsort( p->pCells, p->nCells, sizeof(Emap_Cell_t), Emap_CellCompare );
+    if ( p->nCells > 1 )
+        qsort( p->pCells, p->nCells, sizeof(Emap_Cell_t), Emap_CellCompare );
     return 1;
 }
 
@@ -2192,24 +2192,16 @@ static int Emap_ManRecoverMogsTimed( Abc_Ntk_t * pNtk, Emap_Obj_t * pMaps, Emap_
 static Abc_Ntk_t * Emap_ManBuildMappedNtk( Abc_Ntk_t * pNtk, Emap_Obj_t * pMaps, Emap_Lib_t * pLib, Mio_Library_t * pMio )
 {
     Abc_Ntk_t * pNtkNew;
-    Abc_Obj_t * pObj, * pObjNew, * pFanin;
+    Abc_Obj_t * pObj, * pFanin;
     Vec_Int_t * vCopy;
     int i;
-    pNtkNew = Abc_NtkAlloc( ABC_NTK_LOGIC, ABC_FUNC_MAP, 1 );
-    pNtkNew->pName = Extra_UtilStrsav( pNtk->pName ? pNtk->pName : "emap" );
-    pNtkNew->pSpec = Extra_UtilStrsav( pNtk->pSpec );
+    pNtkNew = Abc_NtkStartFrom( pNtk, ABC_NTK_LOGIC, ABC_FUNC_MAP );
     pNtkNew->pManFunc = pMio;
     vCopy = Vec_IntStartFull( 2 * Abc_NtkObjNumMax(pNtk) );
     Abc_NtkForEachPi( pNtk, pObj, i )
-    {
-        pObjNew = Abc_NtkCreatePi( pNtkNew );
-        Abc_ObjAssignName( pObjNew, Abc_ObjName(pObj), NULL );
-        Vec_IntWriteEntry( vCopy, 2 * Abc_ObjId(pObj) + 0, Abc_ObjId(pObjNew) );
-    }
+        Vec_IntWriteEntry( vCopy, 2 * Abc_ObjId(pObj), Abc_ObjId(pObj->pCopy) );
     Abc_NtkForEachPo( pNtk, pObj, i )
     {
-        pObjNew = Abc_NtkCreatePo( pNtkNew );
-        Abc_ObjAssignName( pObjNew, Abc_ObjName(pObj), NULL );
         pFanin = Emap_ManBuildPhase_rec( pNtk, pNtkNew, pMaps, vCopy, Abc_ObjFaninId0(pObj), Abc_ObjFaninC0(pObj), pLib );
         if ( pFanin == NULL )
         {
@@ -2217,7 +2209,7 @@ static Abc_Ntk_t * Emap_ManBuildMappedNtk( Abc_Ntk_t * pNtk, Emap_Obj_t * pMaps,
             Abc_NtkDelete( pNtkNew );
             return NULL;
         }
-        Abc_ObjAddFanin( pObjNew, pFanin );
+        Abc_ObjAddFanin( pObj->pCopy, pFanin );
     }
     Vec_IntFree( vCopy );
     if ( !Abc_NtkCheck( pNtkNew ) )
@@ -2236,6 +2228,12 @@ static float Emap_ManComputeActualMappedStats( Abc_Ntk_t * pNtk, Emap_Obj_t * pM
     {
         *pDelay = EMAP_DOUBLE_LARGE;
         return EMAP_FLOAT_LARGE;
+    }
+    // Match the zero input arrivals used to derive the target, on trials only.
+    if ( pNtkNew->pManTime )
+    {
+        Abc_ManTimeStop( pNtkNew->pManTime );
+        pNtkNew->pManTime = NULL;
     }
     *pDelay = Abc_NtkDelayTrace( pNtkNew, NULL, NULL, 0 );
     Area = (float)Abc_NtkGetMappedArea( pNtkNew );
@@ -2570,17 +2568,6 @@ Abc_Ntk_t * Emap_ManMapAigStructural( Abc_Ntk_t * pNtk, Mio_Library_t * pMio, in
     return pNtkNew;
 }
 
-static Abc_Obj_t * Emap_ManBuildConst( Abc_Ntk_t * pNtkNew, Vec_Int_t * vCopy, int ObjId, int Phase )
-{
-    Abc_Obj_t * pObj;
-    int Entry = Vec_IntEntry( vCopy, 2 * ObjId + Phase );
-    if ( Entry >= 0 )
-        return Abc_NtkObj( pNtkNew, Entry );
-    pObj = Phase ? Abc_NtkCreateNodeConst0( pNtkNew ) : Abc_NtkCreateNodeConst1( pNtkNew );
-    Vec_IntWriteEntry( vCopy, 2 * ObjId + Phase, Abc_ObjId(pObj) );
-    return pObj;
-}
-
 static Abc_Obj_t * Emap_ManBuildPhase_rec( Abc_Ntk_t * pNtk, Abc_Ntk_t * pNtkNew, Emap_Obj_t * pMaps, Vec_Int_t * vCopy, int ObjId, int Phase, Emap_Lib_t * pLib )
 {
     Emap_Obj_t * pMap = &pMaps[ObjId];
@@ -2591,7 +2578,7 @@ static Abc_Obj_t * Emap_ManBuildPhase_rec( Abc_Ntk_t * pNtk, Abc_Ntk_t * pNtkNew
     if ( Entry >= 0 )
         return Abc_NtkObj( pNtkNew, Entry );
     if ( ObjId == Abc_ObjId(Abc_AigConst1(pNtk)) )
-        return Emap_ManBuildConst( pNtkNew, vCopy, ObjId, Phase );
+        return Emap_ManBuildConst( pNtkNew, vCopy, 2 * ObjId + Phase, !Phase );
     if ( Abc_ObjIsPi(Abc_NtkObj(pNtk, ObjId)) )
     {
         Entry = Vec_IntEntry( vCopy, 2 * ObjId + 0 );
@@ -2616,7 +2603,7 @@ static Abc_Obj_t * Emap_ManBuildPhase_rec( Abc_Ntk_t * pNtk, Abc_Ntk_t * pNtkNew
         Emap_Best_t * pTwinBest = &pMaps[pBest->TwinObj].Best[pBest->TwinPhase];
         Abc_Obj_t * pFanins[EMAP_LEAF_MAX];
         Abc_Obj_t * pObjTwin;
-        int fCurrentFirst = pBest->pGate <= pTwinBest->pGate;
+        int fCurrentFirst = Emap_GateIsFirst( pBest->pGate );
         pCut = &pMap->Cuts[pBest->Cut];
         for ( i = 0; i < pBest->nPins; i++ )
         {

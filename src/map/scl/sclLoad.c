@@ -101,7 +101,14 @@ float Abc_SclFindWireLoad( Vec_Flt_t * vWireCaps, int nFans )
 }
 void Abc_SclAddWireLoad( SC_Man * p, Abc_Obj_t * pObj, int fSubtr )
 {
-    float Load = Abc_SclFindWireLoad( p->vWireCaps, Abc_ObjFanoutNum(pObj) );
+    Abc_Obj_t * pFanout;
+    int i, nFans = Abc_ObjFanoutNum(pObj);
+    float Load;
+    if ( p->vWireCaps == NULL )
+        return;
+    Abc_ObjForEachFanout( pObj, pFanout, i )
+        nFans -= Abc_SclObjIsSecondTwin( pFanout );
+    Load = Abc_SclFindWireLoad( p->vWireCaps, nFans );
     Abc_SclObjLoad(p, pObj)->rise += fSubtr ? -Load : Load;
     Abc_SclObjLoad(p, pObj)->fall += fSubtr ? -Load : Load;
 }
@@ -120,6 +127,9 @@ void Abc_SclComputeLoad( SC_Man * p )
     Abc_NtkForEachNode1( p->pNtk, pObj, i )
     {
         SC_Cell * pCell = Abc_SclObjCell( pObj );
+        // The two output nodes share one set of physical input pins.
+        if ( Abc_SclObjIsSecondTwin(pObj) )
+            continue;
         Abc_ObjForEachFanin( pObj, pFanin, k )
         {
             SC_Pair * pLoad = Abc_SclObjLoad( p, pFanin );
@@ -202,6 +212,8 @@ void Abc_SclUpdateLoad( SC_Man * p, Abc_Obj_t * pObj, SC_Cell * pOld, SC_Cell * 
 {
     Abc_Obj_t * pFanin;
     int k;
+    if ( Abc_SclObjIsSecondTwin(pObj) )
+        return;
     Abc_ObjForEachFanin( pObj, pFanin, k )
     {
         SC_Pair * pLoad = Abc_SclObjLoad( p, pFanin );
