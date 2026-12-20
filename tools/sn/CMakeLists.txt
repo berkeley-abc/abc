@@ -43,6 +43,10 @@ if(NOT TARGET slang::slang)
             GIT_TAG ${SLANG_REVISION}
             PATCH_COMMAND ${CMAKE_COMMAND}
                 -DSLANG_SOURCE_DIR=<SOURCE_DIR>
+                -DSLANG_PATCH=${CMAKE_CURRENT_SOURCE_DIR}/patches/slang-sn-fixes.patch
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/applySlangPatch.cmake"
+            COMMAND ${CMAKE_COMMAND}
+                -DSLANG_SOURCE_DIR=<SOURCE_DIR>
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patchSlangGitProbe.cmake")
         FetchContent_MakeAvailable(slang)
     endif()

@@ -1,0 +1,233 @@
+diff --git i/external/CMakeLists.txt w/external/CMakeLists.txt
+index 3ef001930..afd91d6d9 100644
+--- i/external/CMakeLists.txt
++++ w/external/CMakeLists.txt
+@@ -8,7 +8,9 @@ execute_process(
+     bash -c
+     "git remote get-url origin | sed -E 's#(git@[^:]+:|ssh://git@[^/]+/|https://[^/]+/).*#\\1#'"
+   OUTPUT_VARIABLE GITHUB_PREFIX
+-  OUTPUT_STRIP_TRAILING_WHITESPACE)
++  OUTPUT_STRIP_TRAILING_WHITESPACE
++  ERROR_QUIET
++  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+ message(STATUS "Git remote URL: ${GITHUB_PREFIX}")
+ 
+ # --- fmt lib ---
+diff --git i/include/slang/parsing/Lexer.h w/include/slang/parsing/Lexer.h
+index 68dab3145..174f2669b 100644
+--- i/include/slang/parsing/Lexer.h
++++ w/include/slang/parsing/Lexer.h
+@@ -124,6 +124,7 @@ public:
+     /// When set to true, '/' is not treated as the start of a comment during trivia
+     /// scanning. Used when parsing library map file paths that may contain /* glob patterns.
+     void setFilePathMode(bool enable) { filePathMode = enable; }
++    void setSuppressCommentHandlers(bool enable) { suppressCommentHandlers = enable; }
+ 
+     /// Concatenates two tokens together. This may result in more than one output token
+     /// if the right hand token being concatenated ends up splitting and being re-lexed.
+@@ -218,6 +219,7 @@ private:
+     BumpAllocator& alloc;
+     Diagnostics& diagnostics;
+     LexerOptions options;
++    bool suppressCommentHandlers = false;
+ 
+     // the source text and start and end pointers within it
+     BufferID bufferId;
+diff --git i/scripts/diagnostics.txt w/scripts/diagnostics.txt
+index b2b84e869..04acf4ae4 100644
+--- i/scripts/diagnostics.txt
++++ w/scripts/diagnostics.txt
+@@ -381,7 +381,7 @@ error MismatchedTimeScales "duplicate time scale declaration must match previous
+ error TimeScaleFirstInScope "time scale declaration must come before all other items in scope"
+ error GenvarDuplicate "loop generation value {} repeats more than once"
+ error GenvarUnknownBits "value of {} is invalid for loop generation value"
+-error ImplicitNamedPortNotFound "could not find connection for implicit named port '{}'"
++warning implicit-named-port-not-found ImplicitNamedPortNotFound "could not find connection for implicit named port '{}'"
+ error WildcardPortGenericIface "cannot use wildcard connection for generic interface port '{}' (use a named connection instead)"
+ error MaxGenerateStepsExceeded "generate loop hit maximum step limit; possible infinite loop?"
+ error MixingSubroutinePortKinds "port declarations not allowed when subroutine defines a formal argument list"
+diff --git i/source/ast/Expression.cpp w/source/ast/Expression.cpp
+index 104b5046c..f1986fff1 100644
+--- i/source/ast/Expression.cpp
++++ w/source/ast/Expression.cpp
+@@ -1560,6 +1560,14 @@ void Expression::findPotentiallyImplicitNets(
+         Visitor(const ASTContext& context, SmallVectorBase<const IdentifierNameSyntax*>& results) :
+             context(context), results(results) {}
+ 
++        void handle(const InvocationExpressionSyntax& invocation) {
++            // The callee of a call is never an implicit net (it may be a function declared later).
++            if (invocation.left->kind != SyntaxKind::IdentifierName)
++                visit(*invocation.left);
++            if (invocation.arguments)
++                visit(*invocation.arguments);
++        }
++
+         void handle(const NameSyntax& nameSyntax) {
+             if (nameSyntax.kind != SyntaxKind::IdentifierName)
+                 return;
+diff --git i/source/ast/Lookup.cpp w/source/ast/Lookup.cpp
+index 900620da6..4a8976d08 100644
+--- i/source/ast/Lookup.cpp
++++ w/source/ast/Lookup.cpp
+@@ -2016,15 +2016,68 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
+                     break;
+                 case SymbolKind::GenerateBlock:
+                 case SymbolKind::GenerateBlockArray:
+-                    if (isBadGenblkAccess(*symbol, scope, flags)) {
++                    if (auto wid = scope.getWildcardImportData();
++                        wid && !flags.has(LookupFlags::DisallowWildcardImport) &&
++                        [&] {
++                            // A generate block label shadowing a wildcard-imported name: prefer the import.
++                            for (auto imp : wid->wildcardImports) {
++                                if (location < LookupLocation::after(*imp))
++                                    break;
++                                if (auto pkg = imp->getPackage(); pkg && pkg->findForImport(name))
++                                    return true;
++                            }
++                            return false;
++                        }()) {
++                        done = false;
++                    }
++                    else if (isBadGenblkAccess(*symbol, scope, flags)) {
+                         // We can't actually access these blocks by name, so pretend
+                         // we didn't find them.
+                         done = false;
+                     }
++                    else if ([&] {
++                                 // A generate block label shadowing a value of an enclosing scope.
++                                 for (auto p = scope.asSymbol().getParentScope(); p;
++                                      p = p->asSymbol().getParentScope()) {
++                                     auto& nm = p->getUnelaboratedNameMap();
++                                     auto it = nm.find(name);
++                                     if (it != nm.end()) {
++                                         auto f = it->second;
++                                         if (f->isValue() || f->kind == SymbolKind::ExplicitImport ||
++                                             f->kind == SymbolKind::TransparentMember)
++                                             return true;
++                                     }
++                                 }
++                                 return false;
++                             }()) {
++                        done = false;
++                    }
+                     else {
+                         result.found = symbol;
+                     }
+                     break;
++                case SymbolKind::StatementBlock:
++                case SymbolKind::Instance:
++                case SymbolKind::InstanceArray: {
++                    // An instance label shadowing a net/variable of an enclosing scope: the
++                    // instance name is not usable as an expression, prefer the outer value.
++                    bool outer = false;
++                    for (auto p = scope.asSymbol().getParentScope(); p && !outer;
++                         p = p->asSymbol().getParentScope()) {
++                        auto& nm = p->getUnelaboratedNameMap();
++                        auto it = nm.find(name);
++                        if (it != nm.end()) {
++                            auto f = it->second;
++                            outer = f->isValue() || f->kind == SymbolKind::ExplicitImport ||
++                                    f->kind == SymbolKind::TransparentMember;
++                        }
++                    }
++                    if (outer)
++                        done = false;
++                    else
++                        result.found = symbol;
++                    break;
++                }
+                 default:
+                     result.found = symbol;
+                     break;
+diff --git i/source/ast/types/AllTypes.cpp w/source/ast/types/AllTypes.cpp
+index ed6616df6..67f8717da 100644
+--- i/source/ast/types/AllTypes.cpp
++++ w/source/ast/types/AllTypes.cpp
+@@ -430,7 +430,7 @@ const Type& EnumType::fromSyntax(Compilation& comp, const EnumTypeSyntax& syntax
+                 good = value.isSignExtendedFrom(bitWidth - 1);
+             }
+ 
+-            if (!good) {
++            if (!good && !value.hasUnknown()) { // x/z-valued unsized literals (e.g. 'hX) are accepted by commercial tools
+                 context.addDiag(diag::EnumValueOutOfRange, previousRange) << value << *base;
+                 return;
+             }
+diff --git i/source/driver/SourceLoader.cpp w/source/driver/SourceLoader.cpp
+index bcb666e75..117ea1dde 100644
+--- i/source/driver/SourceLoader.cpp
++++ w/source/driver/SourceLoader.cpp
+@@ -284,8 +284,18 @@ SourceLoader::SyntaxTreeList SourceLoader::loadAndParseSources(const Bag& option
+     auto parseSeparateUnit = [&](const UnitEntry& unit, const std::vector<SourceBuffer>& buffers) {
+         auto unitOptions = optionBag;
+         auto& ppOptions = unitOptions.insertOrGet<parsing::PreprocessorOptions>();
+-        ppOptions.predefines.insert(ppOptions.predefines.end(), unit.defines.begin(),
+-                                    unit.defines.end());
++        // A unit define of the form "-NAME" undefines NAME, including defines inherited from global options.
++        for (auto& define : unit.defines) {
++            if (!define.empty() && define[0] == '-') {
++                auto name = define.substr(1);
++                std::erase_if(ppOptions.predefines, [&](const std::string& existing) {
++                    return existing == name || existing.rfind(name + "=", 0) == 0;
++                });
++                ppOptions.undefines.push_back(name);
++            }
++            else
++                ppOptions.predefines.push_back(define);
++        }
+         ppOptions.additionalIncludePaths.insert(ppOptions.additionalIncludePaths.end(),
+                                                 unit.includePaths.begin(), unit.includePaths.end());
+ 
+diff --git i/source/parsing/Lexer.cpp w/source/parsing/Lexer.cpp
+index a91519cb4..7988dec1a 100644
+--- i/source/parsing/Lexer.cpp
++++ w/source/parsing/Lexer.cpp
+@@ -1317,7 +1317,7 @@ void Lexer::scanLineComment() {
+     while (true) {
+         char c = peek();
+         if (isASCII(c)) {
+-            if (isNewline(c))
++            if (c == '\n' || (c == '\r' && peek(1) == '\n'))
+                 break;
+ 
+             sawUTF8Error = false;
+@@ -1383,6 +1383,9 @@ void Lexer::scanBlockComment() {
+ }
+ 
+ bool Lexer::tryApplyCommentHandler() {
++    if (suppressCommentHandlers)
++        return false;
++
+     auto nextWord = [&]() {
+         // Skip over leading spaces and tabs.
+         while (isTabOrSpace(peek()))
+diff --git i/source/parsing/Parser_members.cpp w/source/parsing/Parser_members.cpp
+index 630431ebb..7b8a545e4 100644
+--- i/source/parsing/Parser_members.cpp
++++ w/source/parsing/Parser_members.cpp
+@@ -3904,6 +3904,14 @@ ConfigDeclarationSyntax& Parser::parseConfigDeclaration(AttrList attributes) {
+                 auto dot = consume();
+                 instanceNames.push_back(
+                     &factory.configInstanceIdentifier(dot, expect(TokenKind::Identifier)));
++                // Generate-block indexes (e.g. loop[0]) are not in the LRM but are accepted by commercial
++                // tools; the index is dropped.
++                while (peek(TokenKind::OpenBracket)) {
++                    consume();
++                    while (!peek(TokenKind::CloseBracket) && !peek(TokenKind::EndOfFile))
++                        consume();
++                    expect(TokenKind::CloseBracket);
++                }
+             }
+ 
+             ConfigRuleClauseSyntax* rule;
+diff --git i/source/parsing/Preprocessor.cpp w/source/parsing/Preprocessor.cpp
+index 4c29b8947..9864de045 100644
+--- i/source/parsing/Preprocessor.cpp
++++ w/source/parsing/Preprocessor.cpp
+@@ -562,6 +562,7 @@ Token Preprocessor::nextRaw() {
+         }
+ 
+         SLANG_ASSERT(!lexerStack.empty());
++        lexerStack.back()->setSuppressCommentHandlers(!branchStack.empty() && !branchStack.back().currentActive);
+         return lexerStack.back()->lex(keywordVersionStack.back().version);
+     };
+ 
