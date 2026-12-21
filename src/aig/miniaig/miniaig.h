@@ -165,8 +165,6 @@ static inline Mini_Aig_t * Mini_AigStart()
 {
     Mini_Aig_t * p;
     p = MINI_AIG_CALLOC( Mini_Aig_t, 1 );
-    p->nCap   = MINI_AIG_START_SIZE;
-    p->pArray = MINI_AIG_ALLOC( int, p->nCap );
     Mini_AigPush( p, MINI_AIG_NULL, MINI_AIG_NULL );
     return p;
 }
@@ -204,9 +202,9 @@ static inline Mini_Aig_t * Mini_AigDup( Mini_Aig_t * p )
 {
     Mini_Aig_t * pNew;
     pNew = MINI_AIG_CALLOC( Mini_Aig_t, 1 );
-    pNew->nCap   = p->nSize;
+    Mini_AigGrow( pNew, p->nSize );
     pNew->nSize  = p->nSize;
-    pNew->pArray = MINI_AIG_ALLOC( int, p->nSize );
+    pNew->nRegs  = p->nRegs;
     memcpy( pNew->pArray, p->pArray, p->nSize * sizeof(int) );
     return pNew;
 }
