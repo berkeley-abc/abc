@@ -58,6 +58,7 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaLf.c \
     src/aig/gia/giaLutAbsorb.c \
     src/aig/gia/giaLutCas.c \
+    src/aig/gia/giaLutMul.c \
     src/aig/gia/giaMf.c \
     src/aig/gia/giaMan.c \
     src/aig/gia/giaMem.c \
