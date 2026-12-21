@@ -876,7 +876,34 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
 }
 Mio_Cell2_t * Mio_CollectRootsNewDefault2( int nInputs, int * pnGates, int fVerbose )
 {
-    return Mio_CollectRootsNew2( (Mio_Library_t *)Abc_FrameReadLibGen(), nInputs, pnGates, fVerbose );
+    // The selection is quadratic in the library size and is requested once per mapped partition,
+    // so the result is cached and invalidated when the library contents change.
+    static Mio_Library_t * pCacheLib = NULL;
+    static Mio_Cell2_t * pCache = NULL;
+    static int nCacheInputs = -1, nCacheGates = 0;
+    static word CacheSig = 0;
+    Mio_Library_t * pLib = (Mio_Library_t *)Abc_FrameReadLibGen();
+    Mio_Gate_t * pGate;
+    word Sig = 0;
+    if ( fVerbose || pLib == NULL )
+        return Mio_CollectRootsNew2( pLib, nInputs, pnGates, fVerbose );
+    Mio_LibraryForEachGate( pLib, pGate )
+        Sig = (Sig ^ (word)(size_t)pGate ^ (word)(size_t)pGate->pName) * 0x9E3779B97F4A7C15ull + (word)(pGate->dArea * 1000);
+    if ( pCache == NULL || pCacheLib != pLib || nCacheInputs != nInputs || CacheSig != Sig )
+    {
+        ABC_FREE( pCache );
+        pCache = Mio_CollectRootsNew2( pLib, nInputs, &nCacheGates, 0 );
+        pCacheLib = pLib;
+        nCacheInputs = nInputs;
+        CacheSig = Sig;
+    }
+    {
+        Mio_Cell2_t * pRes = ABC_ALLOC( Mio_Cell2_t, nCacheGates );
+        memcpy( pRes, pCache, sizeof(Mio_Cell2_t) * nCacheGates );
+        if ( pnGates )
+            *pnGates = nCacheGates;
+        return pRes;
+    }
 }
 
 /**Function*************************************************************
