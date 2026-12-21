@@ -26,6 +26,7 @@
 ////////////////////////////////////////////////////////////////////////
 
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -68,23 +69,42 @@ struct Mini_Aig_t_
          ((type *) malloc(sizeof(type) * (num))))
 
 // internal procedures
+/**Function*************************************************************
+
+  Synopsis    [Limits pairs of fanins by both literal and allocation size.]
+
+***********************************************************************/
+static inline int Mini_AigMaxCap( void )
+{
+    size_t nLimit = PTRDIFF_MAX / sizeof(int);
+    return (nLimit < MINI_AIG_NULL ? (int)nLimit : MINI_AIG_NULL) & ~1;
+}
 static inline void Mini_AigGrow( Mini_Aig_t * p, int nCapMin )
 {
+    int * pArray;
     if ( p->nCap >= nCapMin )
         return;
-    p->pArray = MINI_AIG_REALLOC( int, p->pArray, nCapMin ); 
-    assert( p->pArray );
+    pArray = nCapMin <= Mini_AigMaxCap() ? MINI_AIG_REALLOC( int, p->pArray, nCapMin ) : NULL;
+    if ( pArray == NULL )
+    {
+        fprintf( stderr, "MiniAIG cannot allocate %d entries.\n", nCapMin );
+        abort();
+    }
+    p->pArray = pArray;
     p->nCap   = nCapMin;
 }
 static inline void Mini_AigPush( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
-    if ( p->nSize + 2 > p->nCap )
+    if ( p->nSize > p->nCap - 2 )
     {
-        assert( p->nSize < MINI_AIG_NULL/4 );
-        if ( p->nCap < MINI_AIG_START_SIZE )
-            Mini_AigGrow( p, MINI_AIG_START_SIZE );
-        else
-            Mini_AigGrow( p, 2 * p->nCap );
+        int nMax = Mini_AigMaxCap();
+        int nCap = p->nCap > nMax / 2 ? nMax : 2 * p->nCap;
+        if ( p->nSize > nMax - 2 )
+        {
+            fprintf( stderr, "MiniAIG capacity exceeded.\n" );
+            abort();
+        }
+        Mini_AigGrow( p, nCap < MINI_AIG_START_SIZE ? MINI_AIG_START_SIZE : nCap );
     }
     p->pArray[p->nSize++] = Lit0;
     p->pArray[p->nSize++] = Lit1;
@@ -145,8 +165,6 @@ static inline Mini_Aig_t * Mini_AigStart()
 {
     Mini_Aig_t * p;
     p = MINI_AIG_CALLOC( Mini_Aig_t, 1 );
-    p->nCap   = MINI_AIG_START_SIZE;
-    p->pArray = MINI_AIG_ALLOC( int, p->nCap );
     Mini_AigPush( p, MINI_AIG_NULL, MINI_AIG_NULL );
     return p;
 }
@@ -184,9 +202,9 @@ static inline Mini_Aig_t * Mini_AigDup( Mini_Aig_t * p )
 {
     Mini_Aig_t * pNew;
     pNew = MINI_AIG_CALLOC( Mini_Aig_t, 1 );
-    pNew->nCap   = p->nCap;
+    Mini_AigGrow( pNew, p->nSize );
     pNew->nSize  = p->nSize;
-    pNew->pArray = MINI_AIG_ALLOC( int, p->nSize );
+    pNew->nRegs  = p->nRegs;
     memcpy( pNew->pArray, p->pArray, p->nSize * sizeof(int) );
     return pNew;
 }
