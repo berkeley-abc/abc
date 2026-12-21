@@ -121,7 +121,7 @@ static inline sn_obj_id_t sn_boundary_pack_bits(sn_module_t* module, const sn_ob
                                                  const char* name)
 {
     assert(module && bits && width);
-    return width == 1 ? bits[0] : sn_module_add_operator(module, SN_CONCAT, width, false, width, bits, name);
+    return width == 1 ? bits[0] : sn_module_add_concat(module, width, bits, name);
 }
 
 static inline sn_blast_hier_ref_t sn_boundary_parent_ref(const sn_design_t* design,

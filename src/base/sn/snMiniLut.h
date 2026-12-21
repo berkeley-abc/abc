@@ -263,7 +263,7 @@ static inline sn_obj_id_t sn_lut_pack_bits(sn_module_t* module, const sn_obj_id_
     assert(width && bits);
     if (width == 1)
         return bits[0];
-    return sn_module_add_operator(module, SN_CONCAT, width, false, width, bits, name);
+    return sn_module_add_concat(module, width, bits, name);
 }
 
 static inline uint64_t sn_lut_node_truth(Mini_Lut_t* lut, int object)
