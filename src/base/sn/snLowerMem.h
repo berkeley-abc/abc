@@ -139,6 +139,12 @@ static inline sn_obj_id_t sn_lower_mem_op2(sn_module_t* m, sn_obj_type_t type, u
     return sn_module_add_operator(m, type, width, false, 2, inputs, NULL);
 }
 
+static inline bool sn_lower_mem_const_addr(const sn_module_t* m, sn_obj_id_t addr)
+{
+    sn_obj_type_t type = sn_obj_type(m, addr);
+    return type == SN_CONST || type == SN_CONST0 || type == SN_CONST1;
+}
+
 static inline sn_obj_id_t sn_lower_mem_decode(sn_module_t* m, sn_obj_id_t addr, uint32_t word)
 {
     uint32_t width = sn_obj_width(m, addr);
@@ -180,10 +186,9 @@ static inline bool sn_lower_mem_same_clock(const sn_module_t* m, sn_obj_id_t mem
 ***********************************************************************/
 static inline uint32_t sn_lower_mem_reach_of(const sn_module_t* m, sn_obj_id_t addr, uint32_t depth)
 {
-    sn_obj_type_t type = sn_obj_type(m, addr);
     uint32_t width = sn_obj_width(m, addr);
     bool is_signed = sn_obj_is_signed(m, addr);
-    if (type == SN_CONST || type == SN_CONST0 || type == SN_CONST1)
+    if (sn_lower_mem_const_addr(m, addr))
     {
         if (is_signed && sn_const_bit(m, addr, width - 1)) return 0;
         for (uint32_t j = 1; j < sn_const_word_count(width); j++)
@@ -233,15 +238,17 @@ static inline uint32_t sn_lower_mem_reachable_depth(const sn_module_t* m, sn_obj
                for dynamic or overlapping ports.]
 
 ***********************************************************************/
-static inline sn_obj_id_t* sn_lower_mem_writer_map(const sn_module_t* m, sn_obj_id_t mem, uint32_t depth,
-                                                   const char** error)
+static inline sn_obj_id_t* sn_lower_mem_writer_map_depth(const sn_module_t* m, sn_obj_id_t mem, uint32_t depth,
+                                                        const char** error)
 {
     uint32_t count = sn_obj_mem_write_count(m, mem);
     size_t bytes = (size_t)depth * sizeof(sn_obj_id_t);
     sn_obj_id_t* writers;
-    assert(count > 1 && depth);
+    assert(count > 1 && depth <= sn_obj_mem_depth(m, mem));
     *error = "different write clocks";
     if (!sn_lower_mem_same_clock(m, mem)) return NULL;
+    *error = NULL;
+    if (!depth) return NULL;
     *error = "writer-map allocation failed";
     if (bytes / sizeof(sn_obj_id_t) != depth) return NULL;
     writers = (sn_obj_id_t*)malloc(bytes);
@@ -252,8 +259,7 @@ static inline sn_obj_id_t* sn_lower_mem_writer_map(const sn_module_t* m, sn_obj_
     {
         sn_obj_id_t write = sn_obj_mem_write(m, mem, i);
         sn_obj_id_t address = sn_obj_fanin(m, write, SN_MEM_WRITE_ADDRESS);
-        sn_obj_type_t type = sn_obj_type(m, address);
-        if (type != SN_CONST && type != SN_CONST0 && type != SN_CONST1) goto priority;
+        if (!sn_lower_mem_const_addr(m, address)) goto priority;
         uint32_t end = sn_lower_mem_reach_of(m, address, depth);
         if (!end) continue;
         if (writers[end - 1] != SN_INVALID_ID) goto priority;
@@ -263,6 +269,12 @@ static inline sn_obj_id_t* sn_lower_mem_writer_map(const sn_module_t* m, sn_obj_
 priority:
     free(writers);
     return NULL;
+}
+
+// Direct callers index the map over the full declared array.
+static inline sn_obj_id_t* sn_lower_mem_writer_map(const sn_module_t* m, sn_obj_id_t mem, const char** error)
+{
+    return sn_lower_mem_writer_map_depth(m, mem, sn_obj_mem_depth(m, mem), error);
 }
 
 /**Function*************************************************************
@@ -278,16 +290,16 @@ priority:
                with unknown bits uses disabled registers on a constant clock.]
 
 ***********************************************************************/
-static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, uint32_t reach, const char** error)
+static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const char** error)
 {
     uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
+    uint32_t reach = sn_lower_mem_reachable_depth(m, mem);
     uint32_t write_count = sn_obj_mem_write_count(m, mem);
     sn_obj_id_t* writers = NULL;
-    assert(reach <= depth);
     *error = NULL;
-    if (write_count > 1 && reach)
+    if (write_count > 1)
     {
-        writers = sn_lower_mem_writer_map(m, mem, reach, error);
+        writers = sn_lower_mem_writer_map_depth(m, mem, reach, error);
         if (*error) return false;
     }
     // Reuse the read-mux scratch array. All-invalid addresses still need one zero term.
@@ -395,10 +407,16 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, uint32_t
         sn_obj_id_t rc = sn_obj_fanin(m, read, SN_MEM_READ_CLOCK);
         sn_obj_id_t re = sn_obj_fanin(m, read, SN_MEM_READ_ENABLE);
         sn_obj_id_t empty = sn_module_add_named_obj(m, SN_CONST0, width, false, 0, NULL);
-        for (uint32_t i = 0; i < reach; i++)
-            terms[i] = sn_module_add_mux(m, sn_lower_mem_decode(m, addr, i), words[i], empty, NULL);
-        uint32_t count = reach;
-        if (!count) terms[count++] = empty;
+        // A wider port may require more storage than this read can address.
+        uint32_t count = sn_lower_mem_reach_of(m, addr, reach);
+        if (!count || sn_lower_mem_const_addr(m, addr))
+        {
+            terms[0] = count ? words[count - 1] : empty;
+            count = 1;
+        }
+        else
+            for (uint32_t i = 0; i < count; i++)
+                terms[i] = sn_module_add_mux(m, sn_lower_mem_decode(m, addr, i), words[i], empty, NULL);
         while (count > 1)
         {
             uint32_t next = 0;
@@ -438,20 +456,20 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
     sn_module_t* m = sn_design_get_module(ctx->design, id);
     if (sn_module_is_technology_primitive(m)) return id;
     size_t nmem = m->type_objects[SN_MEM_OUT].size, ninst = m->type_objects[SN_INST].size;
-    // A selected memory can have zero reachable words when all its addresses are invalid.
-    typedef struct { uint32_t depth; bool selected; } choice_t;
-    choice_t* chosen = (choice_t*)calloc(nmem + 1, sizeof(choice_t));
+    unsigned char* chosen = (unsigned char*)calloc(nmem + 1, 1);
     sn_module_id_t* children = (sn_module_id_t*)malloc((ninst + 1) * sizeof(sn_module_id_t));
     assert(chosen && children);
     bool changed = false;
     for (size_t i = 0; i < nmem; i++)
     {
         sn_obj_id_t mem = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_OUT], i);
-        uint32_t width = sn_obj_width(m, mem);
+        uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
         char* full = sn_lower_mem_path(path, m, mem);
-        if (sn_lower_mem_selected(ctx, full, (uint64_t)width * sn_obj_mem_depth(m, mem)))
+        if (sn_lower_mem_selected(ctx, full, (uint64_t)width * depth))
         {
-            uint32_t depth = sn_lower_mem_reachable_depth(m, mem);
+            // Expansion computes its own bound. Only scan here for preview or a possible overflow.
+            if (ctx->preview || (uint64_t)width * depth > UINT32_MAX)
+                depth = sn_lower_mem_reachable_depth(m, mem);
             uint64_t bits = (uint64_t)width * depth;
             bool multi = sn_obj_mem_write_count(m, mem) > 1;
             const char* error = NULL;
@@ -470,8 +488,7 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
                 free(full);
                 continue;
             }
-            chosen[i].selected = true;
-            chosen[i].depth = depth;
+            chosen[i] = 1;
             changed = true;
             if (ctx->preview)
             {
@@ -483,7 +500,9 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
                 {
                     sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], r);
                     if (sn_obj_fanin(m, read, SN_MEM_READ_MEMORY) != mem) continue;
-                    ctx->mux_bits += (uint64_t)width * depth;
+                    sn_obj_id_t addr = sn_obj_fanin(m, read, SN_MEM_READ_ADDRESS);
+                    if (!sn_lower_mem_const_addr(m, addr))
+                        ctx->mux_bits += (uint64_t)width * sn_lower_mem_reach_of(m, addr, depth);
                     if (sn_obj_fanin(m, read, SN_MEM_READ_CLOCK) != SN_INVALID_ID) ctx->read_reg_bits += width;
                 }
             }
@@ -519,11 +538,11 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
             sn_obj_set_data(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), children[i]);
         }
         for (size_t i = 0; i < nmem; i++)
-            if (chosen[i].selected)
+            if (chosen[i])
             {
                 sn_obj_id_t old = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_OUT], i);
                 const char* error;
-                if (!sn_lower_mem_expand(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), chosen[i].depth, &error))
+                if (!sn_lower_mem_expand(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), &error))
                 {
                     fprintf(ctx->out, "Cannot lower memory: %s.\n", error);
                     ctx->valid = false;
