@@ -13,6 +13,29 @@ index 3ef001930..afd91d6d9 100644
  message(STATUS "Git remote URL: ${GITHUB_PREFIX}")
  
  # --- fmt lib ---
+diff --git i/include/slang/ast/Compilation.h w/include/slang/ast/Compilation.h
+index 7fb9e8807..0a14acd43 100644
+--- i/include/slang/ast/Compilation.h
++++ w/include/slang/ast/Compilation.h
+@@ -495,6 +495,10 @@ public:
+     /// Gets the package with the give name, or nullptr if there is no such package.
+     const PackageSymbol* getPackage(std::string_view name) const;
+ 
++    /// Gets the package with the given name, preferring one from the same source library as
++    /// the given scope when several libraries define packages of that name.
++    const PackageSymbol* getPackage(std::string_view name, const Scope& from) const;
++
+     /// Gets the built-in 'std' package.
+     const PackageSymbol& getStdPackage() const { return *stdPkg; }
+ 
+@@ -937,6 +941,7 @@ private:
+     // The name map for packages. Note that packages have their own namespace,
+     // which is why they can't share the definitions name table.
+     flat_hash_map<std::string_view, const PackageSymbol*> packageMap;
++    flat_hash_map<std::string_view, std::vector<const PackageSymbol*>> duplicatePackages;
+ 
+     // A list of known system subroutines, indexed via KnownSystemName values.
+     std::vector<std::shared_ptr<SystemSubroutine>> systemSubroutines;
 diff --git i/include/slang/parsing/Lexer.h w/include/slang/parsing/Lexer.h
 index 68dab3145..174f2669b 100644
 --- i/include/slang/parsing/Lexer.h
@@ -46,6 +69,83 @@ index b2b84e869..04acf4ae4 100644
  error WildcardPortGenericIface "cannot use wildcard connection for generic interface port '{}' (use a named connection instead)"
  error MaxGenerateStepsExceeded "generate loop hit maximum step limit; possible infinite loop?"
  error MixingSubroutinePortKinds "port declarations not allowed when subroutine defines a formal argument list"
+diff --git i/source/ast/Bitstream.cpp w/source/ast/Bitstream.cpp
+index 2bb86cb60..922968311 100644
+--- i/source/ast/Bitstream.cpp
++++ w/source/ast/Bitstream.cpp
+@@ -607,8 +607,12 @@ bool Bitstream::isBitstreamCast(const Type& type, const StreamingConcatenationEx
+     if (!type.isBitstreamType(true))
+         return false;
+ 
+-    if (type.isFixedSize() && arg.isFixedSize())
++    if (type.isFixedSize() && arg.isFixedSize()) {
++        // Vendor extension: allow a narrower stream to be cast to a wider integral type.
++        if (type.isIntegral() && arg.getBitstreamWidth() < type.getBitstreamWidth())
++            return true;
+         return type.getBitstreamWidth() == arg.getBitstreamWidth();
++    }
+ 
+     return dynamicSizesMatch(type, arg);
+ }
+diff --git i/source/ast/Compilation.cpp w/source/ast/Compilation.cpp
+index 76c916a4d..10c1f2603 100644
+--- i/source/ast/Compilation.cpp
++++ w/source/ast/Compilation.cpp
+@@ -954,6 +954,17 @@ const PackageSymbol* Compilation::getPackage(std::string_view lookupName) const
+     return it->second;
+ }
+ 
++const PackageSymbol* Compilation::getPackage(std::string_view lookupName, const Scope& from) const {
++    if (auto dup = duplicatePackages.find(lookupName); dup != duplicatePackages.end()) {
++        auto lib = from.asSymbol().getSourceLibrary();
++        for (auto pkg : dup->second) {
++            if (pkg->getSourceLibrary() == lib)
++                return pkg;
++        }
++    }
++    return getPackage(lookupName);
++}
++
+ const PackageSymbol& Compilation::createPackage(const Scope& scope,
+                                                 const ModuleDeclarationSyntax& syntax) {
+     SLANG_ASSERT(!isFrozen());
+@@ -966,6 +977,12 @@ const PackageSymbol& Compilation::createPackage(const Scope& scope,
+                                               metadata.timeScale);
+ 
+     auto [it, inserted] = packageMap.emplace(package.name, &package);
++    if (!inserted && !package.name.empty()) {
++        auto& dups = duplicatePackages[package.name];
++        if (dups.empty())
++            dups.push_back(it->second);
++        dups.push_back(&package);
++    }
+     if (!inserted && !package.name.empty() &&
+         scope.asSymbol().kind == SymbolKind::CompilationUnit) {
+         auto& diag = scope.addDiag(diag::DuplicateDefinition, package.location);
+diff --git i/source/ast/ElabVisitors.h w/source/ast/ElabVisitors.h
+index 5f2d33a47..3604965e2 100644
+--- i/source/ast/ElabVisitors.h
++++ w/source/ast/ElabVisitors.h
+@@ -369,17 +369,15 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
+     }
+ 
+     void handle(const SequenceSymbol& symbol) {
++        // Declarations are only checked when instantiated; the default-argument check of an unused
++        // sequence/property is irrelevant to synthesis and fails on e.g. "clk=null" defaults.
+         if (!visitInstances || !handleDefault(symbol))
+             return;
+-
+-        symbol.makeDefaultInstance();
+     }
+ 
+     void handle(const PropertySymbol& symbol) {
+         if (!visitInstances || !handleDefault(symbol))
+             return;
+-
+-        symbol.makeDefaultInstance();
+     }
+ 
+     void handle(const LetDeclSymbol& symbol) {
 diff --git i/source/ast/Expression.cpp w/source/ast/Expression.cpp
 index 104b5046c..f1986fff1 100644
 --- i/source/ast/Expression.cpp
@@ -66,9 +166,18 @@ index 104b5046c..f1986fff1 100644
              if (nameSyntax.kind != SyntaxKind::IdentifierName)
                  return;
 diff --git i/source/ast/Lookup.cpp w/source/ast/Lookup.cpp
-index 900620da6..4a8976d08 100644
+index 900620da6..c8a863fe8 100644
 --- i/source/ast/Lookup.cpp
 +++ w/source/ast/Lookup.cpp
+@@ -780,7 +780,7 @@ bool resolveColonNames(SmallVectorBase<NamePlusLoc>& nameParts, int colonParts,
+     }
+ 
+     if (lookForPackage) {
+-        symbol = context.getCompilation().getPackage(name.text);
++        symbol = context.getCompilation().getPackage(name.text, *context.scope);
+         if (!symbol) {
+             if (!context.scope->isUninstantiated()) {
+                 result.addDiag(*context.scope, diag::UnknownClassOrPackage, name.range)
 @@ -2016,15 +2016,68 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                      break;
                  case SymbolKind::GenerateBlock:
@@ -139,6 +248,19 @@ index 900620da6..4a8976d08 100644
                  default:
                      result.found = symbol;
                      break;
+diff --git i/source/ast/symbols/MemberSymbols.cpp w/source/ast/symbols/MemberSymbols.cpp
+index 6f5730098..3a924f15d 100644
+--- i/source/ast/symbols/MemberSymbols.cpp
++++ w/source/ast/symbols/MemberSymbols.cpp
+@@ -71,7 +71,7 @@ const PackageSymbol* ExplicitImportSymbol::package() const {
+ static const PackageSymbol* findPackage(std::string_view packageName, const Scope& lookupScope,
+                                         SourceLocation errorLoc) {
+     auto& comp = lookupScope.getCompilation();
+-    auto package = comp.getPackage(packageName);
++    auto package = comp.getPackage(packageName, lookupScope);
+     if (!package) {
+         if (!packageName.empty() && !comp.hasFlag(CompilationFlags::LintMode))
+             lookupScope.addDiag(diag::UnknownPackage, errorLoc) << packageName;
 diff --git i/source/ast/types/AllTypes.cpp w/source/ast/types/AllTypes.cpp
 index ed6616df6..67f8717da 100644
 --- i/source/ast/types/AllTypes.cpp
@@ -231,3 +353,20 @@ index 4c29b8947..9864de045 100644
          return lexerStack.back()->lex(keywordVersionStack.back().version);
      };
  
+diff --git i/source/parsing/Preprocessor_macros.cpp w/source/parsing/Preprocessor_macros.cpp
+index f9de57855..46db95d35 100644
+--- i/source/parsing/Preprocessor_macros.cpp
++++ w/source/parsing/Preprocessor_macros.cpp
+@@ -173,6 +173,12 @@ private:
+     }
+ 
+     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
++        // Consecutive paste operators (e.g. a``b````c) are treated by other tools as a single paste.
++        if (index + 1 < inputTokens.size() && inputTokens[index + 1].kind == TokenKind::MacroPaste &&
++            index != 0 && token.trivia().empty() && inputTokens[index + 1].trivia().empty()) {
++            return false;
++        }
++
+         // Paste together previous token and next token; a macro paste on either end
+         // of the buffer or one that borders whitespace should be ignored.
+         // This isn't specified in the standard so I'm just guessing.

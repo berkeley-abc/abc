@@ -443,8 +443,12 @@ static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint3
             unmodeled_output = true;
     }
     // A state table need not describe a single FF. Keep the FF-only predicate strict.
+    // Any other sequential cell without a usable two-state model is opaque too when explicitly requested.
     if (sequential)
-        return sn_library_ff(library, cell) != NULL || (allow_unmodeled && model->cells[local].statetable_count);
+        return sn_library_ff(library, cell) != NULL ||
+               (allow_unmodeled && (model->cells[local].statetable_count ||
+                                    (library->compiled && library->functions &&
+                                     !sn_expr_check(&library->functions[cell]))));
     return allow_unmodeled && unmodeled_output;
 }
 
