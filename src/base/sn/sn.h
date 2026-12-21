@@ -867,9 +867,28 @@ static inline sn_name_id_t sn_name_intern(sn_name_mgr_t* mgr, const char* text)
     assert(mgr);
     assert(text);
 
+    // Backslashes, whitespace and non-ASCII bytes cannot be emitted as Verilog identifiers (they arise from
+    // escaped identifiers produced by macro pasting); map them to '_' so the design stays emittable.
+    char* cleaned = NULL;
+    for (size_t i = 0; text[i]; i++)
+    {
+        unsigned char c = (unsigned char)text[i];
+        if (c <= 32 || c >= 127 || c == '\\')
+        {
+            if (!cleaned)
+                cleaned = sn_string_dup(text);
+            cleaned[i] = '_';
+        }
+    }
+    if (cleaned)
+        text = cleaned;
+
     sn_name_id_t id = sn_name_find(mgr, text);
     if (id != SN_INVALID_ID)
+    {
+        free(cleaned);
         return id;
+    }
 
     assert(mgr->names.size < SN_INVALID_ID);
     if ((mgr->names.size + 1) * 4 >= mgr->buckets.size * 3)
@@ -880,6 +899,7 @@ static inline sn_name_id_t sn_name_intern(sn_name_mgr_t* mgr, const char* text)
     *sn_vec_push(char*, &mgr->names) = sn_string_dup(text);
     *sn_vec_push(uint32_t, &mgr->links) = sn_vec_at(uint32_t, &mgr->buckets, bucket);
     sn_vec_at(uint32_t, &mgr->buckets, bucket) = id;
+    free(cleaned);
     return id;
 }
 
