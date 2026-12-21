@@ -38,6 +38,12 @@ ABC_NAMESPACE_IMPL_START
 ///                           DECLARATIONS                           ///
 ////////////////////////////////////////////////////////////////////////
 
+#if defined(__cplusplus) && !defined(ABC_NAMESPACE)
+extern "C"
+#endif
+int Gia_ManFastCec( Gia_Man_t * p, int K, int Limit, int fReuse, int fSimd, int fVerbose );
+
+static int Abc_CommandFastCec                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandRunEco                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandRunTest                ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandMiter                  ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -117,6 +123,7 @@ void Abc_InitCec( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "Verification", "iso",           Abc_CommandIso,              1 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&miter",        Abc_CommandAbc9Miter,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&miter2",       Abc_CommandAbc9Miter2,       0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&fastcec",      Abc_CommandFastCec,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&cec",          Abc_CommandAbc9Cec,          0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&icec",         Abc_CommandAbc9ICec,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&verify",       Abc_CommandAbc9Verify,       0 );
@@ -138,6 +145,116 @@ void Abc_InitCec( Abc_Frame_t * pAbc )
 ////////////////////////////////////////////////////////////////////////
 ///                       FUNCTION DEFINITIONS                       ///
 ////////////////////////////////////////////////////////////////////////
+
+/**Function*************************************************************
+
+  Synopsis    [Checks a combinational miter or two positional AIGER designs.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Abc_CommandFastCec( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * pAigs[2] = { NULL, NULL }, * pMiter = NULL;
+    int c, i, K = 12, Limit = 0, fReuse = 1, fScalar = 0, fVerbose = 0;
+    int Ret = 1;
+    Abc_Cex_t * pEmpty = NULL;
+    abctime clk = Abc_Clock();
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "KTrsvh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'K':
+        case 'T':
+        {
+            char * pEnd;
+            long Value;
+            if ( globalUtilOptind >= argc )
+                goto usage;
+            errno = 0;
+            Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
+            if ( errno || pEnd == argv[globalUtilOptind++] || *pEnd || Value < 0 || Value > INT_MAX )
+                goto usage;
+            if ( c == 'K' )
+                K = (int)Value;
+            else
+                Limit = (int)Value;
+            break;
+        }
+        case 'r': fReuse ^= 1; break;
+        case 's': fScalar ^= 1; break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if ( K < 6 || K > 16 || (argc != globalUtilOptind && argc != globalUtilOptind + 2) )
+        goto usage;
+    pAbc->Status = -1;
+    Abc_FrameReplaceCex( pAbc, &pEmpty );
+    if ( argc == globalUtilOptind )
+    {
+        if ( !pAbc->pGia || Gia_ManRegNum(pAbc->pGia) || Gia_ManBufNum(pAbc->pGia) )
+        {
+            Abc_Print( -1, "Expected a combinational miter without buffers in the &-space.\n" );
+            return 1;
+        }
+        pMiter = Gia_ManDupExpand( pAbc->pGia );
+    }
+    else
+    {
+        for ( i = 0; i < 2; i++ )
+        {
+            pAigs[i] = Gia_AigerRead( argv[globalUtilOptind+i], 0, 0, 0 );
+            if ( !pAigs[i] )
+                goto cleanup;
+            if ( Gia_ManRegNum(pAigs[i]) || Gia_ManBufNum(pAigs[i]) )
+            {
+                Abc_Print( -1, "FastCEC requires combinational AIGs without buffers.\n" );
+                goto cleanup;
+            }
+            if ( Gia_ManXorNum(pAigs[i]) || Gia_ManMuxNum(pAigs[i]) )
+            {
+                Gia_Man_t * pTemp = pAigs[i];
+                pAigs[i] = Gia_ManDupExpand( pTemp );
+                Gia_ManStop( pTemp );
+            }
+        }
+        pMiter = Gia_ManMiter( pAigs[0], pAigs[1], 0, 0, 0, 0, 0 );
+    }
+    if ( !pMiter )
+        goto cleanup;
+    if ( Gia_ManCiNum(pMiter) > 40 )
+    {
+        Abc_Print( -1, "FastCEC supports at most 40 inputs.\n" );
+        goto cleanup;
+    }
+    pAbc->Status = Gia_ManFastCec( pMiter, K, Limit, fReuse, !fScalar, fVerbose );
+    Abc_FrameReplaceCex( pAbc, &pMiter->pCexComb );
+    Abc_Print( 1, "Networks are %s.  ", pAbc->Status == 1 ? "equivalent" : pAbc->Status == 0 ? "NOT equivalent" : "UNDECIDED" );
+    Abc_PrintTime( 1, "Time", Abc_Clock() - clk );
+    Ret = 0;
+cleanup:
+    Gia_ManStopP( &pAigs[0] );
+    Gia_ManStopP( &pAigs[1] );
+    Gia_ManStopP( &pMiter );
+    return Ret;
+usage:
+    Abc_Print( -2, "usage: &fastcec [-KT <num>] [-rsvh] [<spec.aig> <impl.aig>]\n" );
+    Abc_Print( -2, "\t           exhaustive CEC using Aleksandr Andriasyan's cut simulation method\n" );
+    Abc_Print( -2, "\t-K <num> : log2 of assignments per block (6 to 16) [default = 12]\n" );
+    Abc_Print( -2, "\t-T <num> : approximate time limit in seconds (0 = unlimited) [default = 0]\n" );
+    Abc_Print( -2, "\t-r       : toggle reusing temporary storage [default = yes]\n" );
+    Abc_Print( -2, "\t-s       : toggle forcing scalar kernels [default = no]\n" );
+    Abc_Print( -2, "\t-v       : toggle verbose output [default = no]\n" );
+    Abc_Print( -2, "\t-h       : print the command usage\n" );
+    Abc_Print( -2, "\tCompare two positional combinational AIGs or check the current miter (up to 40 inputs).\n" );
+    return 1;
+}
 
 /**Function*************************************************************
 

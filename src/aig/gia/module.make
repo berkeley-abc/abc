@@ -37,6 +37,7 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaExist.c \
     src/aig/gia/giaFalse.c \
     src/aig/gia/giaFanout.c \
+    src/aig/gia/giaFastCec.cpp \
     src/aig/gia/giaForce.c \
     src/aig/gia/giaFrames.c \
     src/aig/gia/giaFront.c \

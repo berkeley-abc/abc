@@ -7070,6 +7070,10 @@ SOURCE=.\src\aig\gia\giaFanout.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\aig\gia\giaFastCec.cpp
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\aig\gia\giaForce.c
 # End Source File
 # Begin Source File
