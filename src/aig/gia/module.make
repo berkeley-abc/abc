@@ -110,6 +110,7 @@ SRC +=    src/aig/gia/giaAig.c \
     src/aig/gia/giaSim.c \
     src/aig/gia/giaSim2.c \
     src/aig/gia/giaSimBase.c \
+    src/aig/gia/giaSimCompact.c \
     src/aig/gia/giaSort.c \
     src/aig/gia/giaSpeedup.c \
     src/aig/gia/giaSplit.c \

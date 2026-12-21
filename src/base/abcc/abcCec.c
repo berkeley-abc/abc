@@ -2490,6 +2490,8 @@ static int Abc_CecSweptMiterIsConst0( Gia_Man_t * p )
 int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     extern void Cec_ManPrintCexSummary( Gia_Man_t * p, Abc_Cex_t * pCex, Cec_ParCec_t * pPars );
+    extern int Gia_ManCheckSimCompact( Gia_Man_t * p, int K, int nTimeOut, int fVerbose );
+    int nCompact = 0;
     Cec_ParCec_t ParsCec, * pPars = &ParsCec;
     FILE * pFile;
     Gia_Man_t * pGias[2] = {NULL, NULL}, * pMiter;
@@ -2502,10 +2504,22 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
     Vec_Int_t * vDescriptors[2] = {Vec_IntAlloc(16), Vec_IntAlloc(16)};
     Cec_ManCecSetDefaultParams( pPars );
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "ACTMDIBFnmdbasxytvwh" ) ) != EOF )
+    while ( ( c = Extra_UtilGetopt( argc, argv, "ACKTMDIBFnmdbasxytvwh" ) ) != EOF )
     {
         switch ( c )
         {
+        case 'K':
+        {
+            char * pEnd;
+            long K;
+            if ( globalUtilOptind == argc )
+                goto usage;
+            K = strtol( argv[globalUtilOptind++], &pEnd, 10 );
+            if ( *pEnd || K < 6 || K > 16 )
+                goto usage;
+            nCompact = (int)K;
+            break;
+        }
         case 'C':
             if ( globalUtilOptind >= argc )
             {
@@ -2619,6 +2633,19 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
             goto usage;
         }
     }
+    if ( nCompact )
+    {
+        Abc_Cex_t * pEmpty = NULL;
+        pAbc->Status = -1;
+        Abc_FrameReplaceCex( pAbc, &pEmpty );
+    }
+    if ( nCompact && (!fUseSim || fUseNewX || fUseNewY || fDualOutput ||
+         (fMiter && pAbc->pGia && (Gia_ManRegNum(pAbc->pGia) || Gia_ManBufNum(pAbc->pGia))) ||
+         (argc - globalUtilOptind == 1 && !strcmp(Extra_FileNameExtension(argv[globalUtilOptind]), "truth"))) )
+    {
+        Abc_Print( -1, "Use -K with -t on two circuits or a combinational miter (-m).\n" );
+        goto usage;
+    }
     if ( pFileName2 )
     {
         if ( (pFile = fopen( pFileName2, "r" )) == NULL )
@@ -2680,11 +2707,12 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
                 // output with zero before invoking it (also for native XORs).
                 Gia_Man_t * pDual = Gia_ManTransformToDual( pGia );
                 int Status;
-                while ( Gia_ManCiNum(pDual) < 6 )
+                while ( !nCompact && Gia_ManCiNum(pDual) < 6 )
                     Gia_ManAppendCi( pDual );
-                Status = Gia_ManCiNum(pDual) <= 40 ? Gia_ManCheckSimEquiv(pDual, pPars->fVerbose) : -1;
+                Status = nCompact ? Gia_ManCheckSimCompact(pDual, nCompact, pPars->TimeLimit, pPars->fVerbose) :
+                    Gia_ManCiNum(pDual) <= 40 ? Gia_ManCheckSimEquiv(pDual, pPars->fVerbose) : -1;
                 pAbc->Status = Status;
-                if ( Status == 0 )
+                if ( !nCompact && Status == 0 )
                 {
                     Cec_ParCec_t ParsTemp = *pPars;
                     ParsTemp.fSilent = 1;
@@ -2904,7 +2932,7 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
         for ( i = 0; i < 2; i++ )
             if ( Gia_ManXorNum(pAigs[i]) || Gia_ManMuxNum(pAigs[i]) )
                 pAigs[i] = Gia_ManDupExpand( pAigs[i] );
-        if ( Gia_ManCiNum(pGias[0]) < 6 )
+        if ( !nCompact && Gia_ManCiNum(pGias[0]) < 6 )
         {
             for ( i = 0; i < 2; i++ )
             {
@@ -2931,7 +2959,7 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
             pMiter->vSimsPi = Vec_WrdDup(pGias[0]->vSimsPi); 
             pMiter->nSimWords = pGias[0]->nSimWords;
         }
-        if ( fUseSim && Gia_ManCiNum(pMiter) > 40 )
+        if ( fUseSim && !nCompact && Gia_ManCiNum(pMiter) > 40 )
         {
             Abc_Print( -1, "This type of CEC can only be applied to AIGs with no more than 40 inputs.\n" );
             Vec_PtrFree( vDefines );
@@ -2941,7 +2969,20 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
             Vec_IntFree(vDescriptors[1]);
             return 0;
         }
-        if ( fUseSim )
+        if ( nCompact )
+        {
+            abctime clk = Abc_Clock();
+            pAbc->Status = Gia_ManCheckSimCompact( pMiter, nCompact, pPars->TimeLimit, pPars->fVerbose );
+            if ( !pPars->fSilent )
+            {
+                Abc_Print( 1, "Networks are %s.  ", pAbc->Status == 1 ? "equivalent" : pAbc->Status == 0 ? "NOT equivalent" : "UNDECIDED" );
+                Abc_PrintTime( 1, "Time", Abc_Clock() - clk );
+                if ( pAbc->Status == 0 )
+                    Cec_ManPrintCexSummary( pMiter, pMiter->pCexComb, pPars );
+            }
+            Abc_FrameReplaceCex( pAbc, &pMiter->pCexComb );
+        }
+        else if ( fUseSim )
         {
             abctime clk = Abc_Clock();
             extern int Gia_ManCheckSimEquiv( Gia_Man_t * p, int fVerbose );
@@ -3021,11 +3062,12 @@ int Abc_CommandAbc9Cec( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: &cec [-CT num] [-M str] [-D str] [-B str] [-I str] [-A kind] [-F str] [-nmdbasxytvwh]\n" );
+    Abc_Print( -2, "usage: &cec [-CTK num] [-M str] [-D str] [-B str] [-I str] [-A kind] [-F str] [-nmdbasxytvwh]\n" );
     Abc_Print( -2, "\t         new combinational equivalence checker\n" );
     Abc_Print( -2, "\t         native XORs are expanded to ANDs in the verification copy\n" );
     Abc_Print( -2, "\t-C num : the max number of conflicts at a node [default = %d]\n", pPars->nBTLimit );
     Abc_Print( -2, "\t-T num : approximate runtime limit in seconds [default = %d]\n", pPars->TimeLimit );
+    Abc_Print( -2, "\t-K num : use Aleksandr Andriasyan's compact -t simulator, 2^K patterns per block (6-16, up to 40 inputs) [default = off]\n" );
     Abc_Print( -2, "\t-M str : top module name for HDL inputs [default = inferred]\n" );
     Abc_Print( -2, "\t-A kind: abstract inferred mem or mul operators (repeatable)\n" );
     Abc_Print( -2, "\t-D str : macro definition for HDL inputs (repeatable) [default = none]\n" );
