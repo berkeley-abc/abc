@@ -46,7 +46,18 @@ ABC_NAMESPACE_IMPL_START
 
 #ifndef ABC_USE_PTHREADS
 
-int Cec_GiaSplitTest( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fVerbose, int fVeryVerbose, int fSilent ) { return -1; }
+/**Function*************************************************************
+
+  Synopsis    [Solves output cones and checks the translated witness on the original miter.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Cec_GiaSplitTestBatch( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fBatch, int fVerbose, int fVeryVerbose, int fSilent ) { return -1; }
 
 #else // pthreads are used
 
@@ -264,6 +275,164 @@ int Gia_SplitCofVar( Gia_Man_t * p, int LookAhead, int * pnFanouts, int * pnCost
     return iBest;
 }
 
+typedef struct Cec_SplitInfo_t_ Cec_SplitInfo_t;
+struct Cec_SplitInfo_t_
+{
+    word Const[2];  // cofactor lanes with known value
+    word Edge[2];   // fanins needed by each simplified expression
+    word Live;
+};
+
+/**Function*************************************************************
+
+  Synopsis    [Matches bypassed literals in the active cofactor lanes.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static void Cec_SplitCompare( Gia_Man_t * p, Cec_SplitInfo_t * pInfo, int x, int y, word Active, word * pSame, word * pInv )
+{
+    // Always advance the later node. Recurse only when the mask splits,
+    // so the stack depth is bounded by the number of lanes.
+    while ( Active )
+    {
+        Gia_Obj_t * pObj;
+        Cec_SplitInfo_t * q;
+        word Left, Right;
+        int Id, Sign;
+        if ( x < y )
+            ABC_SWAP( int, x, y );
+        Id = Abc_Lit2Var(x);
+        if ( Id == Abc_Lit2Var(y) )
+        {
+            if ( x == y )
+                *pSame |= Active;
+            else
+                *pInv |= Active;
+            return;
+        }
+        q = pInfo + Id;
+        Left  = Active & q->Edge[0] & ~q->Edge[1];
+        Right = Active & q->Edge[1] & ~q->Edge[0];
+        if ( !(Left | Right) )
+            return;
+        pObj = Gia_ManObj( p, Id );
+        Sign = Abc_LitIsCompl(x);
+        if ( Left && Right )
+            Cec_SplitCompare( p, pInfo, Gia_ObjFaninLit1(pObj, Id) ^ Sign, y, Right, pSame, pInv );
+        x = (Left ? Gia_ObjFaninLit0(pObj, Id) : Gia_ObjFaninLit1(pObj, Id)) ^ Sign;
+        Active = Left ? Left : Right;
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Estimates live AND counts for both phases of up to 32 inputs.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static void Cec_SplitCosts( Gia_Man_t * p, Cec_SplitInfo_t * pInfo, int * pOrder, int nVars, int * pCosts )
+{
+    word Counts[32] = {0};
+    Gia_Obj_t * pObj;
+    int i, k;
+    memset( pInfo, 0, sizeof(Cec_SplitInfo_t) * Gia_ManObjNum(p) );
+    pInfo[0].Const[0] = ~(word)0;
+    for ( k = 0; k < nVars; k++ )
+    {
+        Cec_SplitInfo_t * q = pInfo + Gia_ObjId(p, Gia_ManPi(p, pOrder[k]));
+        q->Const[0] = (word)1 << (2*k);
+        q->Const[1] = (word)1 << (2*k+1);
+    }
+    Gia_ManForEachAnd( p, pObj, i )
+    {
+        Cec_SplitInfo_t * q = pInfo + i;
+        Cec_SplitInfo_t * a = pInfo + Gia_ObjFaninId0(pObj, i);
+        Cec_SplitInfo_t * b = pInfo + Gia_ObjFaninId1(pObj, i);
+        int c = Gia_ObjFaninC0(pObj), d = Gia_ObjFaninC1(pObj);
+        word OneA = a->Const[!c], OneB = b->Const[!d], Same = 0;
+        q->Const[0] = a->Const[c] | b->Const[d];
+        q->Const[1] = OneA & OneB;
+        if ( (a->Edge[0] ^ a->Edge[1]) | (b->Edge[0] ^ b->Edge[1]) )
+            Cec_SplitCompare( p, pInfo, Gia_ObjFaninLit0(pObj, i), Gia_ObjFaninLit1(pObj, i),
+                ~(q->Const[0] | OneA | OneB), &Same, &q->Const[0] );
+        q->Edge[0] = ~(q->Const[0] | OneA);
+        q->Edge[1] = ~(q->Const[0] | OneB | Same);
+    }
+    Gia_ManForEachCo( p, pObj, i )
+        pInfo[Gia_ObjFaninId0(pObj, Gia_ObjId(p, pObj))].Live = ~(word)0;
+    Gia_ManForEachAndReverse( p, pObj, i )
+    {
+        Cec_SplitInfo_t * q = pInfo + i;
+        word Carry = q->Live & q->Edge[0] & q->Edge[1];
+        pInfo[Gia_ObjFaninId0(pObj, i)].Live |= q->Live & q->Edge[0];
+        pInfo[Gia_ObjFaninId1(pObj, i)].Live |= q->Live & q->Edge[1];
+        // Each lane has a binary counter. Bypassed ANDs cost nothing.
+        for ( k = 0; Carry; k++ )
+        {
+            word Next = Counts[k] & Carry;
+            Counts[k] ^= Carry;
+            Carry = Next;
+        }
+    }
+    memset( pCosts, 0, sizeof(int) * nVars );
+    for ( i = 0; i < 2*nVars; i++ )
+        for ( k = 0; Gia_ManAndNum(p) >> k; k++ )
+            pCosts[i/2] += (int)((Counts[k] >> i) & 1) << k;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Selects an input by estimated live cofactor size.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Cec_SplitSelect( Gia_Man_t * p, int LookAhead, int fBatch, int * pnFanouts, int * pnCost )
+{
+    int i, k, Best = -1, Costs[32], * pOrder;
+    Cec_SplitInfo_t * pInfo;
+    if ( !fBatch || LookAhead <= 1 || Gia_ManXorNum(p) || Gia_ManMuxNum(p) || Gia_ManBufNum(p) )
+        return Gia_SplitCofVar( p, LookAhead, pnFanouts, pnCost );
+    if ( (size_t)Gia_ManObjNum(p) > (size_t)-1 / sizeof(Cec_SplitInfo_t) )
+        return Gia_SplitCofVar( p, LookAhead, pnFanouts, pnCost );
+    pInfo = ABC_ALLOC( Cec_SplitInfo_t, Gia_ManObjNum(p) );
+    if ( pInfo == NULL )
+        return Gia_SplitCofVar( p, LookAhead, pnFanouts, pnCost );
+    pOrder = Gia_PermuteSpecialOrder( p );
+    LookAhead = Abc_MinInt( LookAhead, Gia_ManPiNum(p) );
+    for ( i = 0; i < LookAhead; i += 32 )
+    {
+        int n = Abc_MinInt( 32, LookAhead - i );
+        Cec_SplitCosts( p, pInfo, pOrder + i, n, Costs );
+        for ( k = 0; k < n; k++ )
+        {
+            int Var = pOrder[i+k];
+            if ( Gia_ObjRefNum(p, Gia_ManPi(p, Var)) && (Best < 0 || Costs[k] < *pnCost) )
+                Best = Var, *pnCost = Costs[k];
+        }
+    }
+    ABC_FREE( pOrder );
+    ABC_FREE( pInfo );
+    if ( Best < 0 )
+        return Gia_SplitCofVar2( p, pnFanouts, pnCost );
+    *pnFanouts = Gia_ObjRefNum(p, Gia_ManPi(p, Best));
+    return Best;
+}
+
 /**Function*************************************************************
 
   Synopsis    []
@@ -324,7 +493,7 @@ static inline sat_solver * Cec_GiaDeriveSolver( Gia_Man_t * p, Cnf_Dat_t * pCnf,
             sat_solver_delete( pSat );
             return NULL;
         }
-    sat_solver_set_runtime_limit( pSat, nTimeOut ? nTimeOut * CLOCKS_PER_SEC + Abc_Clock(): 0 );
+    sat_solver_set_runtime_limit( pSat, nTimeOut ? (abctime)nTimeOut * CLOCKS_PER_SEC + Abc_Clock(): 0 );
     return pSat;
 }
 static inline int Cnf_GiaSolveOne( Gia_Man_t * p, Cnf_Dat_t * pCnf, int nTimeOut, int * pnVars, int * pnConfs )
@@ -403,7 +572,7 @@ void Cec_GiaSplitPrintRefs( Gia_Man_t * p )
   SeeAlso     []
 
 ***********************************************************************/
-int Cec_GiaSplitTest2( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fVerbose, int fVeryVerbose, int fSilent )
+int Cec_GiaSplitTest2( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fBatch, int fVerbose, int fVeryVerbose, int fSilent )
 {
     abctime clkTotal = Abc_Clock();
     Vec_Ptr_t * vStack;
@@ -434,15 +603,16 @@ int Cec_GiaSplitTest2( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, in
     vStack = Vec_PtrAlloc( 1000 );
     Vec_PtrPush( vStack, Gia_ManDup(p) );
     // start with the current problem
-    for ( nIter = 1; Vec_PtrSize(vStack) > 0; nIter++ )
+    for ( nIter = 0; Vec_PtrSize(vStack) > 0; )
     {
         // get the last AIG
         Gia_Man_t * pLast = (Gia_Man_t *)Vec_PtrPop( vStack );
         // determine cofactoring variable
         int Depth = 1 + (pLast->vCofVars ? Vec_IntSize(pLast->vCofVars) : 0);
-        int nFanouts, Cost, iVar  = Gia_SplitCofVar( pLast, LookAhead, &nFanouts, &Cost );
+        int nFanouts, Cost, iVar  = Cec_SplitSelect( pLast, LookAhead, fBatch, &nFanouts, &Cost );
         // cofactor
         Gia_Man_t * pPart = Gia_ManDupCofactorVar( pLast, iVar, 0 );
+        nIter++;
         if ( pLast->vCofVars == NULL )
             pLast->vCofVars = Vec_IntAlloc( 100 );
         // print results
@@ -506,7 +676,8 @@ int Cec_GiaSplitTest2( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, in
         if ( nIterMax && nIter >= nIterMax )
             break;
     }
-    if ( Vec_PtrSize(vStack) == 0 )
+    // Aleksandr Andriasyan: the last split may have found a witness.
+    if ( RetValue == -1 && Vec_PtrSize(vStack) == 0 )
         RetValue = 1;
     // finish
     Cec_GiaSplitClean( vStack );
@@ -544,32 +715,57 @@ typedef struct Par_ThData_t_
     Cnf_Dat_t * pCnf;
     int         iThread;
     int         nTimeOut;
+    pthread_mutex_t Mutex;
+    pthread_cond_t Ready;
     int         fWorking;
     int         Result;
     int         nVars;
     int         nConfs;
 } Par_ThData_t;
-void * Cec_GiaSplitWorkerThread( void * pArg )
+
+/**Function*************************************************************
+
+  Synopsis    [Solves scheduled cofactors until the manager requests shutdown.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static void * Cec_GiaSplitWorkerThread( void * pArg )
 {
     Par_ThData_t * pThData = (Par_ThData_t *)pArg;
-    volatile int * pPlace = &pThData->fWorking;
-    while ( 1 )
+    pthread_mutex_lock( &pThData->Mutex );
+    for ( ;; )
     {
-        while ( *pPlace == 0 );
-        assert( pThData->fWorking );
+        while ( !pThData->fWorking )
+            pthread_cond_wait( &pThData->Ready, &pThData->Mutex );
         if ( pThData->p == NULL )
-        {
-            pthread_exit( NULL );
-            assert( 0 );
-            return NULL;
-        }
+            break;
+        pthread_mutex_unlock( &pThData->Mutex );
         pThData->Result = Cnf_GiaSolveOne( pThData->p, pThData->pCnf, pThData->nTimeOut, &pThData->nVars, &pThData->nConfs );
+        pthread_mutex_lock( &pThData->Mutex );
         pThData->fWorking = 0;
+        pthread_cond_signal( &pThData->Ready );
     }
-    assert( 0 );
+    pthread_mutex_unlock( &pThData->Mutex );
     return NULL;
 }
-int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fVerbose, int fVeryVerbose, int fSilent )
+
+/**Function*************************************************************
+
+  Synopsis    [Checks one output and joins all workers before releasing task storage.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fBatch, int fVerbose, int fVeryVerbose, int fSilent )
 {
     abctime clkTotal = Abc_Clock();
     Par_ThData_t ThData[PAR_THR_MAX];
@@ -586,10 +782,11 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
         printf( "Processes = %d   TimeOut = %d sec   MaxIter = %d   LookAhead = %d   Verbose = %d.\n", nProcs, nTimeOut, nIterMax, LookAhead, fVerbose );
     fflush( stdout );
     if ( nProcs == 1 )
-        return Cec_GiaSplitTest2( p, nProcs, nTimeOut, nIterMax, LookAhead, fVerbose, fVeryVerbose, fSilent );
+        return Cec_GiaSplitTest2( p, nProcs, nTimeOut, nIterMax, LookAhead, fBatch, fVerbose, fVeryVerbose, fSilent );
     // subtract manager thread
     nProcs--;
-    assert( nProcs >= 1 && nProcs <= PAR_THR_MAX );
+    if ( nProcs < 1 || nProcs > PAR_THR_MAX )
+        return -1;
     // check the problem
     pCnf = Cec_GiaDeriveGiaRemapped( p );
     status = Cnf_GiaSolveOne( p, pCnf, nTimeOut, &nSatVars, &nSatConfs );
@@ -623,7 +820,25 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
         ThData[i].Result   = -1;
         ThData[i].nVars    = -1;
         ThData[i].nConfs   = -1;
-        status = pthread_create( WorkerThread + i, NULL,Cec_GiaSplitWorkerThread, (void *)(ThData + i) );  assert( status == 0 );
+        if ( pthread_mutex_init(&ThData[i].Mutex, NULL) )
+            break;
+        if ( pthread_cond_init(&ThData[i].Ready, NULL) )
+        {
+            pthread_mutex_destroy( &ThData[i].Mutex );
+            break;
+        }
+        if ( pthread_create(WorkerThread + i, NULL, Cec_GiaSplitWorkerThread, ThData + i) )
+        {
+            pthread_cond_destroy( &ThData[i].Ready );
+            pthread_mutex_destroy( &ThData[i].Mutex );
+            break;
+        }
+    }
+    nProcs = i;
+    if ( nProcs == 0 )
+    {
+        Cec_GiaSplitClean( vStack );
+        return -1;
     }
     // look at the threads
     while ( fWorkToDo )
@@ -632,7 +847,10 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
         for ( i = 0; i < nProcs; i++ )
         {
             // check if this thread is working
-            if ( ThData[i].fWorking )
+            pthread_mutex_lock( &ThData[i].Mutex );
+            status = ThData[i].fWorking;
+            pthread_mutex_unlock( &ThData[i].Mutex );
+            if ( status )
             {
                 fWorkToDo = 1;
                 continue;
@@ -654,8 +872,8 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
                 }
                 if ( ThData[i].Result == -1 ) // UNDEC
                 {
-                    // determine cofactoring variable
-                    int nFanouts, Cost, iVar = Gia_SplitCofVar( pLast, LookAhead, &nFanouts, &Cost );
+                    // Aleksandr Andriasyan: record the assigned branch on each cofactor.
+                    int nFanouts, Cost, iVar = Cec_SplitSelect( pLast, LookAhead, fBatch, &nFanouts, &Cost );
                     // cofactor
                     Gia_Man_t * pPart = Gia_ManDupCofactorVar( pLast, iVar, 0 );
                     pPart->vCofVars = Vec_IntAlloc( Vec_IntSize(pLast->vCofVars) + 1 );
@@ -674,7 +892,7 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
                     pPart = Gia_ManDupCofactorVar( pLast, iVar, 1 );
                     pPart->vCofVars = Vec_IntAlloc( Vec_IntSize(pLast->vCofVars) + 1 );
                     Vec_IntAppend( pPart->vCofVars, pLast->vCofVars );
-                    Vec_IntPush( pPart->vCofVars, Abc_Var2Lit(iVar, 1) );
+                    Vec_IntPush( pPart->vCofVars, Abc_Var2Lit(iVar, 0) );
                     Vec_PtrPush( vStack, pPart );
                     // keep working
                     fWorkToDo = 1;
@@ -694,7 +912,10 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
             assert( ThData[i].p == NULL );
             ThData[i].p = (Gia_Man_t*)Vec_PtrPop( vStack );
             ThData[i].pCnf = Cec_GiaDeriveGiaRemapped( ThData[i].p );
+            pthread_mutex_lock( &ThData[i].Mutex );
             ThData[i].fWorking = 1;
+            pthread_cond_signal( &ThData[i].Ready );
+            pthread_mutex_unlock( &ThData[i].Mutex );
         }
         if ( nIterMax && nIter >= nIterMax )
             break;
@@ -702,23 +923,21 @@ int Cec_GiaSplitTestInt( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, 
     if ( !fWorkToDo )
         RetValue = 1;
 finish:
-    // wait till threads finish
-    for ( i = 0; i < nProcs; i++ )
-        if ( ThData[i].fWorking )
-            i = -1;
-    // stop threads
+    // Join every worker, including idle workers that have no CNF to free.
     for ( i = 0; i < nProcs; i++ )
     {
-        assert( !ThData[i].fWorking );
-        // cleanup
+        pthread_mutex_lock( &ThData[i].Mutex );
+        while ( ThData[i].fWorking )
+            pthread_cond_wait( &ThData[i].Ready, &ThData[i].Mutex );
         Gia_ManStopP( &ThData[i].p );
-        if ( ThData[i].pCnf == NULL )
-            continue;
-        Cnf_DataFree( ThData[i].pCnf );
-        ThData[i].pCnf = NULL;
-        // stop
-        ThData[i].p = NULL;
+        if ( ThData[i].pCnf )
+            Cnf_DataFree( ThData[i].pCnf );
         ThData[i].fWorking = 1;
+        pthread_cond_signal( &ThData[i].Ready );
+        pthread_mutex_unlock( &ThData[i].Mutex );
+        pthread_join( WorkerThread[i], NULL );
+        pthread_cond_destroy( &ThData[i].Ready );
+        pthread_mutex_destroy( &ThData[i].Mutex );
     }
     // finish
     Cec_GiaSplitClean( vStack );
@@ -737,27 +956,64 @@ finish:
     }
     return RetValue;
 }
-int Cec_GiaSplitTest( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fVerbose, int fVeryVerbose, int fSilent )
+/**Function*************************************************************
+
+  Synopsis    [Solves output cones and checks the translated witness on the original miter.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Cec_GiaSplitTestBatch( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fBatch, int fVerbose, int fVeryVerbose, int fSilent )
 {
     Abc_Cex_t * pCex = NULL;
     Gia_Man_t * pOne;
     Gia_Obj_t * pObj;
     int i, RetValue1, fOneUndef = 0, RetValue = -1;
     Abc_CexFreeP( &p->pCexComb );
+    if ( Gia_ManRegNum(p) )
+        return -1;
+    // Output extraction and CNF generation both expect ordinary AND nodes.
+    if ( Gia_ManXorNum(p) || Gia_ManMuxNum(p) || Gia_ManBufNum(p) )
+    {
+        Gia_Man_t * pAnd = Gia_ManXorNum(p) || Gia_ManMuxNum(p) ? Gia_ManDupNoMuxes(p, 1) : Gia_ManDupNoBuf(p);
+        RetValue = Cec_GiaSplitTestBatch( pAnd, nProcs, nTimeOut, nIterMax, LookAhead, fBatch, fVerbose, fVeryVerbose, fSilent );
+        p->pCexComb = pAnd->pCexComb;
+        pAnd->pCexComb = NULL;
+        Gia_ManStop( pAnd );
+        return RetValue;
+    }
     Gia_ManForEachPo( p, pObj, i )
     {
         pOne = Gia_ManDupOutputGroup( p, i, i+1 );
         if ( fVerbose )
             printf( "\nSolving output %d:\n", i );
-        RetValue1 = Cec_GiaSplitTestInt( pOne, nProcs, nTimeOut, nIterMax, LookAhead,  fVerbose, fVeryVerbose, fSilent );
-        Gia_ManStop( pOne );
-        // collect the result
+        RetValue1 = Cec_GiaSplitTestInt( pOne, nProcs, nTimeOut, nIterMax, LookAhead, fBatch, fVerbose, fVeryVerbose, fSilent );
+        // Witness correction by Aleksandr Andriasyan.
+        // The DFS cone omits unused PIs and may change the PI order.
+        // Gia_ManDupOutputGroup left the original-to-cone map in Value.
         if ( RetValue1 == 0 && RetValue == -1 )
         {
-            pCex = pOne->pCexComb; pOne->pCexComb = NULL;
+            Gia_Obj_t * pPi;
+            int k;
+            pCex = Abc_CexAlloc( 0, Gia_ManPiNum(p), 1 );
             pCex->iPo = i;
-            RetValue = 0;
+            Gia_ManForEachPi( p, pPi, k )
+                if ( ~pPi->Value && Abc_InfoHasBit(pOne->pCexComb->pData,
+                    Gia_ManIdToCioId(pOne, Abc_Lit2Var(pPi->Value))) )
+                    Abc_InfoSetBit( pCex->pData, k );
+            if ( Gia_ManVerifyCex(p, pCex, 0) )
+                RetValue = 0;
+            else
+            {
+                Abc_CexFreeP( &pCex );
+                RetValue1 = -1;
+            }
         }
+        Gia_ManStop( pOne );
         if ( RetValue1 == -1 )
             fOneUndef = 1;
     }
@@ -839,6 +1095,22 @@ void Cec_GiaPrintCofStats2( Gia_Man_t * p )
 }
 
 #endif // pthreads are used
+
+/**Function*************************************************************
+
+  Synopsis    [Preserves the original entry point and variable selector.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+int Cec_GiaSplitTest( Gia_Man_t * p, int nProcs, int nTimeOut, int nIterMax, int LookAhead, int fVerbose, int fVeryVerbose, int fSilent )
+{
+    return Cec_GiaSplitTestBatch( p, nProcs, nTimeOut, nIterMax, LookAhead, 0, fVerbose, fVeryVerbose, fSilent );
+}
 
 ////////////////////////////////////////////////////////////////////////
 ///                       END OF FILE                                ///
