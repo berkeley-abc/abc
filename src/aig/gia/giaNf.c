@@ -1834,6 +1834,101 @@ word Nf_MatchRefArea( Nf_Man_t * p, int i, int c, Nf_Mat_t * pM, int Required )
     }
     return Area;
 }
+// Candidate evaluation is abandoned once it references more than this many cone entries; this bounds
+// the quadratic cost of area recovery on long fanout-free chains (0 = unlimited).
+static int s_NfElaConeCap = 0;
+// Dereferences a match like Nf_MatchDeref_rec() but gives up (restoring all references) if the
+// dereferenced cone has more than s_NfElaConeCap entries. Returns 1 on success.
+static void Nf_MatchDerefLim_rec( Nf_Man_t * p, int i, int c, Nf_Mat_t * pM, word * pArea )
+{
+    int k, iVar, fCompl, * pCut;
+    assert( pM->fBest );
+    if ( s_NfElaConeCap && Vec_IntSize(&p->vBackup) > s_NfElaConeCap )
+        return;
+    if ( pM->fCompl )
+    {
+        *pArea += p->InvAreaW;
+        Vec_IntPush( &p->vBackup, Abc_Var2Lit(i, !c) );
+        if ( !Nf_ObjMapRefDec(p, i, !c) )
+            Nf_MatchDerefLim_rec( p, i, !c, Nf_ObjMatchD(p, i, !c), pArea );
+        return;
+    }
+    if ( Nf_ObjCutSetId(p, i) == 0 )
+        return;
+    *pArea += Nf_ManCell(p, pM->Gate)->AreaW;
+    pCut = Nf_CutFromHandle( Nf_ObjCutSet(p, i), pM->CutH );
+    Nf_CutForEachVarCompl( pCut, pM->Cfg, iVar, fCompl, k )
+    {
+        Vec_IntPush( &p->vBackup, Abc_Var2Lit(iVar, fCompl) );
+        if ( !Nf_ObjMapRefDec(p, iVar, fCompl) )
+            Nf_MatchDerefLim_rec( p, iVar, fCompl, Nf_ObjMatchD(p, iVar, fCompl), pArea );
+        if ( s_NfElaConeCap && Vec_IntSize(&p->vBackup) > s_NfElaConeCap )
+            return;
+    }
+}
+static int Nf_MatchDerefLim( Nf_Man_t * p, int i, int c, Nf_Mat_t * pM, word * pArea )
+{
+    int iLit, k, fTooBig;
+    *pArea = 0;
+    Vec_IntClear( &p->vBackup );
+    Nf_MatchDerefLim_rec( p, i, c, pM, pArea );
+    fTooBig = s_NfElaConeCap && Vec_IntSize(&p->vBackup) > s_NfElaConeCap;
+    if ( fTooBig )
+        Vec_IntForEachEntry( &p->vBackup, iLit, k )
+            Nf_ObjMapRefInc( p, Abc_Lit2Var(iLit), Abc_LitIsCompl(iLit) );
+    return !fTooBig;
+}
+// Same as Nf_MatchRef_rec() but stops as soon as the accumulated area exceeds Limit.
+// Returns 1 if stopped. Every reference taken is recorded in vBackup before the recursion.
+static int Nf_MatchRefLim_rec( Nf_Man_t * p, int i, int c, Nf_Mat_t * pM, int Required, word * pArea, word Limit )
+{
+    int ReqFanin;
+    int k, iVar, fCompl, * pCut;
+    assert( pM->fBest );
+    assert( pM->D <= Required );
+    if ( s_NfElaConeCap && Vec_IntSize(&p->vBackup) > s_NfElaConeCap )
+        return 1;
+    if ( pM->fCompl )
+    {
+        *pArea += p->InvAreaW;
+        if ( *pArea > Limit )
+            return 1;
+        ReqFanin = Required - p->InvDelayI;
+        Vec_IntPush( &p->vBackup, Abc_Var2Lit(i, !c) );
+        if ( !Nf_ObjMapRefInc(p, i, !c) )
+            return Nf_MatchRefLim_rec( p, i, !c, Nf_ObjMatchD(p, i, !c), ReqFanin, pArea, Limit );
+        return 0;
+    }
+    if ( Nf_ObjCutSetId(p, i) == 0 )
+        return 0;
+    *pArea += Nf_ManCell(p, pM->Gate)->AreaW;
+    if ( *pArea > Limit )
+        return 1;
+    pCut = Nf_CutFromHandle( Nf_ObjCutSet(p, i), pM->CutH );
+    Nf_CutForEachVarCompl( pCut, pM->Cfg, iVar, fCompl, k )
+    {
+        ReqFanin = Required - Nf_ManCell(p, pM->Gate)->iDelays[k];
+        Vec_IntPush( &p->vBackup, Abc_Var2Lit(iVar, fCompl) );
+        if ( !Nf_ObjMapRefInc(p, iVar, fCompl) )
+            if ( Nf_MatchRefLim_rec( p, iVar, fCompl, Nf_ObjMatchD(p, iVar, fCompl), ReqFanin, pArea, Limit ) )
+                return 1;
+    }
+    return 0;
+}
+// Returns 1 and sets *pArea if the match area does not exceed Limit, 0 if it was pruned.
+static int Nf_MatchRefAreaLim( Nf_Man_t * p, int i, int c, Nf_Mat_t * pM, int Required, word Limit, word * pArea )
+{
+    int iLit, k, fStopped;
+    *pArea = 0;
+    Vec_IntClear( &p->vBackup );
+    fStopped = Nf_MatchRefLim_rec( p, i, c, pM, Required, pArea, Limit );
+    Vec_IntForEachEntry( &p->vBackup, iLit, k )
+    {
+        assert( Nf_ObjMapRefNum(p, Abc_Lit2Var(iLit), Abc_LitIsCompl(iLit)) > 0 );
+        Nf_ObjMapRefDec( p, Abc_Lit2Var(iLit), Abc_LitIsCompl(iLit) );
+    }
+    return !fStopped;
+}
 void Nf_ManElaBestMatchOne( Nf_Man_t * p, int iObj, int c, int * pCut, int * pCutSet, Nf_Mat_t * pRes, int Required )
 {
     Nf_Mat_t Mb,*pMb = &Mb, * pMd;
@@ -1898,7 +1993,13 @@ void Nf_ManElaBestMatchOne( Nf_Man_t * p, int iObj, int c, int * pCut, int * pCu
         pMb->Cfg = Cfg;
         pMb->Cfg.fCompl = 0;
         // compute area
-        pMb->F = Scl_Int2Flt((int)Nf_MatchRefArea(p, iObj, c, pMb, Required));
+        {
+            // a candidate whose area already exceeds the best one found cannot win, so stop early
+            word Area, Limit = pRes->F < 1e9 ? (word)Scl_Flt2Int(pRes->F) + 8 : ~(word)0;
+            if ( !Nf_MatchRefAreaLim(p, iObj, c, pMb, Required, Limit, &Area) )
+                continue;
+            pMb->F = Scl_Int2Flt((int)Area);
+        }
         // compare
         if ( pRes->F > pMb->F + NF_EPSILON || (pRes->F > pMb->F - NF_EPSILON && pRes->D > pMb->D) )
             *pRes = *pMb;
@@ -2042,6 +2143,10 @@ void Nf_ManComputeMappingEla( Nf_Man_t * p )
     Nf_Mat_t Mb, * pMb = &Mb, * pM;
     word AreaBef, AreaAft, Gain = 0;
     int i, c, iVar, Id, fCompl, k, * pCut, Required;
+    {
+        const char * pCap = getenv("NF_ELA_CONE_CAP");
+        s_NfElaConeCap = pCap ? atoi(pCap) : 256;
+    }
     Nf_ManResetMatches( p, p->Iter - p->pPars->nRounds );
     Nf_ManSetOutputRequireds( p, 1 );
     Gia_ManForEachObjReverseWithBoxes( p->pGia, pObj, i )
@@ -2086,10 +2191,20 @@ void Nf_ManComputeMappingEla( Nf_Man_t * p )
                 continue;
             // search for a better match
             assert( !pM->fCompl );
-            AreaBef = Nf_MatchDeref_rec( p, i, c, pM );
-            assert( pM->fBest );
-            Nf_ManElaBestMatch( p, i, c, pMb, Required );
-            AreaAft = Nf_MatchRef_rec( p, i, c, pMb, Required, NULL );
+            if ( !Nf_MatchDerefLim( p, i, c, pM, &AreaBef ) )
+            {
+                // the cone is too large to re-evaluate cheaply: keep the current match
+                *pMb = *pM;
+                AreaAft = AreaBef;
+            }
+            else
+            {
+                assert( pM->fBest );
+                Nf_ManElaBestMatch( p, i, c, pMb, Required );
+                if ( pMb->F == FLT_MAX ) // every candidate was pruned: keep the current match
+                    *pMb = *pM;
+                AreaAft = Nf_MatchRef_rec( p, i, c, pMb, Required, NULL );
+            }
             Gain += AreaBef - AreaAft;
             // print area recover progress
             if ( fVerbose && Nf_ManCell(p, pM->Gate)->pName != Nf_ManCell(p, pMb->Gate)->pName )
