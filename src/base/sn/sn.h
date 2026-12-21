@@ -2380,6 +2380,50 @@ static inline sn_obj_id_t sn_obj_fanout(const sn_module_t* module, sn_obj_id_t o
     return sn_vec_at(sn_obj_id_t, &module->fanouts, offset + output_index);
 }
 
+static inline uint8_t* sn_module_used_objects(const sn_module_t* module)
+{
+    uint8_t* used = (uint8_t*)calloc(module->obj_types.size, 1);
+    assert(used || !module->obj_types.size);
+    for (size_t i = 0; i < module->fanins.size; ++i)
+    {
+        sn_obj_id_t fanin = sn_vec_at(sn_obj_id_t, &module->fanins, i);
+        if (fanin != SN_INVALID_ID)
+            used[fanin] = 1;
+    }
+    return used;
+}
+
+// An opaque pad is always a reader. Mapping an RTL child creates a
+// slice for each input bit, including bits that have no consumers.
+static inline bool sn_module_output_only_inout(const sn_module_t* module, uint32_t slot)
+{
+    if (sn_module_is_blackbox(module))
+        return false;
+    sn_obj_id_t input = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_PI], slot);
+    if (module->fanouts_valid)
+    {
+        for (uint32_t i = 0; i < sn_obj_fanout_count(module, input); ++i)
+        {
+            sn_obj_id_t obj = sn_obj_fanout(module, input, i);
+            if (sn_obj_type(module, obj) != SN_SLICE || sn_obj_fanout_count(module, obj))
+                return false;
+        }
+        return true;
+    }
+    uint8_t* used = sn_module_used_objects(module);
+    bool reads = false;
+    for (sn_obj_id_t obj = 0; used[input] && !reads && obj < module->obj_types.size; ++obj)
+    {
+        if (!used[obj] && sn_obj_type(module, obj) == SN_SLICE)
+            continue;
+        for (uint32_t k = 0; k < sn_obj_fanin_count(module, obj); ++k)
+            if (sn_obj_fanin(module, obj, k) == input)
+                reads = true;
+    }
+    free(used);
+    return !reads;
+}
+
 // Sequential topological traversal treats state OUT objects as sources and
 // emits all of them immediately after the PIs. Their paired IN objects remain
 // ordinary sinks: each IN follows the OUT, the OUT's non-pair control fanins,
@@ -4233,6 +4277,7 @@ typedef struct sn_verilog_writer_t
     const uint8_t* used; // optional object-use bitmap for explicit open output pins
     const sn_obj_id_t* port_registers; // direct output-reg aliases, indexed by either object
     const sn_name_id_t* sec_ids; // optional SEC identity for registers and instance occurrences
+    const uint8_t* direct_inouts; // paired instance outputs and parent ports sharing a net
 } sn_verilog_writer_t;
 
 static inline void sn_write_verilog_sec_identity(FILE* out, const sn_verilog_writer_t* writer,
@@ -4568,6 +4613,144 @@ static inline sn_obj_id_t sn_module_find_named_type_object(const sn_module_t* mo
     return SN_INVALID_ID;
 }
 
+// Trace a bit through structural wiring. Cell mapping may have split a
+// port, buffered each bit and repacked the bus on both sides of a pad.
+static inline sn_obj_id_t sn_verilog_inout_source(const sn_module_t* module, sn_obj_id_t obj, uint32_t* bit)
+{
+    for (size_t steps = 0; steps < module->obj_types.size; ++steps)
+    {
+        sn_obj_type_t type = sn_obj_type(module, obj);
+        if (type == SN_CONCAT)
+        {
+            uint32_t count = sn_obj_fanin_count(module, obj);
+            uint32_t k = 0;
+            // Mapped words normally have one fanin per bit.
+            if (count == sn_obj_width(module, obj))
+            {
+                k = *bit;
+                *bit = 0;
+            }
+            else
+                for (; k < count; ++k)
+                {
+                    uint32_t width = sn_obj_width(module, sn_obj_fanin(module, obj, k));
+                    if (*bit < width)
+                        break;
+                    *bit -= width;
+                }
+            if (k >= count)
+                return SN_INVALID_ID;
+            obj = sn_obj_fanin(module, obj, k);
+            continue;
+        }
+        if (type == SN_SLICE)
+        {
+            sn_slice_info_t slice = sn_obj_slice_info(module, obj);
+            int64_t step = slice.left_index >= slice.right_index ? 1 : -1;
+            int64_t index = slice.right_index + step * *bit;
+            if (index < 0 || index >= sn_obj_width(module, sn_obj_fanin(module, obj, 0)))
+                return SN_INVALID_ID;
+            *bit = (uint32_t)index;
+        }
+        else if (type == SN_GATE && module->design->library && module->design->library->functions)
+        {
+            const sn_expr_t* expr = &module->design->library->functions[sn_obj_gate_id(module, obj)];
+            // Literal 2 is the positive first input. Never bypass an inverter.
+            if (expr->inputs != 1 || expr->outputs != 1 || !expr->roots || expr->roots[0] != 2)
+                break;
+        }
+        else if ((type != SN_BUF && type != SN_CAST) ||
+                 sn_obj_width(module, obj) != sn_obj_width(module, sn_obj_fanin(module, obj, 0)))
+            break;
+        obj = sn_obj_fanin(module, obj, 0);
+    }
+    return obj;
+}
+
+// The whole pin must return to the same parent bits in the same order.
+// Other bits of the port may have ordinary drivers after collapse.
+static inline sn_obj_id_t sn_verilog_direct_pin(const sn_module_t* module, sn_obj_id_t input,
+                                               sn_obj_id_t driver, uint32_t offset)
+{
+    uint32_t bit = offset;
+    sn_obj_id_t obj = sn_verilog_inout_source(module, driver, &bit);
+    if (obj == SN_INVALID_ID || bit != 0)
+        return SN_INVALID_ID;
+    bool fan = sn_obj_type(module, obj) == SN_FAN;
+    sn_obj_id_t inst = fan ? sn_fan_owner(module, obj) : obj;
+    if (sn_obj_type(module, inst) != SN_INST)
+        return SN_INVALID_ID;
+    const sn_module_t* child = sn_design_get_module_const(module->design, sn_inst_module_id(module, inst));
+    uint32_t index = fan ? sn_fan_output_index(module, obj) : 0;
+    sn_obj_id_t po = sn_vec_at(sn_obj_id_t, &child->type_objects[SN_PO], index);
+    sn_obj_id_t pi = sn_module_find_named_type_object(child, SN_PI, sn_obj_name_id(child, po));
+    if (pi == SN_INVALID_ID)
+        return SN_INVALID_ID;
+    sn_obj_id_t pin = sn_obj_fanin(module, inst, sn_obj_data(child, pi));
+    uint32_t n = sn_obj_width(module, obj);
+    if (!n || n > sn_obj_width(module, input) - offset || sn_obj_width(module, pin) != n)
+        return SN_INVALID_ID;
+    for (uint32_t k = 0; k < n; ++k)
+    {
+        uint32_t in_bit = k, out_bit = offset + k;
+        if (sn_verilog_inout_source(module, pin, &in_bit) != input || in_bit != offset + k ||
+            sn_verilog_inout_source(module, driver, &out_bit) != obj || out_bit != k)
+            return SN_INVALID_ID;
+    }
+    return obj;
+}
+
+static inline uint8_t* sn_verilog_direct_inouts(const sn_module_t* module)
+{
+    uint8_t* direct = NULL;
+    if (sn_module_is_blackbox(module) || !module->type_objects[SN_INST].size)
+        return NULL;
+    for (size_t i = 0; i < module->type_objects[SN_PO].size; ++i)
+    {
+        sn_obj_id_t port = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_PO], i);
+        sn_obj_id_t input = sn_module_find_named_type_object(module, SN_PI, sn_obj_name_id(module, port));
+        uint32_t width = sn_obj_width(module, port);
+        if (input == SN_INVALID_ID || sn_obj_width(module, input) != width)
+            continue;
+        sn_obj_id_t driver = sn_obj_fanin(module, port, 0);
+        for (uint32_t offset = 0; offset < width;)
+        {
+            sn_obj_id_t obj = sn_verilog_direct_pin(module, input, driver, offset);
+            if (obj == SN_INVALID_ID)
+            {
+                ++offset;
+                continue;
+            }
+            if (!direct)
+                direct = (uint8_t*)calloc(module->obj_types.size, 1);
+            assert(direct);
+            direct[obj] = direct[port] = 1;
+            offset += sn_obj_width(module, obj);
+        }
+    }
+    return direct;
+}
+
+// A pin on an internal net reads back only its own driver: the loop pair
+// that cuts the cycle leads to the pin's output. Its feedback would latch.
+static inline bool sn_verilog_pin_reads_itself(const sn_module_t* module, sn_obj_id_t input, sn_obj_id_t output)
+{
+    uint32_t width = sn_obj_width(module, output);
+    if (sn_obj_width(module, input) != width)
+        return false;
+    for (uint32_t k = 0; k < width; ++k)
+    {
+        uint32_t bit = k;
+        sn_obj_id_t obj = sn_verilog_inout_source(module, input, &bit);
+        if (obj == SN_INVALID_ID || sn_obj_type(module, obj) != SN_LOOP_OUT)
+            return false;
+        obj = sn_verilog_inout_source(module, sn_obj_fanin(module, sn_obj_pair_in(module, obj), 0), &bit);
+        if (obj != output || bit != k)
+            return false;
+    }
+    return true;
+}
+
 static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_writer_t* writer, sn_obj_id_t inst,
                                                const char* emitted_name)
 {
@@ -4601,11 +4784,22 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
         fputs("    .", out);
         sn_write_verilog_identifier(out, sn_obj_name(child, port));
         fputc('(', out);
-        if (output_port == SN_INVALID_ID)
-            sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, inst, (uint32_t)i));
+        sn_obj_id_t input = sn_obj_fanin(module, inst, (uint32_t)i);
+        sn_obj_id_t output = output_port == SN_INVALID_ID ? SN_INVALID_ID :
+            sn_inst_output(module, inst, sn_obj_data(child, output_port));
+        if (output == SN_INVALID_ID)
+            sn_write_verilog_ref_ctx(out, writer, input);
+        else if (writer->direct_inouts && writer->direct_inouts[output])
+        {
+            uint32_t offset = 0;
+            sn_obj_id_t pi = sn_verilog_inout_source(module, input, &offset);
+            uint32_t width = sn_obj_width(module, input);
+            sn_write_verilog_ref_ctx(out, writer, pi);
+            if (width != sn_obj_width(module, pi))
+                fprintf(out, "[%u:%u]", offset + width - 1, offset);
+        }
         else
-            sn_write_verilog_ref_ctx(out, writer,
-                                 sn_inst_output(module, inst, sn_obj_data(child, output_port)));
+            sn_write_verilog_ref_ctx(out, writer, output);
         fprintf(out, ")%s", connection + 1 == connection_count ? "" : ",");
         fputc(10, out);
     }
@@ -4632,9 +4826,13 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
         sn_obj_id_t output_port = sn_module_find_named_type_object(child, SN_PO, sn_obj_name_id(child, port));
         if (output_port == SN_INVALID_ID)
             continue;
+        sn_obj_id_t output = sn_inst_output(module, inst, sn_obj_data(child, output_port));
+        if ((!writer->direct_inouts || !writer->direct_inouts[output]) &&
+            (sn_module_output_only_inout(child, (uint32_t)i) ||
+             sn_verilog_pin_reads_itself(module, sn_obj_fanin(module, inst, (uint32_t)i), output)))
+            continue;
         fputs("  assign ", out);
-        sn_write_verilog_ref_ctx(out, writer,
-                             sn_inst_output(module, inst, sn_obj_data(child, output_port)));
+        sn_write_verilog_ref_ctx(out, writer, output);
         fputs(" = ", out);
         sn_write_verilog_ref_ctx(out, writer, sn_obj_fanin(module, inst, (uint32_t)i));
         fputs(";\n", out);
@@ -5057,13 +5255,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
     assert(state_names);
     if (preserve_names)
     {
-        used = (uint8_t*)calloc(module->obj_types.size, 1);
-        assert(used || !module->obj_types.size);
-        for (size_t i = 0; i < module->fanins.size; ++i)
-        {
-            sn_obj_id_t fanin = sn_vec_at(sn_obj_id_t, &module->fanins, i);
-            if (fanin != SN_INVALID_ID) used[fanin] = 1;
-        }
+        used = sn_module_used_objects(module);
         name_counts = (uint8_t*)calloc(module->design->names.names.size, 1);
         assert(name_counts || !module->design->names.names.size);
         for (sn_obj_id_t object = 0; object < module->obj_types.size; ++object)
@@ -5097,7 +5289,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
             }
         }
     }
-    sn_verilog_writer_t context = {module, name_counts, used, port_registers, sec_ids};
+    sn_verilog_writer_t context = {module, name_counts, used, port_registers, sec_ids, NULL};
     const sn_verilog_writer_t* writer = &context;
     size_t write_count = module->type_objects[SN_MEM_WRITE].size;
     sn_obj_id_t* write_memories = write_count ? (sn_obj_id_t*)malloc(write_count * sizeof(sn_obj_id_t)) : NULL;
@@ -5130,6 +5322,8 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
         inout_count +=
             sn_module_find_named_type_object(module, SN_PO, sn_obj_name_id(module, object)) != SN_INVALID_ID;
     }
+    uint8_t* direct_inouts = inout_count ? sn_verilog_direct_inouts(module) : NULL;
+    context.direct_inouts = direct_inouts;
     size_t port_count = module->type_objects[SN_PI].size + module->type_objects[SN_PO].size - inout_count;
     size_t port_index = 0;
     for (uint32_t type = SN_PI; type <= SN_PO; type++)
@@ -5252,6 +5446,26 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
         sn_obj_type_t type = sn_obj_type(module, object);
         if (type == SN_PO)
         {
+            if (direct_inouts && direct_inouts[object])
+            {
+                sn_obj_id_t input = sn_module_find_named_type_object(module, SN_PI, sn_obj_name_id(module, object));
+                sn_obj_id_t driver = sn_obj_fanin(module, object, 0);
+                for (uint32_t bit = 0; bit < sn_obj_width(module, object);)
+                {
+                    sn_obj_id_t pin = sn_verilog_direct_pin(module, input, driver, bit);
+                    if (pin != SN_INVALID_ID)
+                    {
+                        bit += sn_obj_width(module, pin);
+                        continue;
+                    }
+                    fputs("  assign ", out);
+                    sn_write_verilog_ref_ctx(out, writer, object);
+                    fprintf(out, "[%u] = ", bit);
+                    sn_write_verilog_ref_ctx(out, writer, driver);
+                    fprintf(out, "[%u];\n", bit++);
+                }
+                continue;
+            }
             if (port_registers && port_registers[object] != SN_INVALID_ID)
                 continue;
             fputs("  assign ", out);
@@ -5355,6 +5569,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
     free(name_counts);
     free(used);
     free(port_registers);
+    free(direct_inouts);
     free(state_phases);
     free(state_names);
     free(sec_ids);
@@ -5365,83 +5580,83 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
 static inline void sn_write_verilog_generated_name(FILE* out, const sn_module_t* module, const char* role,
                                                    sn_obj_id_t object)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_generated_name_ctx(out, &writer, role, object);
 }
 
 static inline void sn_write_verilog_ref(FILE* out, const sn_module_t* module, sn_obj_id_t object)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_ref_ctx(out, &writer, object);
 }
 
 static inline void sn_write_verilog_expression(FILE* out, const sn_module_t* module, sn_obj_id_t object)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_expression_ctx(out, &writer, object);
 }
 
 static inline void sn_write_verilog_inst_named(FILE* out, const sn_module_t* module, sn_obj_id_t inst,
                                                const char* emitted_name)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_inst_named_ctx(out, &writer, inst, emitted_name);
 }
 
 static inline void sn_write_verilog_inst(FILE* out, const sn_module_t* module, sn_obj_id_t inst)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_inst_ctx(out, &writer, inst);
 }
 
 static inline void sn_write_verilog_lut(FILE* out, const sn_module_t* module, sn_obj_id_t object)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_lut_ctx(out, &writer, object);
 }
 
 static inline void sn_write_verilog_gate_named(FILE* out, const sn_module_t* module, sn_obj_id_t object,
                                                const char* emitted_name)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_gate_named_ctx(out, &writer, object, emitted_name);
 }
 
 static inline void sn_write_verilog_gate(FILE* out, const sn_module_t* module, sn_obj_id_t object)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_gate_ctx(out, &writer, object);
 }
 
 static inline void sn_write_verilog_active_control(FILE* out, const sn_module_t* module, sn_obj_id_t control,
                                                    bool active_low)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_active_control_ctx(out, &writer, control, active_low);
 }
 
 static inline void sn_write_verilog_register(FILE* out, const sn_module_t* module, sn_obj_id_t reg_out)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_register_ctx(out, &writer, reg_out);
 }
 
 static inline void sn_write_verilog_memory_read(FILE* out, const sn_module_t* module, sn_obj_id_t read)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_memory_read_ctx(out, &writer, read);
 }
 
 static inline void sn_write_verilog_memory_init(FILE* out, const sn_module_t* module, sn_obj_id_t memory)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_memory_init_ctx(out, &writer, memory);
 }
 
 static inline void sn_write_verilog_memory_write(FILE* out, const sn_module_t* module, sn_obj_id_t write,
                                                  sn_obj_id_t memory)
 {
-    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL};
+    sn_verilog_writer_t writer = {module, NULL, NULL, NULL, NULL, NULL};
     sn_write_verilog_memory_write_ctx(out, &writer, write, memory);
 }
 
@@ -5501,24 +5716,31 @@ static inline bool sn_module_is_library_interface(const sn_module_t* module)
             pin->direction == SN_LIB_INTERNAL)
             continue;
         if (pin->invalid || (pin->kind != SN_LIB_PIN_SCALAR && pin->kind != SN_LIB_PIN_BUS) ||
-            (pin->direction != SN_LIB_INPUT && pin->direction != SN_LIB_OUTPUT))
+            (pin->direction != SN_LIB_INPUT && pin->direction != SN_LIB_OUTPUT && pin->direction != SN_LIB_INOUT))
             return false;
-        const sn_vec_t* ports = &module->type_objects[pin->direction == SN_LIB_INPUT ? SN_PI : SN_PO];
         uint32_t width = pin->kind == SN_LIB_PIN_SCALAR ? 1 :
             (uint32_t)(pin->bus_from > pin->bus_to ? pin->bus_from - pin->bus_to : pin->bus_to - pin->bus_from) + 1;
-        size_t matches = 0;
-        for (size_t i = 0; i < ports->size; ++i)
+        // An inout pin is imported as an input slot and an output slot with the same name.
+        for (int side = 0; side < 2; ++side)
         {
-            sn_obj_id_t port = sn_vec_at(sn_obj_id_t, ports, i);
-            if (sn_obj_name(module, port) &&
-                strcmp(sn_obj_name(module, port), sn_lib_name(entry->model, pin->name)) == 0 &&
-                sn_obj_width(module, port) == width && !sn_obj_is_signed(module, port))
-                ++matches;
+            bool is_input = side == 0;
+            if (pin->direction == (is_input ? SN_LIB_OUTPUT : SN_LIB_INPUT))
+                continue;
+            const sn_vec_t* ports = &module->type_objects[is_input ? SN_PI : SN_PO];
+            size_t matches = 0;
+            for (size_t i = 0; i < ports->size; ++i)
+            {
+                sn_obj_id_t port = sn_vec_at(sn_obj_id_t, ports, i);
+                if (sn_obj_name(module, port) &&
+                    strcmp(sn_obj_name(module, port), sn_lib_name(entry->model, pin->name)) == 0 &&
+                    sn_obj_width(module, port) == width && !sn_obj_is_signed(module, port))
+                    ++matches;
+            }
+            if (matches != 1)
+                return false;
+            if (is_input) ++inputs;
+            else ++outputs;
         }
-        if (matches != 1)
-            return false;
-        if (pin->direction == SN_LIB_INPUT) ++inputs;
-        else ++outputs;
     }
     return inputs == module->type_objects[SN_PI].size && outputs == module->type_objects[SN_PO].size;
 }

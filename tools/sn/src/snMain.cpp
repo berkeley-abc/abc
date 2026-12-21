@@ -40,7 +40,7 @@ static void sn_slang_usage(const char* program)
     std::fprintf(stderr,
                  "\nusage: %s [-M module] [-D name[=value]]... [-B module]... [-L library]...\n"
                  "       [-I directory]... [-F file]... [-m libmap]... [-l lib=file.f]... [-C directory] [-P file.json]\n"
-                 "       [-e] [-a] [-g] [-i|-r] [-s|-u] [-p] [-t] [-V] [-h] -o file.sn file.sv ...\n"
+                 "       [-e] [-a] [-g] [-i|-r] [-s|-u] [-p] [-t] [-V] [-c] [-h] -o file.sn file.sv ...\n"
                  "    -M module\t\tselect the top module [default = unique top]\n"
                  "    -D name[=value]\tspecify a preprocessor definition; may be repeated\n"
                  "    -B module\t\timport a declared module as a black box; may be repeated\n"
@@ -53,6 +53,8 @@ static void sn_slang_usage(const char* program)
                  "    -C directory\tuse this Liberty cache directory\n"
                  "    -P file.json\twrite the top-level port layout as JSON\n"
                  "    -V\t\t\tparse all sources (including *.v) as SystemVerilog\n"
+                 "    -c\t\t\tlegacy synthesis only: tolerate missing sources in lists and relax diagnostics;\n"
+                 "      \t\t\tmay approximate shared or internal pad nets; accepts reset followed by set\n"
                  "    -e\t\t\tblack-box empty modules\n"
                  "    -a\t\t\tinfer memories only from attributes\n"
                  "    -g\t\t\tpreserve source metadata\n"
@@ -76,7 +78,7 @@ int main(int argc, char** argv)
     const char* library_cache = nullptr;
     const char* port_layout = nullptr;
     sn_slang_unknown_module_policy_t unknown_policy = SN_SLANG_UNKNOWN_DEFAULT;
-    bool timing = false, preserve_state = false, systemverilog_all = false;
+    bool timing = false, preserve_state = false, systemverilog_all = false, legacy = false;
     std::vector<const char*> files;
     std::vector<std::string> define_storage;
     std::vector<const char*> blackboxes;
@@ -111,6 +113,11 @@ int main(int argc, char** argv)
         {
             library_sources.push_back(argv[arg + 1]);
             arg += 2;
+        }
+        else if (std::strcmp(option, "-c") == 0)
+        {
+            legacy = true;
+            arg++;
         }
         else if (std::strcmp(option, "-V") == 0)
         {
@@ -251,6 +258,7 @@ int main(int argc, char** argv)
         options.library_map_count = int(library_maps.size());
         options.library_maps = library_maps.data();
         options.systemverilog_all = systemverilog_all;
+        options.legacy = legacy;
         options.library_unit_count = int(library_units.size());
         options.library_units = library_units.data();
         options.port_layout_file = port_layout;

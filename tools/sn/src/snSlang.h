@@ -92,6 +92,8 @@ typedef struct sn_slang_options_t
     // its own defines/include directories, as an HDL compile of the library would do.
     int library_unit_count;
     const char* const* library_units;
+    // Opt in to legacy source and opaque-pad approximations. Off for verification.
+    bool legacy;
 } sn_slang_options_t;
 
 // Parse, elaborate, and import SystemVerilog source files into a new SN design.

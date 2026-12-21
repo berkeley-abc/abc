@@ -14,7 +14,21 @@ endif()
 
 if(NOT TARGET slang::slang)
     set(SLANG_SOURCE_DIR "" CACHE PATH "Existing Slang checkout; empty downloads the pinned revision")
-    set(SLANG_REVISION "43028607069b954beaf3f5afd5a73016957c0162" CACHE STRING "Pinned Slang revision")
+    set(sn_slang_pin "43028607069b954beaf3f5afd5a73016957c0162")
+    # SLANG_REVISION holds the pin in the cache, so older checkouts can reuse the folder.
+    # A cached value equal to the previous default (or empty) follows the current pin;
+    # any other value is a user override. Keep the seed below at master's old default.
+    if(NOT DEFINED SN_SLANG_DEFAULT_PIN)
+        # Keep this value intact when replacing the current pin throughout the file.
+        string(CONCAT SN_SLANG_DEFAULT_PIN "43028607069b954beaf3" "f5afd5a73016957c0162")
+    endif()
+    if(DEFINED CACHE{SLANG_REVISION} AND ("$CACHE{SLANG_REVISION}" STREQUAL ""
+            OR "$CACHE{SLANG_REVISION}" STREQUAL "${SN_SLANG_DEFAULT_PIN}"))
+        set_property(CACHE SLANG_REVISION PROPERTY VALUE "${sn_slang_pin}")
+    endif()
+    set(SLANG_REVISION "${sn_slang_pin}" CACHE STRING
+        "Slang revision; SN patches are applied only at the default pin")
+    set(SN_SLANG_DEFAULT_PIN "${sn_slang_pin}" CACHE INTERNAL "")
 
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(SLANG_INCLUDE_TOOLS OFF CACHE BOOL "" FORCE)
@@ -37,14 +51,20 @@ if(NOT TARGET slang::slang)
         endif()
         add_subdirectory("${SLANG_SOURCE_DIR}" slang EXCLUDE_FROM_ALL)
     else()
-        include(FetchContent)
         FetchContent_Declare(slang
             GIT_REPOSITORY https://github.com/MikePopoloski/slang.git
             GIT_TAG ${SLANG_REVISION}
-            PATCH_COMMAND ${CMAKE_COMMAND}
-                -DSLANG_SOURCE_DIR=<SOURCE_DIR>
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patchSlangGitProbe.cmake")
+            SOURCE_SUBDIR _no_build_)
         FetchContent_MakeAvailable(slang)
+        # A parent FetchContent declaration may have added Slang already.
+        if(NOT TARGET slang::slang)
+            if(SLANG_REVISION STREQUAL sn_slang_pin AND NOT FETCHCONTENT_SOURCE_DIR_SLANG)
+                include(cmake/patchSlang.cmake)
+                sn_patch_slang("${slang_SOURCE_DIR}" slang_SOURCE_DIR)
+                set(sn_patched_slang ON)
+            endif()
+            add_subdirectory("${slang_SOURCE_DIR}" "${slang_BINARY_DIR}")
+        endif()
     endif()
 endif()
 
@@ -54,6 +74,11 @@ add_library(sn_slang_lib STATIC src/snSlang.cpp
     ${sn_zlib}/adler32.c ${sn_zlib}/crc32.c ${sn_zlib}/gzlib.c ${sn_zlib}/gzread.c
     ${sn_zlib}/inffast.c ${sn_zlib}/inflate.c ${sn_zlib}/inftrees.c ${sn_zlib}/zutil.c)
 target_compile_definitions(sn_slang_lib PRIVATE SN_LIBERTY_USE_ZLIB ABC_USE_STDINT_H=1)
+if(sn_patched_slang)
+    target_compile_definitions(sn_slang_lib PRIVATE SN_REQUIRE_PATCHED_SLANG)
+else()
+    message(STATUS "SN: not applying the Slang patch; sn -c may have limited support")
+endif()
 target_include_directories(sn_slang_lib PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${ABC_SOURCE_DIR}/src/base/sn" "${ABC_SOURCE_DIR}/src")
 target_compile_features(sn_slang_lib PUBLIC cxx_std_20)

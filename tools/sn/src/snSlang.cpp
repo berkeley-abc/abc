@@ -61,6 +61,7 @@
 #include <vector>
 
 #include "slang/ast/Compilation.h"
+#include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Bitstream.h"
 #include "slang/ast/EvalContext.h"
@@ -91,13 +92,37 @@
 #include "slang/util/CommandLine.h"
 #include "slang/util/OS.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
+#include "slang/diagnostics/ExpressionsDiags.h"
+#include "slang/parsing/Preprocessor.h"
+#include "slang/text/Glob.h"
 #include "slang/text/SourceManager.h"
+
+#if defined(SN_REQUIRE_PATCHED_SLANG) && (!defined(SLANG_HAS_SN_LEGACY) || SLANG_HAS_SN_LEGACY < 4)
+#error "SN requires the current pinned Slang patch"
+#endif
 
 namespace
 {
 
 using namespace slang;
 using namespace slang::ast;
+
+// VCS-specific `$default_clk` (used as an SVA default argument); treated like `$inferred_clock`.
+class DefaultClockFunction : public SystemSubroutine
+{
+public:
+    DefaultClockFunction() : SystemSubroutine("$default_clk", SubroutineKind::Function) {}
+    const Type& checkArguments(const ASTContext& context, const Args&, SourceRange, const Expression*) const final
+    {
+        return context.getCompilation().getType(syntax::SyntaxKind::EventType);
+    }
+    ConstantValue eval(EvalContext& context, const Args&, SourceRange range,
+                       const CallExpression::SystemCallInfo&) const final
+    {
+        notConst(context, range);
+        return nullptr;
+    }
+};
 using sn_slang_detail::sn_lvalue_analyze;
 using sn_slang_detail::sn_lvalue_context_t;
 using sn_slang_detail::sn_lvalue_t;
@@ -185,8 +210,11 @@ static unsigned normalize_bare_parameter_overrides(std::string_view source, std:
 // All nested lists contribute to one ordered compilation unit.
 struct LibraryUnit
 {
-    std::vector<std::string> files, incdirs, defines;
+    std::vector<std::filesystem::path> files;
+    std::vector<std::string> incdirs, defines;
     std::unordered_set<std::string> lists, sources;
+    bool legacy = false;
+    bool has_search_dir = false;
 
     // Slang's shell tokenizer treats the apostrophe in 1'b0 as an opening
     // quote. Split file-list arguments here and let Slang parse the options.
@@ -255,16 +283,53 @@ struct LibraryUnit
             return read(resolve(file), true) ? "" : "failed to read relative file list";
         }, "");
         line.add("-D,+define", defines, "");
+        line.add("+undefine", [&](std::string_view name) {
+            if (name.empty() || name.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$") != std::string_view::npos)
+                return "invalid macro name for +undefine";
+            defines.emplace_back("-" + std::string(name));
+            return "";
+        }, "");
         line.add("-I,+incdir", [&](std::string_view dir) {
             incdirs.push_back(resolve(dir));
             return "";
         }, "");
-        line.setPositional([&](std::string_view file) {
+        auto add_source = [&](std::string_view file) {
             auto source = resolve(file);
-            if (sources.insert(source).second)
-                files.push_back(std::move(source));
+            std::error_code ec;
+            SmallVector<std::filesystem::path> matches;
+            svGlob({}, source, GlobMode::Files, matches, false, ec);
+            if (ec)
+            {
+                if (!legacy || ec != std::errc::no_such_file_or_directory)
+                {
+                    std::fprintf(stderr, "sn-slang: cannot resolve library source '%s': %s\n",
+                                 source.c_str(), ec.message().c_str());
+                    return "cannot resolve library source";
+                }
+                std::fprintf(stderr, "sn-slang: warning: skipping missing source file '%s'\n", source.c_str());
+                return "";
+            }
+            for (auto& match : matches)
+            {
+                auto canonical = std::filesystem::canonical(match, ec);
+                if (ec)
+                    return "cannot resolve library source";
+                if (sources.insert(canonical.string()).second)
+                    files.push_back(std::move(match));
+            }
+            return "";
+        };
+        // A Verilog library file (-v) is compiled with the other sources of its library.
+        line.add("-v", add_source, "");
+        // Library search directories (-y) are not used: sources must be listed explicitly.
+        line.add("-y", [&](std::string_view dir) {
+            has_search_dir = true;
+            std::fprintf(stderr, "sn-slang: warning: -y %.*s is not searched; list files explicitly\n",
+                         int(dir.size()), dir.data());
             return "";
         }, "");
+        line.setPositional(add_source, "");
         CommandLine::ParseOptions options;
         options.ignoreProgramName = true;
         std::string text(std::istreambuf_iterator<char>(input), {});
@@ -280,7 +345,7 @@ struct LibraryUnit
             if (word.starts_with('+'))
             {
                 auto name = word.substr(0, word.find('+', 1));
-                if (name != "+incdir" && name != "+define")
+                if (name != "+incdir" && name != "+define" && name != "+undefine")
                 {
                     std::fprintf(stderr, "sn-slang: %s: warning: ignoring option '%.*s'\n",
                                  path.string().c_str(), int(word.size()), word.data());
@@ -299,7 +364,7 @@ struct LibraryUnit
     }
 };
 
-static bool add_library_unit(driver::Driver& driver, const char* spec)
+static bool add_library_unit(driver::Driver& driver, const char* spec, bool legacy, bool allow_unknown)
 {
     const char* equals = spec ? std::strchr(spec, '=') : nullptr;
     if (!equals || equals == spec || !equals[1])
@@ -308,15 +373,54 @@ static bool add_library_unit(driver::Driver& driver, const char* spec)
         return false;
     }
     LibraryUnit unit;
+    unit.legacy = legacy;
     if (!unit.read(equals + 1))
         return false;
+    if (unit.has_search_dir && !allow_unknown)
+        driver.options.compilationFlags.at(CompilationFlags::IgnoreUnknownModules) = false;
     if (unit.files.empty())
     {
         std::fprintf(stderr, "sn-slang: library list '%s' contains no source files\n", equals + 1);
         return false;
     }
-    driver.sourceLoader.addSeparateUnit(unit.files, unit.incdirs, std::move(unit.defines),
-                                        std::string(spec, equals), {});
+    // Reuse Slang's file cache, not a compilation unit: two libraries may
+    // interpret the same source with distinct macros and include paths.
+    auto* library = driver.sourceLoader.getOrAddLibrary(std::string_view(spec, equals - spec));
+    auto options = driver.createParseOptionBag();
+    auto& pp = options.insertOrGet<parsing::PreprocessorOptions>();
+    for (const auto& dir : unit.incdirs)
+        pp.additionalIncludePaths.emplace_back(dir);
+    for (const auto& def : unit.defines)
+    {
+        if (def.starts_with('-'))
+        {
+            auto name = def.substr(1);
+            std::erase_if(pp.predefines, [&](const std::string& value) {
+                return value == name || value.starts_with(name + "=");
+            });
+            pp.undefines.push_back(name);
+        }
+        else
+        {
+            std::erase(pp.undefines, def.substr(0, def.find('=')));
+            pp.predefines.push_back(def);
+        }
+    }
+    std::vector<SourceBuffer> buffers;
+    for (const auto& path : unit.files)
+    {
+        auto buffer = driver.sourceManager.readSource(path, library);
+        if (!buffer)
+        {
+            std::fprintf(stderr, "sn-slang: cannot read '%s': %s\n", path.string().c_str(),
+                         buffer.error().message().c_str());
+            return false;
+        }
+        buffers.push_back(*buffer);
+    }
+    auto tree = syntax::SyntaxTree::fromBuffers(buffers, driver.sourceManager, options);
+    tree->isLibraryUnit = true;
+    driver.syntaxTrees.push_back(std::move(tree));
     return true;
 }
 
@@ -633,6 +737,9 @@ struct ModuleImporter
         uint32_t flags;
         std::vector<const ValueSymbol*> targets;
         std::vector<SelectedValue> selected_targets;
+        const Statement* set_body = nullptr;
+        sn_obj_id_t set = SN_INVALID_ID;
+        const ConditionalExpression* reset_mux = nullptr;
     };
 
     sn_module_t* module;
@@ -649,6 +756,8 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<sn_obj_id_t>> additional_value_drivers;
     std::unordered_set<const ValueSymbol*> inout_symbols;
     std::unordered_map<const ValueSymbol*, const Expression*> inout_assignments;
+    std::unordered_map<const ValueSymbol*, sn_obj_id_t> inout_drivers;
+    std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> inout_parts;
     std::unordered_set<const ValueSymbol*> resolving;
     std::unordered_map<const ValueSymbol*, sn_obj_pair_t> continuous_loops;
     std::vector<const ValueSymbol*> assignment_order;
@@ -701,7 +810,11 @@ struct ModuleImporter
     ProceduralValues* active_procedural_writes = nullptr;
     const VariableSymbol* active_return_value = nullptr;
     uint32_t procedural_loop_depth = 0;
+    const StatementBlockSymbol* loop_exit_block = nullptr;
+    uint32_t loop_exit_depth = 0;
     const Expression* active_lvalue_expression = nullptr;
+    const ConditionalExpression* active_reset_mux = nullptr;
+    bool reset_branch = false;
     EvalContext* active_constant_context = nullptr;
     std::unordered_map<const ValueSymbol*, ConstantValue*> active_loop_constants;
     bool prune_procedural_constants = true;
@@ -716,6 +829,7 @@ struct ModuleImporter
     std::unordered_map<sn_obj_id_t, sn_obj_id_t> constant_valid_masks;
     std::unordered_map<sn_obj_id_t, sn_obj_id_t> constant_z_masks;
     bool memories_from_attributes_only = false;
+    bool legacy = false;
     bool preserve_metadata = false;
     sn_slang_assertion_policy_t assertion_policy = SN_SLANG_ASSERT_WARN;
 
@@ -1190,6 +1304,16 @@ struct ModuleImporter
         return true;
     }
 
+    bool is_macro_output(sn_obj_id_t object) const
+    {
+        // Binding a concatenated pad connection splits the opaque output.
+        while (sn_obj_type(module, object) == SN_SLICE)
+            object = sn_obj_fanin(module, object, 0);
+        sn_obj_id_t inst = sn_obj_type(module, object) == SN_FAN ? sn_fan_owner(module, object) : object;
+        return sn_obj_type(module, inst) == SN_INST &&
+               sn_module_is_blackbox(sn_design_get_module_const(module->design, sn_inst_module_id(module, inst)));
+    }
+
     sn_obj_id_t resolve_net_driver(const ValueSymbol& symbol, sn_obj_id_t first, sn_obj_id_t second)
     {
         if (sn_obj_same_typed_value(module, first, second))
@@ -1209,6 +1333,24 @@ struct ModuleImporter
 
         auto first_z_it = constant_z_masks.find(first);
         auto second_z_it = constant_z_masks.find(second);
+        auto is_pad_input = [&](sn_obj_id_t object) {
+            if (sn_obj_type(module, object) != SN_PI)
+                return false;
+            // An ordinary net assigned from a PI is not a pad.
+            for (auto* ref = symbol.getFirstPortBackref(); ref; ref = ref->getNextBackreference())
+                if (ref->port->direction == ArgumentDirection::In || ref->port->direction == ArgumentDirection::InOut)
+                    return values.contains(&symbol) && values.at(&symbol) == object;
+            return false;
+        };
+        if (legacy && first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end() &&
+            ((is_macro_output(first) && is_macro_output(second)) ||
+             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first))))
+        {
+            // Analog or pad-like nets joined by opaque macros cannot be resolved logically.
+            std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' with its first driver\n",
+                         int(symbol.name.size()), symbol.name.data());
+            return first;
+        }
         if (first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end())
         {
             std::fprintf(stderr, "sn-slang: ordinary net '%.*s' has multiple active drivers; use wand/wor semantics "
@@ -1504,7 +1646,7 @@ struct ModuleImporter
         {
             int64_t index = selected_bit_index(range, i);
             SelectedValue part = outer ? SelectedValue{&symbol, *outer, index} : SelectedValue{&symbol, index};
-            if (outer && stride > 1 && split_words.contains(part))
+            if (split_words.contains(part))
             {
                 for (uint32_t j = 0; j < stride; ++j)
                     if (!visit(part.at_lane(j), i * stride + j, 1))
@@ -1539,7 +1681,7 @@ struct ModuleImporter
                 });
         }
         for (const auto& [part, value] : local)
-            if (part.symbol == &symbol && (!index || (part.index == *index && part.has_bit())) &&
+            if (part.symbol == &symbol && (!index || (part.index == *index && (part.has_bit() || part.has_lane()))) &&
                 !unchanged(part, value))
                 return true;
         return false;
@@ -1547,7 +1689,7 @@ struct ModuleImporter
 
     bool has_selected_driver(const SelectedValue& selected) const
     {
-        if (has_direct_selected_driver(selected))
+        if (has_direct_selected_driver(selected) || split_words.contains(selected))
             return true;
         if (selected.has_bit())
             return false;
@@ -2429,6 +2571,14 @@ struct ModuleImporter
         return sn_module_add_const(module, bits, false, words.data(), nullptr);
     }
 
+    // A local variable without an earlier assignment reads as zero in two-state SN.
+    sn_obj_id_t uninitialized_or_lowered(const ValueSymbol& symbol)
+    {
+        if (is_automatic_value(symbol))
+            return mask_constant(width(symbol.getType()), false);
+        return lower_value(symbol);
+    }
+
     void propagate_concat_unknowns(sn_obj_id_t result, const std::vector<sn_obj_id_t>& fanins)
     {
         bool has_unknown = false;
@@ -2642,6 +2792,10 @@ struct ModuleImporter
 
     sn_obj_id_t lower_expression(const Expression& expression)
     {
+        // Keep the assignment's conversions but not the reset mux itself:
+        // its output may not have settled at the asynchronous edge.
+        if (&expression == active_reset_mux)
+            return lower_expression(reset_branch ? active_reset_mux->left() : active_reset_mux->right());
         if (auto primitive = primitive_output_expressions.find(&expression);
             primitive != primitive_output_expressions.end())
             return lower_primitive_output(primitive->second);
@@ -2881,7 +3035,29 @@ struct ModuleImporter
                 const VariableSymbol* saved_return_value = active_return_value;
                 nonblocking_read_values = nullptr;
                 active_return_value = subroutine->returnValVar;
+                // Constant input arguments that the body never writes can bound procedural for loops.
+                EvalContext call_context(*body->parentInstance);
+                EvalFrameGuard call_frame(call_context);
+                AssignedSymbols written;
+                subroutine->getBody().visit(written);
+                bool bound_constants = false;
+                for (size_t i = 0; i < formals.size(); i++)
+                {
+                    if (formals[i]->direction != ArgumentDirection::In || written.assigned.contains(formals[i]))
+                        continue;
+                    auto constant = constant_integer(*call->arguments()[i]);
+                    uint32_t bits = width(formals[i]->getType());
+                    if (!constant || !bits || !formals[i]->getType().isIntegral())
+                        continue;
+                    call_context.createLocal(formals[i], ConstantValue(SVInt(bits, uint64_t(*constant),
+                                                                              formals[i]->getType().isSigned())));
+                    bound_constants = true;
+                }
+                EvalContext* saved_constant_context = active_constant_context;
+                if (bound_constants)
+                    active_constant_context = &call_context;
                 bool lowered = lower_statement(subroutine->getBody(), function_values);
+                active_constant_context = saved_constant_context;
                 active_procedural_values = saved_values;
                 nonblocking_read_values = saved_nonblocking;
                 active_return_value = saved_return_value;
@@ -4078,9 +4254,33 @@ struct ModuleImporter
         {
             if (const auto* parameter = symbol.as_if<ParameterSymbol>())
             {
-                const ConstantValue& constant = parameter->getValue();
+                ConstantValue constant_value = parameter->getValue();
+                if (!constant_value && parameter->getInitializer())
+                {
+                    EvalContext init_context(*body->parentInstance);
+                    constant_value = parameter->getInitializer()->eval(init_context);
+                    // A header parameter that defaults to a same-named outer parameter can resolve to itself.
+                    if (legacy && !constant_value && referenced_value(*parameter->getInitializer()) == &symbol)
+                    {
+                        const Scope* outer = body->getDefinition().getParentScope();
+                        const Symbol* found = outer ? outer->lookupName(symbol.name) : nullptr;
+                        if (const auto* outer_parameter = found ? found->as_if<ParameterSymbol>() : nullptr)
+                            constant_value = outer_parameter->getValue();
+                    }
+                }
+                const ConstantValue& constant = constant_value;
                 if (constant && constant.isInteger())
                     return lower_integer(constant.integer(), parameter->getType());
+                if (constant && parameter->getType().isFixedSize())
+                {
+                    EvalContext parameter_context(*body->parentInstance);
+                    ConstantValue packed = Bitstream::convertToBitVector(ConstantValue(constant),
+                                                                          SourceRange(parameter->location,
+                                                                                      parameter->location),
+                                                                          parameter_context);
+                    if (packed && packed.isInteger())
+                        return lower_integer(packed.integer(), parameter->getType());
+                }
             }
             uint32_t bits = width(symbol.getType());
             std::vector<sn_obj_id_t> elements;
@@ -4258,11 +4458,11 @@ struct ModuleImporter
                     return SN_INVALID_ID;
                 bits = second_type ? width(*second_type) : 1;
                 offset += uint64_t(first_range.translateIndex(int32_t(selected.bit))) * bits;
-                if (selected.has_lane())
-                {
-                    offset += selected.lane;
-                    bits = 1;
-                }
+            }
+            if (selected.has_lane())
+            {
+                offset += selected.lane;
+                bits = 1;
             }
             if (!bits || offset + bits > sn_obj_width(module, whole) || offset + bits > uint64_t(INT32_MAX) + 1)
                 return SN_INVALID_ID;
@@ -4276,6 +4476,22 @@ struct ModuleImporter
             auto procedural_it = active_procedural_values->selected_values.find(selected);
             if (procedural_it != active_procedural_values->selected_values.end())
                 return procedural_it->second;
+        }
+        if (split_words.contains(selected))
+        {
+            std::vector<PartialDriver> drivers;
+            uint32_t bits = selected_width(selected);
+            for (uint32_t i = 0; i < bits; ++i)
+            {
+                SelectedValue lane = selected.at_lane(i);
+                if (!has_direct_selected_driver(lane))
+                    continue;
+                auto value = lower_selected(lane);
+                if (value == SN_INVALID_ID)
+                    return value;
+                drivers.push_back({i, 1, value});
+            }
+            return materialize_partial_drivers(bits, selected_is_signed(selected), drivers);
         }
         const Type* element = selected.has_bit() ? nullptr : selected.symbol->getType().getArrayElementType();
         bool local = element && element->hasFixedRange() && has_local_pieces(*selected.symbol, selected.index);
@@ -4636,7 +4852,6 @@ struct ModuleImporter
             auto selected_range = selected_index_range(*range, *left, *right);
             if (!selected_range)
                 return false;
-            int64_t least_index = selected_range->right;
             for (uint32_t offset = 0; offset < bits; offset++)
             {
                 int64_t index = selected_bit_index(*selected_range, offset);
@@ -4935,7 +5150,9 @@ struct ModuleImporter
                 auto hint = memory_hint(*declared_value);
                 if (hint)
                     memory_hints.emplace(declared_value, std::string(*hint));
-                if (!memories_from_attributes_only || hint)
+                const Type* memory_element = declared_value->getType().getArrayElementType();
+                // Multidimensional unpacked arrays stay as per-element registers/nets.
+                if (hint || (!memories_from_attributes_only && !(memory_element && memory_element->isUnpackedArray())))
                     memory_candidates.insert(declared_value);
                 continue;
             }
@@ -5134,6 +5351,13 @@ struct ModuleImporter
         // turn a shallow wrapper with many identical instances into an enormous memory-eligibility traversal.
         void handle(const InstanceSymbol& symbol) { symbol.visitExprs(*this); }
 
+        // Inactive generate branches contribute no drivers or readers.
+        void handle(const GenerateBlockSymbol& block)
+        {
+            if (!block.isUninstantiated)
+                visitDefault(block);
+        }
+
         void disqualify(const ValueSymbol& symbol, SourceLocation location)
         {
             if (candidates.contains(&symbol))
@@ -5241,6 +5465,75 @@ struct ModuleImporter
             writer = saved;
         }
     };
+
+    struct AssignedSymbols : ASTVisitor<AssignedSymbols, VisitFlags::Statements | VisitFlags::Expressions>
+    {
+        std::unordered_set<const ValueSymbol*> assigned;
+
+        static const ValueSymbol* root_symbol(const Expression* expression)
+        {
+            while (expression)
+            {
+                if (const auto* named = expression->as_if<NamedValueExpression>())
+                    return &named->symbol;
+                if (const auto* element = expression->as_if<ElementSelectExpression>())
+                    expression = &element->value();
+                else if (const auto* range = expression->as_if<RangeSelectExpression>())
+                    expression = &range->value();
+                else if (const auto* member = expression->as_if<MemberAccessExpression>())
+                    expression = &member->value();
+                else
+                    return nullptr;
+            }
+            return nullptr;
+        }
+
+        void mark_written(const Expression& lhs)
+        {
+            if (const ValueSymbol* symbol = root_symbol(&lhs))
+                assigned.insert(symbol);
+            else if (const auto* concat = lhs.as_if<ConcatenationExpression>())
+                for (const auto* operand : concat->operands())
+                    mark_written(*operand);
+        }
+
+        void handle(const AssignmentExpression& expression)
+        {
+            mark_written(expression.left());
+            visitDefault(expression);
+        }
+
+        void handle(const UnaryExpression& expression)
+        {
+            if (expression.op == UnaryOperator::Preincrement || expression.op == UnaryOperator::Postincrement ||
+                expression.op == UnaryOperator::Predecrement || expression.op == UnaryOperator::Postdecrement)
+                mark_written(expression.operand());
+            visitDefault(expression);
+        }
+    };
+
+    // The unroller advances the loop variables using only the step expressions.
+    static bool check_loop_writes(const ForLoopStatement& loop)
+    {
+        AssignedSymbols written;
+        loop.body.visit(written);
+        auto check = [&](const ValueSymbol* variable) {
+            if (!variable || !written.assigned.contains(variable))
+                return true;
+            std::fprintf(stderr, "sn-slang: loop body writes '%.*s' initialized by the for header; "
+                                 "the unroller cannot track this update\n",
+                         int(variable->name.size()), variable->name.data());
+            return false;
+        };
+        for (auto* variable : loop.loopVars)
+            if (!check(variable))
+                return false;
+        for (auto* expr : loop.initializers)
+            if (const auto* init = expr->as_if<AssignmentExpression>();
+                init && !check(AssignedSymbols::root_symbol(&init->left())))
+                return false;
+        return true;
+    }
 
     struct FixedLoopIndexBound : ASTVisitor<FixedLoopIndexBound,
                                             VisitFlags::Statements | VisitFlags::Expressions>
@@ -5363,7 +5656,7 @@ struct ModuleImporter
                 !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
-            if (!element_type || !bits || range.width() <= 0 || uint64_t(range.width()) > UINT32_MAX)
+            if (!element_type || !bits || range.fullWidth() > UINT32_MAX)
             {
                 std::fprintf(stderr, "sn-slang: memory '%.*s' has an unsupported type or depth\n",
                              int(symbol->name.size()), symbol->name.data());
@@ -5825,18 +6118,24 @@ struct ModuleImporter
         return procedural.getBody().as_if<TimedStatement>();
     }
 
-    static const Statement* unwrap_single_statement(const Statement* statement)
+    static bool single_for_loop(const Statement* statement)
     {
         while (statement)
         {
             if (const auto* block = statement->as_if<BlockStatement>())
                 statement = &block->body;
-            else if (const auto* list = statement->as_if<StatementList>(); list && list->list.size() == 1)
-                statement = list->list[0];
+            else if (const auto* list = statement->as_if<StatementList>(); list && !list->list.empty())
+            {
+                // Slang places declarations of for-loop variables before the loop.
+                for (size_t i = 0; i + 1 < list->list.size(); ++i)
+                    if (!list->list[i]->as_if<VariableDeclStatement>())
+                        return false;
+                statement = list->list.back();
+            }
             else
-                break;
+                return statement->as_if<ForLoopStatement>() != nullptr;
         }
-        return statement;
+        return false;
     }
 
     static std::vector<const Statement*> statement_sequence(const Statement* statement)
@@ -5852,6 +6151,7 @@ struct ModuleImporter
     {
         const ValueSymbol* symbol;
         bool true_when_one;
+        std::string path; // constant element selects, e.g. "[1][2]"
     };
 
     std::optional<SignalGuard> signal_guard(const Expression& expression) const
@@ -5866,7 +6166,34 @@ struct ModuleImporter
             return signal_guard(conversion->operand());
         }
         if (const auto* named = expression.as_if<NamedValueExpression>())
-            return width(*named->type) == 1 ? std::optional<SignalGuard>{{&named->symbol, true}} : std::nullopt;
+            return width(*named->type) == 1 ? std::optional<SignalGuard>{{&named->symbol, true, {}}} : std::nullopt;
+        if ((expression.kind == ExpressionKind::ElementSelect || expression.kind == ExpressionKind::MemberAccess) &&
+            width(*expression.type) == 1)
+        {
+            std::string path;
+            const Expression* current = &expression;
+            while (true)
+            {
+                if (const auto* select = current->as_if<ElementSelectExpression>())
+                {
+                    auto index = constant_integer(select->selector());
+                    if (!index)
+                        return std::nullopt;
+                    path = "[" + std::to_string(*index) + "]" + path;
+                    current = &select->value();
+                }
+                else if (const auto* member = current->as_if<MemberAccessExpression>())
+                {
+                    path = "." + std::string(member->member.name) + path;
+                    current = &member->value();
+                }
+                else
+                    break;
+            }
+            if (const auto* base = current->as_if<NamedValueExpression>())
+                return SignalGuard{&base->symbol, true, path};
+            return std::nullopt;
+        }
         if (const auto* unary = expression.as_if<UnaryExpression>();
             unary && (unary->op == UnaryOperator::LogicalNot || unary->op == UnaryOperator::BitwiseNot) &&
             width(*unary->operand().type) == 1)
@@ -5898,7 +6225,7 @@ struct ModuleImporter
     bool event_activates_guard(const SignalEventControl& event, const SignalGuard& condition) const
     {
         auto event_guard = signal_guard(event.expr);
-        if (!event_guard || event_guard->symbol != condition.symbol)
+        if (!event_guard || event_guard->symbol != condition.symbol || event_guard->path != condition.path)
             return false;
         bool event_expression_becomes_one = event.edge == EdgeKind::PosEdge;
         bool root_becomes_one = event_expression_becomes_one == event_guard->true_when_one;
@@ -5917,6 +6244,7 @@ struct ModuleImporter
         const Statement* synchronous_body = nullptr;
         std::vector<const Statement*> prologue;
         std::vector<TimingAsyncBranch> asynchronous;
+        const ConditionalExpression* reset_mux = nullptr;
     };
 
     void report_timing_error(SourceLocation location, const char* message) const
@@ -6036,6 +6364,32 @@ struct ModuleImporter
         while (triggers.size() > 1)
         {
             const auto* conditional = statement->as_if<ConditionalStatement>();
+            if (!conditional && triggers.size() == 2)
+            {
+                // A conditional assignment can encode the same reset as if / else.
+                const auto* es = statement->as_if<ExpressionStatement>();
+                const auto* assign = es ? es->expr.as_if<AssignmentExpression>() : nullptr;
+                const Expression* rhs = assign ? &assign->right() : nullptr;
+                while (rhs && rhs->kind == ExpressionKind::Conversion)
+                    rhs = &rhs->as<ConversionExpression>().operand();
+                const auto* ternary = rhs ? rhs->as_if<ConditionalExpression>() : nullptr;
+                if (ternary && ternary->conditions.size() == 1 && !ternary->conditions[0].pattern)
+                {
+                    auto tguard = signal_guard(*ternary->conditions[0].expr);
+                    if (tguard)
+                    {
+                        auto tfound = std::find_if(triggers.begin(), triggers.end(),
+                            [&](const SignalEventControl* event) { return event_activates_guard(*event, *tguard); });
+                        if (tfound != triggers.end())
+                        {
+                            result.reset_mux = ternary;
+                            result.asynchronous.push_back({*tfound, statement});
+                            triggers.erase(tfound);
+                            break;
+                        }
+                    }
+                }
+            }
             if (!conditional || conditional->check != UniquePriorityCheck::None || conditional->conditions.size() != 1 ||
                 conditional->conditions[0].pattern || !conditional->ifFalse)
             {
@@ -6052,7 +6406,7 @@ struct ModuleImporter
             }
             auto found = std::find_if(triggers.begin(), triggers.end(), [&](const SignalEventControl* event) {
                 auto event_guard = signal_guard(event->expr);
-                return event_guard && event_guard->symbol == guard->symbol;
+                return event_guard && event_guard->symbol == guard->symbol && event_guard->path == guard->path;
             });
             if (found == triggers.end())
             {
@@ -6073,10 +6427,10 @@ struct ModuleImporter
 
         result.clock = triggers.front();
         result.synchronous_body = statement;
-        if (result.asynchronous.size() > 1)
+        if (result.asynchronous.size() > (legacy ? 2u : 1u))
         {
             report_timing_error(timed->timing.sourceRange.start(),
-                                "multiple asynchronous controls are recognized but not representable in SN yet");
+                                "unsupported asynchronous controls (only reset followed by set is supported in -c)");
             return false;
         }
         return true;
@@ -6142,8 +6496,16 @@ struct ModuleImporter
                     selected_targets.push_back(selected);
                 return true;
             }
-            if (!element_type || !element_type->hasFixedRange() || uint64_t(target_offset) + target_width > total_width)
+            if (!element_type || uint64_t(target_offset) + target_width > total_width)
                 return false;
+            if (!element_type->hasFixedRange())
+            {
+                // A struct has fields rather than a second declared index.
+                for (uint32_t i = 0; i < target_width; ++i)
+                    if (selected_seen.emplace(selected.at_lane(target_offset + i)).second)
+                        selected_targets.push_back(selected.at_lane(target_offset + i));
+                return true;
+            }
             ConstantRange range = element_type->getFixedRange();
             const Type* child_type = element_type->getArrayElementType();
             uint32_t child_width = child_type ? width(*child_type) : 1;
@@ -6386,6 +6748,9 @@ struct ModuleImporter
             !direct_selected_symbol(expression))
         {
             if (collect_analyzed_procedural_lvalue(*analyzed, targets, selected_targets, seen, selected_seen))
+                return true;
+            // The syntactic pass visits unreachable branches, where an index such as tap-1 can be out of range.
+            if (!prune_procedural_constants && !preserve_state)
                 return true;
             SourceLocation location = source_manager->getFullyOriginalLoc(expression.sourceRange.start());
             std::string path = location ? source_manager->getFullPath(location.buffer()).string() : "<unknown>";
@@ -6675,6 +7040,8 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: procedural for-loop target discovery requires a stop condition\n");
                 return false;
             }
+            if (!check_loop_writes(*loop))
+                return false;
             EvalContext local_loop_context(*body->parentInstance);
             EvalContext& loop_context = active_constant_context ? *active_constant_context : local_loop_context;
             EvalFrameGuard loop_frame(loop_context, !active_constant_context);
@@ -6749,6 +7116,14 @@ struct ModuleImporter
                     FixedLoopIndexBound bound(loop->loopVars[0]);
                     loop->body.visit(bound);
                     dynamic_iteration_limit = bound.limit;
+                    if (!dynamic_iteration_limit)
+                    {
+                        // A bound set by an unsigned signal can iterate at most its maximum value.
+                        const Expression* stop_right = strip_conversions(&stop_binary->right());
+                        uint32_t limit_bits = width(*stop_right->type);
+                        if (!stop_right->type->isSigned() && limit_bits && limit_bits < 20)
+                            dynamic_iteration_limit = 1u << limit_bits;
+                    }
                 }
             }
             if (!dynamic_iteration_limit)
@@ -6879,7 +7254,7 @@ struct ModuleImporter
         if (statement.as_if<ImmediateAssertionStatement>() || statement.as_if<ConcurrentAssertionStatement>())
             return handle_formal_statement(statement);
         if (statement.as_if<ReturnStatement>() || statement.as_if<BreakStatement>() ||
-            statement.as_if<ContinueStatement>())
+            statement.as_if<ContinueStatement>() || statement.as_if<DisableStatement>())
             return true;
         if (statement.as_if<EmptyStatement>())
             return true;
@@ -7012,6 +7387,7 @@ struct ModuleImporter
         {
             const SignalEventControl* clock;
             const SignalEventControl* reset;
+            const SignalEventControl* set;
             std::vector<sn_obj_id_t> registers;
             std::vector<const ValueSymbol*> held;
             std::vector<SelectedValue> held_parts;
@@ -7031,6 +7407,7 @@ struct ModuleImporter
             const SignalEventControl* clock_event = timing.clock;
             const SignalEventControl* reset_event =
                 timing.asynchronous.empty() ? nullptr : timing.asynchronous.front().event;
+            const auto* set = timing.asynchronous.size() == 2 ? &timing.asynchronous.back() : nullptr;
 
             uint32_t flags = clock_event->edge == EdgeKind::NegEdge ? SN_REG_CLOCK_NEGEDGE : 0;
             if (reset_event)
@@ -7038,6 +7415,8 @@ struct ModuleImporter
                 flags |= SN_REG_RESET_ASYNC;
                 if (reset_event->edge == EdgeKind::NegEdge)
                     flags |= SN_REG_RESET_NEGEDGE;
+                if (set && set->event->edge == EdgeKind::NegEdge)
+                    flags |= SN_REG_SET_NEGEDGE;
             }
 
             SequentialBlock sequential{procedural,
@@ -7048,7 +7427,10 @@ struct ModuleImporter
                                        SN_INVALID_ID,
                                        flags,
                                        {},
-                                       {}};
+                                       {},
+                                       set ? set->body : nullptr,
+                                       SN_INVALID_ID,
+                                       timing.reset_mux};
             std::unordered_set<const ValueSymbol*> seen;
             std::unordered_set<SelectedValue, SelectedValueHash> selected_seen;
             std::vector<const ValueSymbol*> syntactic_targets;
@@ -7065,7 +7447,7 @@ struct ModuleImporter
             if (!collect_sequential_targets(timed->stmt, sequential.targets, sequential.selected_targets, seen,
                                             selected_seen, true))
                 return false;
-            pending.push_back({clock_event, reset_event, {}, {}, {}});
+            pending.push_back({clock_event, reset_event, set ? set->event : nullptr, {}, {}, {}});
             for (const ValueSymbol* target : syntactic_targets)
                 if (!seen.contains(target))
                     pending.back().held.push_back(target);
@@ -7271,6 +7653,12 @@ struct ModuleImporter
             {
                 block.reset = scalar_event(*pending[i].reset, "asynchronous reset");
                 if (block.reset == SN_INVALID_ID)
+                    return false;
+            }
+            if (pending[i].set)
+            {
+                block.set = scalar_event(*pending[i].set, "asynchronous set");
+                if (block.set == SN_INVALID_ID)
                     return false;
             }
             for (sn_obj_id_t reg : pending[i].registers)
@@ -7530,6 +7918,16 @@ struct ModuleImporter
         };
         if (bits == total || has_selected_target(environment, selected))
             return write(selected, offset, 0, bits);
+        if (split_words.contains(selected))
+        {
+            for (uint32_t i = 0; i < bits; ++i)
+            {
+                auto lane = selected.at_lane(offset + i);
+                if (!has_selected_target(environment, lane) || !write(lane, 0, i, 1))
+                    return false;
+            }
+            return true;
+        }
         const Type* element = selected.symbol->getType().getArrayElementType();
         if (!element || !element->hasFixedRange())
             return false;
@@ -7558,7 +7956,7 @@ struct ModuleImporter
     }
 
     bool assign_dynamic_procedural_lvalue(const sn_lvalue_t& lvalue, sn_obj_id_t value,
-                                          ProceduralValues& environment)
+                                          ProceduralValues& environment, bool element_range)
     {
         if (const auto* stream = std::get_if<sn_lvalue_t::stream_t>(&lvalue.descriptor))
         {
@@ -7570,6 +7968,7 @@ struct ModuleImporter
         {
             const ValueSymbol* symbol;
             uint32_t offset;
+            sn_obj_id_t rhs;
             std::vector<std::pair<sn_obj_id_t, int64_t>> conditions;
         };
         std::vector<Target> targets;
@@ -7611,13 +8010,13 @@ struct ModuleImporter
             }
             return true;
         };
-        auto enumerate = [&](auto&& self, const sn_lvalue_t& current, uint64_t offset,
+        auto enumerate = [&](auto&& self, const sn_lvalue_t& current, uint64_t offset, sn_obj_id_t rhs,
                              std::vector<std::pair<sn_obj_id_t, int64_t>> conditions) -> bool {
             if (const auto* variable = std::get_if<sn_lvalue_t::variable_t>(&current.descriptor))
             {
                 if (offset > UINT32_MAX)
                     return false;
-                targets.push_back({variable->symbol, uint32_t(offset), std::move(conditions)});
+                targets.push_back({variable->symbol, uint32_t(offset), rhs, std::move(conditions)});
                 return true;
             }
             if (const auto* element = std::get_if<sn_lvalue_t::array_element_t>(&current.descriptor))
@@ -7632,7 +8031,7 @@ struct ModuleImporter
                     uint64_t next_offset = offset + uint64_t(range.translateIndex(int32_t(index))) * current.width;
                     if (next_offset > UINT32_MAX)
                         return false;
-                    targets.push_back({element->symbol, uint32_t(next_offset), std::move(next_conditions)});
+                    targets.push_back({element->symbol, uint32_t(next_offset), rhs, std::move(next_conditions)});
                     return true;
                 };
                 if (element->constant_index)
@@ -7642,7 +8041,7 @@ struct ModuleImporter
             if (const auto* select = std::get_if<sn_lvalue_t::select_t>(&current.descriptor))
             {
                 if (auto static_offset = static_select_offset(*select, current.width))
-                    return self(self, *select->inner, offset + *static_offset, std::move(conditions));
+                    return self(self, *select->inner, offset + *static_offset, rhs, std::move(conditions));
                 if (!select->element || !select->input_type || !select->input_type->hasFixedRange())
                 {
                     // Dynamic indexed part-selects are supported below; simple ranges must have constant bounds.
@@ -7653,40 +8052,41 @@ struct ModuleImporter
                 ConstantRange range = select->input_type->getFixedRange();
                 const Type* input_element = select->input_type->getArrayElementType();
                 uint32_t stride = input_element ? width(*input_element) : 1;
-                if (!stride)
+                if (!stride || !current.width || current.width % stride)
                     return false;
+                // Only the new, separately bound array-word case needs partial
+                // targets. Preserve the established selection rule for other lvalues.
+                int64_t extra = current.width / stride - 1;
+                bool up = select->selection_kind == RangeSelectionKind::IndexedUp;
+                int64_t first = std::max<int64_t>(INT32_MIN, int64_t(range.lower()) - (element_range && up ? extra : 0));
+                int64_t last = std::min<int64_t>(INT32_MAX, int64_t(range.upper()) + (element_range && !up ? extra : 0));
                 auto add = [&](int32_t index, auto next) {
-                    ConstantRange selected{index, index};
-                    if (!select->element)
-                    {
-                        int64_t selection_width = select->constant_right.value_or(current.width);
-                        if (selection_width <= 0 || selection_width > INT32_MAX ||
-                            select->selection_kind == RangeSelectionKind::Simple)
-                            return false;
-                        auto indexed = ConstantRange::getIndexedRange(
-                            index, int32_t(selection_width), range.isDescending(),
-                            select->selection_kind == RangeSelectionKind::IndexedUp);
-                        if (!indexed)
-                            return true;
-                        selected = *indexed;
-                    }
-                    if (!range.containsPoint(selected.left) || !range.containsPoint(selected.right))
+                    int64_t ordinal = range.isDescending() ? int64_t(index) - range.right
+                                                           : int64_t(range.right) - index;
+                    if (up != range.isDescending())
+                        ordinal -= extra;
+                    if (!element_range && (ordinal < 0 || ordinal + extra >= range.width()))
                         return true;
-                    int32_t ordinal = range.translateIndex(selected.right);
-                    if (ordinal < 0)
-                        return false;
-                    uint64_t next_offset = offset + uint64_t(ordinal) * stride;
-                    return next_offset <= UINT32_MAX && self(self, *select->inner, next_offset, std::move(next));
+                    int64_t start = ordinal * stride + int64_t(offset);
+                    int64_t stop = start + sn_obj_width(module, rhs);
+                    uint32_t limit = select->inner->width;
+                    if (start >= limit || stop <= 0)
+                        return true;
+                    sn_obj_id_t part = rhs;
+                    if (start < 0 || stop > limit)
+                        part = sn_module_add_slice(module, rhs, int32_t(std::min<int64_t>(stop, limit) - start - 1),
+                                                   int32_t(std::max<int64_t>(0, -start)), nullptr);
+                    return self(self, *select->inner, std::max<int64_t>(start, 0), part, std::move(next));
                 };
-                return for_indices(*select->selector, range, conditions, add);
+                return for_indices(*select->selector, {int32_t(first), int32_t(last)}, conditions, add);
             }
             if (const auto* member = std::get_if<sn_lvalue_t::member_t>(&current.descriptor))
-                return self(self, *member->inner, offset + member->bit_offset, std::move(conditions));
+                return self(self, *member->inner, offset + member->bit_offset, rhs, std::move(conditions));
             return false;
         };
 
         // An out-of-range write is a successful no-op.
-        if (!enumerate(enumerate, lvalue, 0, {}))
+        if (!enumerate(enumerate, lvalue, 0, value, {}))
         {
             std::fprintf(stderr, "sn-slang: unsupported dynamic procedural lvalue (descriptor=%zu)\n",
                          lvalue.descriptor.index());
@@ -7697,7 +8097,7 @@ struct ModuleImporter
         for (const Target& target : targets)
         {
             uint32_t total_width = width(target.symbol->getType());
-            uint32_t value_width = sn_obj_width(module, value);
+            uint32_t value_width = sn_obj_width(module, target.rhs);
             if (!total_width || uint64_t(target.offset) + value_width > total_width)
                 return false;
             sn_obj_id_t condition = SN_INVALID_ID;
@@ -7736,7 +8136,7 @@ struct ModuleImporter
                         const Type* child = element_type->getArrayElementType();
                         if (has_selected_target(environment, selected) || (child && width(*child) > 1))
                         {
-                            if (!write_selected_span(environment, selected, element_offset, value, condition))
+                            if (!write_selected_span(environment, selected, element_offset, target.rhs, condition))
                                 return false;
                             continue;
                         }
@@ -7775,7 +8175,7 @@ struct ModuleImporter
                                                                                           : current->second;
                     if (old_value == SN_INVALID_ID)
                         return false;
-                    sn_obj_id_t new_value = sn_module_add_slice(module, value, int32_t(bit), int32_t(bit), nullptr);
+                    sn_obj_id_t new_value = sn_module_add_slice(module, target.rhs, int32_t(bit), int32_t(bit), nullptr);
                     environment.selected_values[selected] =
                         condition == SN_INVALID_ID
                             ? new_value
@@ -7796,13 +8196,12 @@ struct ModuleImporter
                 result_it = results.emplace(target.symbol, initial).first;
             }
             sn_obj_id_t candidate =
-                merge_partial_value(result_it->second, value, total_width, target.offset);
+                merge_partial_value(result_it->second, target.rhs, total_width, target.offset);
             result_it->second = condition == SN_INVALID_ID
                                     ? candidate
                                     : sn_module_add_mux(module, condition, candidate, result_it->second, nullptr);
             if (condition == SN_INVALID_ID &&
-                !mark_procedural_assigned(environment, target.symbol, target.offset,
-                                          sn_obj_width(module, value)))
+                !mark_procedural_assigned(environment, target.symbol, target.offset, value_width))
                 return false;
         }
         for (const auto& [symbol, result] : results)
@@ -7833,7 +8232,7 @@ struct ModuleImporter
                 if (uint64_t(offset) + value_width > total_width)
                     return false;
                 auto current = environment.values.find(root);
-                sn_obj_id_t old_value = current == environment.values.end() ? lower_value(*root) : current->second;
+                sn_obj_id_t old_value = current == environment.values.end() ? uninitialized_or_lowered(*root) : current->second;
                 if (old_value == SN_INVALID_ID)
                     return false;
                 environment.values[root] = !offset && value_width == total_width
@@ -7891,7 +8290,7 @@ struct ModuleImporter
             else
             {
                 auto current = environment.values.find(variable->symbol);
-                sn_obj_id_t old_value = current == environment.values.end() ? lower_value(*variable->symbol)
+                sn_obj_id_t old_value = current == environment.values.end() ? uninitialized_or_lowered(*variable->symbol)
                                                                             : current->second;
                 if (old_value == SN_INVALID_ID || uint64_t(target_offset) + value_width > total_width)
                     return false;
@@ -8298,15 +8697,22 @@ struct ModuleImporter
             {
                 uint32_t whole_bits = width(named->symbol.getType());
                 ConstantRange whole_range = named->symbol.getType().getFixedRange();
-                if (least_index < INT32_MIN || least_index > INT32_MAX ||
-                    !whole_range.containsPoint(int32_t(least_index)))
-                    return true; // A statically out-of-range procedural write has no effect.
                 const Type* element_type = named->symbol.getType().getArrayElementType();
                 uint32_t element_width = element_type ? width(*element_type) : 1;
-                int32_t ordinal = whole_range.translateIndex(least_index);
-                uint64_t bit_offset = ordinal < 0 ? UINT64_MAX : uint64_t(ordinal) * element_width;
-                if (!whole_bits || !element_width || bit_offset > UINT32_MAX || bit_offset + bits > whole_bits)
+                if (!whole_bits || !element_width)
                     return false;
+                // Clip both ends: an out-of-range low index can still write some bits.
+                int64_t ordinal = whole_range.isDescending() ? least_index - whole_range.right
+                                                            : whole_range.right - least_index;
+                uint64_t skip = ordinal < 0 ? uint64_t(-ordinal) * element_width : 0;
+                uint64_t bit_offset = ordinal > 0 ? uint64_t(ordinal) * element_width : 0;
+                if (skip >= bits || bit_offset >= whole_bits)
+                    return true;
+                if (skip || bit_offset + bits > whole_bits)
+                {
+                    bits = std::min(bits - uint32_t(skip), whole_bits - uint32_t(bit_offset));
+                    value = sn_module_add_slice(module, value, int32_t(skip + bits - 1), int32_t(skip), nullptr);
+                }
                 if (bit_offset == 0 && bits == whole_bits)
                 {
                     environment.values[&named->symbol] = value;
@@ -8392,9 +8798,11 @@ struct ModuleImporter
         };
         if (separate_target(named_element_bit(expression)) || separate_target(named_element(expression)))
             return assign_procedural_lvalue_legacy(expression, value, environment);
+        bool element_range = false;
         if (const auto* range = expression.as_if<RangeSelectExpression>())
         {
-            if (separate_target(named_element(range->value())))
+            element_range = separate_target(named_element(range->value()));
+            if (element_range && constant_integer(range->left()))
                 return assign_procedural_lvalue_legacy(expression, value, environment);
             // A dynamic part select can have individual bit targets. Only a
             // whole-word target can use the variable-shift implementation.
@@ -8403,10 +8811,14 @@ struct ModuleImporter
                 return assign_procedural_lvalue_legacy(expression, value, environment);
         }
         std::string error;
-        auto lvalue = analyze_lvalue(expression, error, true);
+        // A local packed aggregate has no external drivers to keep apart, so partial element writes
+        // can update the whole variable.
+        auto* root = AssignedSymbols::root_symbol(&expression);
+        bool split_elements = !root || !is_automatic_value(*root) || !root->getType().isPackedArray();
+        auto lvalue = analyze_lvalue(expression, error, split_elements);
         if (lvalue && !lvalue->is_static && !analyzed_lvalue_has_memory(*lvalue))
         {
-            bool assigned = assign_dynamic_procedural_lvalue(*lvalue, value, environment);
+            bool assigned = assign_dynamic_procedural_lvalue(*lvalue, value, environment, element_range);
             if (!assigned)
                 std::fprintf(stderr,
                              "sn-slang: dynamic assignment-target lowering failed (descriptor=%zu, width=%u)\n",
@@ -8712,7 +9124,20 @@ struct ModuleImporter
             return lower_statement(timed->stmt, environment);
         }
         if (const auto* block = statement.as_if<BlockStatement>())
-            return lower_statement(block->body, environment);
+        {
+            // Verilog's "disable label" is a break only when label encloses just this loop.
+            if (!block->blockSymbol || block->blockSymbol->name.empty() ||
+                !single_for_loop(&block->body))
+                return lower_statement(block->body, environment);
+            auto* previous = loop_exit_block;
+            auto depth = loop_exit_depth;
+            loop_exit_block = block->blockSymbol;
+            loop_exit_depth = procedural_loop_depth + 1;
+            bool ok = lower_statement(block->body, environment);
+            loop_exit_block = previous;
+            loop_exit_depth = depth;
+            return ok;
+        }
         if (const auto* list = statement.as_if<StatementList>())
         {
             for (const Statement* child : list->list)
@@ -8747,8 +9172,19 @@ struct ModuleImporter
             environment.return_flag = sn_module_add_const(module, 1, false, &one_word, nullptr);
             return true;
         }
-        if (statement.as_if<BreakStatement>())
+        const auto* disable = statement.as_if<DisableStatement>();
+        if (disable || statement.as_if<BreakStatement>())
         {
+            if (disable)
+            {
+                const auto* target = disable->target.as_if<ArbitrarySymbolExpression>();
+                if (!target || !loop_exit_block || target->symbol != loop_exit_block ||
+                    target->hierRef.target || procedural_loop_depth != loop_exit_depth)
+                {
+                    std::fprintf(stderr, "sn-slang: disable must exit the innermost named for-loop\n");
+                    return false;
+                }
+            }
             if (!procedural_loop_depth)
                 return false;
             const uint32_t one_word = 1;
@@ -8835,7 +9271,7 @@ struct ModuleImporter
                 const ProceduralValues* saved_nonblocking = nonblocking_read_values;
                 const VariableSymbol* saved_return_value = active_return_value;
                 nonblocking_read_values = nullptr;
-                active_return_value = nullptr;
+                active_return_value = subroutine->returnValVar;
                 bool lowered = arguments_ok && lower_statement(subroutine->getBody(), task_values);
                 active_procedural_values = saved_values;
                 nonblocking_read_values = saved_nonblocking;
@@ -8962,10 +9398,7 @@ struct ModuleImporter
         if (const auto* case_statement = statement.as_if<CaseStatement>())
         {
             if (case_statement->items.empty())
-            {
-                std::fprintf(stderr, "sn-slang: unsupported procedural case condition\n");
-                return false;
-            }
+                return !case_statement->defaultCase || lower_statement(*case_statement->defaultCase, environment);
             if (case_statement->condition == CaseStatementCondition::Normal)
             {
                 auto constant_case = procedural_constant_integer(case_statement->expr, environment);
@@ -9409,6 +9842,8 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: procedural for loops require a stop condition\n");
                 return false;
             }
+            if (!check_loop_writes(*loop))
+                return false;
             EvalContext local_loop_context(*body->parentInstance);
             EvalContext& loop_context = active_constant_context ? *active_constant_context : local_loop_context;
             EvalFrameGuard loop_frame(loop_context, !active_constant_context);
@@ -9507,6 +9942,13 @@ struct ModuleImporter
                     FixedLoopIndexBound bound(loop_variable);
                     loop->body.visit(bound);
                     dynamic_iteration_limit = bound.limit;
+                    if (!dynamic_iteration_limit)
+                    {
+                        const Expression* stop_right = strip_conversions(&stop_binary->right());
+                        uint32_t limit_bits = width(*stop_right->type);
+                        if (!stop_right->type->isSigned() && limit_bits && limit_bits < 20)
+                            dynamic_iteration_limit = 1u << limit_bits;
+                    }
                 }
             }
             if (!dynamic_iteration_limit)
@@ -10059,24 +10501,20 @@ struct ModuleImporter
             }
         }
         for (const auto& [symbol, placeholder] : combinational_placeholders)
-        {
             if (sn_obj_fanin(module, placeholder, 0) == SN_INVALID_ID)
             {
                 std::fprintf(stderr, "sn-slang: combinational variable '%.*s' was not assigned\n",
                              int(symbol->name.size()), symbol->name.data());
                 return false;
             }
-        }
         for (const auto& [selected, placeholder] : combinational_selected_placeholders)
-        {
             if (sn_obj_fanin(module, placeholder, 0) == SN_INVALID_ID)
             {
-                std::fprintf(stderr, "sn-slang: combinational selected variable '%.*s[%lld]' was not assigned\n",
-                             int(selected.symbol->name.size()), selected.symbol->name.data(),
-                             static_cast<long long>(selected.index));
+                std::fprintf(stderr, "sn-slang: '%s' %s\n", selected_name(selected).c_str(),
+                             combinational_placeholders.contains(selected.symbol) ?
+                             "has conflicting whole-array and element drivers" : "was not assigned");
                 return false;
             }
-        }
         return true;
     }
 
@@ -10223,9 +10661,9 @@ struct ModuleImporter
                     if (!range.containsPoint(int32_t(selected.bit)))
                         return false;
                     offset += uint64_t(range.translateIndex(int32_t(selected.bit))) * selected_width(selected.word());
-                    if (selected.has_lane())
-                        offset += selected.lane;
                 }
+                if (selected.has_lane())
+                    offset += selected.lane;
                 if (!set_initial_slice(pair, value, offset))
                     return false;
             }
@@ -10430,21 +10868,69 @@ struct ModuleImporter
             {
                 if (!sequential.asynchronous_body)
                     return false;
-                ProceduralValues reset_values;
-                for (const Statement* prologue : sequential.prologue)
-                    if (!lower_statement(*prologue, reset_values))
+                auto lower_reset_branch = [&](const Statement& body, ProceduralValues& branch_values) {
+                    for (const Statement* prologue : sequential.prologue)
+                        if (!lower_statement(*prologue, branch_values))
+                        {
+                            report_block_targets(sequential, "procedural prologue");
+                            return false;
+                        }
+                    active_reset_mux = sequential.reset_mux;
+                    reset_branch = true;
+                    bool ok = lower_statement(body, branch_values);
+                    active_reset_mux = nullptr;
+                    if (!ok)
                     {
-                        report_block_targets(sequential, "procedural prologue");
+                        report_block_targets(sequential, "reset branch");
                         return false;
                     }
-                if (!lower_statement(*sequential.asynchronous_body, reset_values))
-                {
-                    report_block_targets(sequential, "reset branch");
+                    return true;
+                };
+                ProceduralValues reset_values;
+                if (!lower_reset_branch(*sequential.asynchronous_body, reset_values))
                     return false;
+                if (sequential.set_body)
+                {
+                    // Do not OR asynchronous edges: the second edge may arrive while the first is high.
+                    ProceduralValues set_values;
+                    if (!lower_reset_branch(*sequential.set_body, set_values))
+                        return false;
+                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
+                        auto it = high.find(key);
+                        if (it == high.end() || !low.contains(key))
+                            return false;
+                        auto value = materialize_constant_slice(it->second);
+                        auto type = sn_obj_type(module, value);
+                        if (type != SN_CONST1 && type != SN_CONST)
+                            return false;
+                        for (uint32_t bit = 0; bit < sn_obj_width(module, value); ++bit)
+                            if (!sn_const_bit(module, value, bit))
+                                return false;
+                        return true;
+                    };
+                    bool ok = true;
+                    for (const auto* target : sequential.targets)
+                        ok = ok && reset_set(target, reset_values.values, set_values.values);
+                    for (const auto& target : sequential.selected_targets)
+                        ok = ok && reset_set(target, reset_values.selected_values, set_values.selected_values);
+                    if (!ok)
+                    {
+                        report_block_targets(sequential, "asynchronous controls require reset then set for each register");
+                        return false;
+                    }
                 }
                 auto configure_reset = [&](sn_obj_pair_t pair, sn_obj_id_t reset_value) {
                     reset_value = materialize_constant_slice(reset_value);
                     sn_obj_type_t reset_type = sn_obj_type(module, reset_value);
+                    if (sequential.set_body)
+                    {
+                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, sequential.reset);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
+                        if (reset_type != SN_CONST0)
+                            sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
+                        sn_reg_set_flags(module, pair.out, sequential.flags | SN_REG_SET_ASYNC);
+                        return true;
+                    }
                     bool all_ones = reset_type != SN_CONST0;
                     if (reset_type != SN_CONST0 && reset_type != SN_CONST1 && reset_type != SN_CONST)
                         all_ones = false;
@@ -10539,7 +11025,10 @@ struct ModuleImporter
                 next_values.scheduled = std::make_shared<ProceduralValues>(bases);
             }
             nonblocking_read_values = kinds.nonblocking ? &previous_values : nullptr;
+            active_reset_mux = sequential.reset_mux;
+            reset_branch = false;
             lowered = lowered && lower_statement(*normal_statement, next_values);
+            active_reset_mux = nullptr;
             nonblocking_read_values = nullptr;
             if (lowered && next_values.scheduled)
             {
@@ -10743,6 +11232,24 @@ struct ModuleImporter
         return true;
     }
 
+    // Scalar cells store pins in Liberty order. RTL stubs can declare them
+    // in a different order, including when the instance uses positional ports.
+    uint32_t cell_pin_index(uint32_t cell, const PortSymbol& port, uint32_t index) const
+    {
+        const auto* library = module->design->library;
+        auto direction = port.direction == ArgumentDirection::In ? SN_LIB_INPUT : SN_LIB_OUTPUT;
+        auto matches = [&](uint32_t i) {
+            const char* name = sn_library_pin_name(library, cell, direction, i);
+            return name && port.name == name;
+        };
+        if (matches(index))
+            return index;
+        for (uint32_t i = 0; i < sn_library_port_count(library, cell, direction); ++i)
+            if (matches(i))
+                return i;
+        return SN_INVALID_ID;
+    }
+
     bool declare_inst(const InstanceSymbol& inst)
     {
         if (!inst.isModule())
@@ -10752,8 +11259,9 @@ struct ModuleImporter
         }
         auto module_it = body_modules->find(canonical_body(inst.body));
         sn_library_t* library = module->design->library;
-        uint32_t cell = sn_library_find_cell(library, std::string(inst.body.getDefinition().name).c_str());
-        if (cell != SN_LIB_NONE && !sn_library_scalar_cell(library, cell))
+        const uint32_t lib_cell = sn_library_find_cell(library, std::string(inst.body.getDefinition().name).c_str());
+        uint32_t cell = lib_cell;
+        if (module_it != body_modules->end() || !sn_library_scalar_cell(library, cell))
             cell = SN_LIB_NONE; // non-scalar library macros use ordinary opaque SN instances
         if (cell == SN_LIB_NONE && module_it == body_modules->end())
         {
@@ -10769,7 +11277,13 @@ struct ModuleImporter
             return true;
         }
 
-        std::vector<std::pair<const Expression*, uint32_t>> outputs;
+        struct InstanceOutput
+        {
+            const Expression* expression;
+            uint32_t index;
+            uint32_t inout_slot;
+        };
+        std::vector<InstanceOutput> outputs;
         struct InterfaceOutput
         {
             const ValueSymbol* value;
@@ -10815,13 +11329,27 @@ struct ModuleImporter
             if (port->direction == ArgumentDirection::Out || port->direction == ArgumentDirection::InOut)
             {
                 if (expression)
-                    outputs.emplace_back(expression, output_index);
+                    outputs.push_back({expression, cell == SN_LIB_NONE ? output_index :
+                                       cell_pin_index(cell, *port, output_index),
+                                       port->direction == ArgumentDirection::InOut ? input_count - 1 : SN_INVALID_ID});
+                else if (port->direction == ArgumentDirection::InOut && cell == SN_LIB_NONE &&
+                         output_index < child_output_count)
+                {
+                    // Open inputs read zero in SN. Feeding back the child's own drive
+                    // would introduce an artificial state boundary during blasting.
+                    const sn_module_t* child = sn_design_get_module_const(module->design, module_it->second);
+                    if (!sn_module_is_blackbox(child) && !sn_module_output_only_inout(child, input_count - 1) &&
+                        !driver_is_zero(child, sn_vec_at(sn_obj_id_t, &child->type_objects[SN_PO], output_index)))
+                        std::fprintf(stderr, "sn-slang: warning: unconnected inout pin '%.*s' of '%s' is read "
+                                             "inside the instance; it reads as zero\n", int(port->name.size()),
+                                     port->name.data(), inst.getHierarchicalPath().c_str());
+                }
                 output_index++;
             }
             if (port->direction != ArgumentDirection::In && port->direction != ArgumentDirection::Out &&
                 port->direction != ArgumentDirection::InOut)
             {
-                std::fprintf(stderr, "sn-slang: inout and ref inst ports are unsupported\n");
+                std::fprintf(stderr, "sn-slang: ref inst ports are unsupported\n");
                 return false;
             }
         }
@@ -10832,6 +11360,9 @@ struct ModuleImporter
         // leaf name (for example bank[3].ram). Ordinary direct instances keep
         // their raw identifier spelling, including escaped mapped names.
         std::string name(inst.name);
+        // A pasted escaped identifier can carry an interior backslash, which SN names cannot hold.
+        for (size_t at = name.find('\\'); at != std::string::npos; at = name.find('\\', at + 3))
+            name.replace(at, 1, "%5c");
         if (&inst.getParentScope()->asSymbol() != body || !inst.arrayPath.empty())
         {
             std::string path = inst.getHierarchicalPath();
@@ -10909,7 +11440,7 @@ struct ModuleImporter
                     sn_module_add_attribute_record(module, object, "sn_state_name", logical_name.c_str());
                 }
             }
-        for (auto [expression, index] : outputs)
+        for (auto [expression, index, inout_slot] : outputs)
         {
             if (index >= child_output_count)
             {
@@ -10936,13 +11467,72 @@ struct ModuleImporter
             // concatenations or selected targets. Widen using the source port's signedness.
             sn_obj_id_t value = sn_owner_output(module, object, index);
             uint32_t target_width = width(*expression->type);
+            const ValueSymbol* root = AssignedSymbols::root_symbol(expression);
+            if (inout_slot != SN_INVALID_ID && !inout_symbols.contains(root))
+            {
+                // Preserve ordinary lvalue binding for output-only RTL and
+                // opaque macros. Never lose a pad hidden in a concatenation.
+                const sn_module_t* child = sn_design_get_module_const(module->design, module_it->second);
+                bool touches_inout = false;
+                if (!root && !inout_symbols.empty())
+                    expression->visitSymbolReferences([&](const Expression&, const Symbol& symbol) {
+                        if (auto value = symbol.as_if<ValueSymbol>(); value && inout_symbols.contains(value))
+                            touches_inout = true;
+                    });
+                if (!touches_inout && sn_module_output_only_inout(child, inout_slot))
+                    inout_slot = SN_INVALID_ID;
+                else if (!touches_inout && sn_module_is_blackbox(child) && (legacy || lib_cell == SN_LIB_NONE))
+                {
+                    if (lib_cell != SN_LIB_NONE)
+                        std::fprintf(stderr, "sn-slang: warning: approximating inout pin of pad '%s' as an output "
+                                             "outside a parent inout port\n", name.c_str());
+                    inout_slot = SN_INVALID_ID;
+                }
+            }
+            if (inout_slot != SN_INVALID_ID)
+            {
+                // Both halves must use exactly the same physical span. In
+                // particular, do not lower the read through the pad's driver.
+                std::string error;
+                auto lhs = analyze_lvalue(*expression, error, false);
+                uint32_t offset = 0;
+                if (!lhs || !static_lvalue_span(*lhs, root, offset) || !inout_symbols.contains(root) ||
+                    !values.contains(root) || sn_obj_type(module, values.at(root)) != SN_PI ||
+                    target_width != sn_obj_width(module, value) ||
+                    uint64_t(offset) + target_width > sn_obj_width(module, values.at(root)))
+                {
+                    std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a constant, "
+                                         "in-range selection of matching width\n", name.c_str());
+                    return false;
+                }
+                sn_obj_id_t input = values.at(root);
+                if (target_width != sn_obj_width(module, input))
+                    input = sn_module_add_slice(module, input, int32_t(offset + target_width - 1), int32_t(offset), nullptr);
+                sn_obj_connect(module, object, inout_slot, input);
+                inout_parts[root].push_back({offset, target_width, value});
+                continue;
+            }
             if (target_width && target_width != sn_obj_width(module, value))
                 value = sn_module_add_operator(module, SN_CAST, target_width, sn_obj_is_signed(module, value),
                                                 1, &value, nullptr);
             if (target_width && expression->type->isSigned() != sn_obj_is_signed(module, value))
                 value = sn_module_add_operator(module, SN_CAST, target_width, expression->type->isSigned(),
                                                 1, &value, nullptr);
-            if (!bind_lvalue(*expression, value))
+            // A one-way output cannot share a selected pad bus.
+            if (root && inout_symbols.contains(root))
+            {
+                if (!expression->as_if<NamedValueExpression>())
+                {
+                    std::fprintf(stderr, "sn-slang: ordinary output cannot drive part of an inout port\n");
+                    return false;
+                }
+                auto [it, inserted] = inout_drivers.emplace(root, value);
+                if (!inserted)
+                    it->second = resolve_net_driver(*root, it->second, value);
+                if (it->second == SN_INVALID_ID)
+                    return false;
+            }
+            else if (!bind_lvalue(*expression, value))
                 return false;
         }
         for (const InterfaceOutput& output : interface_outputs)
@@ -11335,6 +11925,12 @@ struct ModuleImporter
                     continue;
                 if (is_zero_width(port->getType()))
                     continue;
+                if (port->direction == ArgumentDirection::InOut &&
+                    sn_obj_fanin(module, pending.object, input_index) != SN_INVALID_ID)
+                {
+                    ++input_index; // already connected together with the output in declare_inst
+                    continue;
+                }
                 const PortConnection* connection = pending.symbol->getPortConnection(*port);
                 const Expression* expression = connection ? connection->getExpression() : nullptr;
                 sn_obj_id_t input = SN_INVALID_ID;
@@ -11344,7 +11940,12 @@ struct ModuleImporter
                     input = lower_zero(port->getType());
                 if (input == SN_INVALID_ID)
                     return false;
-                sn_obj_connect(module, pending.object, input_index++, input);
+                uint32_t index = input_index++;
+                if (sn_obj_type(module, pending.object) == SN_GATE)
+                    index = cell_pin_index(sn_obj_gate_id(module, pending.object), *port, index);
+                if (index >= sn_obj_fanin_count(module, pending.object))
+                    return false;
+                sn_obj_connect(module, pending.object, index, input);
             }
             assert(input_index == sn_obj_fanin_count(module, pending.object));
         }
@@ -11400,8 +12001,67 @@ struct ModuleImporter
             if (value && port->direction == ArgumentDirection::InOut)
             {
                 auto assignment = inout_assignments.find(value);
-                if (assignment != inout_assignments.end())
+                auto instance = inout_drivers.find(value);
+                if (auto parts = inout_parts.find(value); parts != inout_parts.end())
+                {
+                    // Only disjoint connections covering the port can form a pad bus.
+                    // In particular, a gap is high impedance, not a zero driver.
+                    std::vector<sn_obj_id_t> wires;
+                    auto& spans = parts->second;
+                    std::stable_sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
+                        return a.offset < b.offset;
+                    });
+                    uint32_t cursor = 0;
+                    for (auto& part : spans)
+                    {
+                        // Only coincident opaque pads may share a span. Their
+                        // input pins still read the same physical port.
+                        if (legacy && part.offset < cursor && part.offset + part.width == cursor &&
+                            is_macro_output(wires.back()) && is_macro_output(part.value) &&
+                            sn_obj_width(module, wires.back()) == part.width)
+                        {
+                            std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' "
+                                                 "with its first driver\n", int(value->name.size()), value->name.data());
+                            continue;
+                        }
+                        if (part.offset != cursor)
+                        {
+                            std::fprintf(stderr, "sn-slang: incomplete or overlapping inout drivers on '%.*s'\n",
+                                         int(port->name.size()), port->name.data());
+                            return false;
+                        }
+                        wires.push_back(part.value);
+                        cursor += part.width;
+                    }
+                    // Continuous assignments to selected bits and concatenations
+                    // are collected separately from whole-port drivers.
+                    if (assignment != inout_assignments.end() || instance != inout_drivers.end() ||
+                        partial_value_drivers.contains(value) || additional_value_drivers.contains(value) ||
+                        structured_drivers.contains(value) ||
+                        std::any_of(selected_assignment_order.begin(), selected_assignment_order.end(),
+                                    [&](const SelectedValue& selected) { return selected.symbol == value; }))
+                    {
+                        std::fprintf(stderr, "sn-slang: mixed pad and ordinary drivers on inout port '%.*s'\n",
+                                     int(port->name.size()), port->name.data());
+                        return false;
+                    }
+                    if (cursor != bits)
+                    {
+                        std::fprintf(stderr, "sn-slang: incomplete or overlapping inout drivers on '%.*s'\n",
+                                     int(port->name.size()), port->name.data());
+                        return false;
+                    }
+                    driver = wires.size() == 1 ? wires.front() :
+                        sn_module_add_concat(module, uint32_t(wires.size()), wires.data(), nullptr);
+                }
+                else if (assignment != inout_assignments.end())
+                {
                     driver = lower_expression(*assignment->second);
+                    if (driver != SN_INVALID_ID && instance != inout_drivers.end())
+                        driver = resolve_net_driver(*value, driver, instance->second);
+                }
+                else if (instance != inout_drivers.end())
+                    driver = instance->second;
                 else
                     // Preserve the output slot of every inout so subsequent
                     // inst output indices remain aligned. SN is two-state,
@@ -11477,6 +12137,103 @@ struct ModuleImporter
         return true;
     }
 };
+
+// Use Slang's undriven-port criterion after elaboration. An unrelated
+// supply declaration or a specify block does not implement the outputs.
+static bool is_cell_stub(const Compilation& compilation, const InstanceBodySymbol& body)
+{
+    if (!body.getParameters().empty())
+        return false;
+    bool output = false;
+    for (const Symbol* symbol : body.getPortList())
+    {
+        auto port = symbol->as_if<PortSymbol>();
+        if (!port || !port->internalSymbol)
+            return false;
+        if (port->direction == ArgumentDirection::In)
+            continue;
+        auto value = port->internalSymbol->as_if<ValueSymbol>();
+        if (!value || value->getInitializer() || !value->getSyntax() ||
+            compilation.isReferenced(*value->getSyntax()).second)
+            return false;
+        output = true;
+    }
+    return output;
+}
+
+// These drivers need not appear as writes on the internal symbol. The
+// ordinary RTL importer cannot lower them as combinational stub outputs.
+static bool has_implicit_stub_driver(const InstanceBodySymbol& body)
+{
+    std::unordered_set<const Symbol*> outputs;
+    for (const auto* symbol : body.getPortList())
+    {
+        const auto& port = symbol->as<PortSymbol>();
+        if (port.direction == ArgumentDirection::In)
+            continue;
+        const auto* net = port.internalSymbol->as_if<NetSymbol>();
+        if (port.getInitializer() ||
+            (net && (net->netType.netKind == NetType::Supply0 || net->netType.netKind == NetType::Supply1 ||
+                     net->netType.netKind == NetType::Tri0 || net->netType.netKind == NetType::Tri1)))
+            return true;
+        outputs.insert(port.internalSymbol);
+    }
+    // Only an alias that names an output can drive it.
+    for (const auto& member : body.members())
+        if (const auto* alias = member.as_if<NetAliasSymbol>())
+            for (const Expression* reference : alias->getNetReferences())
+            {
+                bool touches = false;
+                reference->visitSymbolReferences([&](const Expression&, const Symbol& symbol) {
+                    touches |= outputs.contains(&symbol);
+                });
+                if (touches)
+                    return true;
+            }
+    return false;
+}
+
+static bool stub_matches_cell(const InstanceBodySymbol& body, const sn_library_cell_t& entry)
+{
+    auto* model = entry.model;
+    const auto& cell = model->cells[entry.local_id];
+    auto ports = body.getPortList();
+    size_t matched = 0;
+    for (uint32_t i = cell.pin_first; i < cell.pin_first + cell.pin_count; ++i)
+    {
+        const auto& pin = model->pins[i];
+        if (pin.in_test_cell || pin.kind == SN_LIB_PIN_PG || pin.kind == SN_LIB_PIN_BIT ||
+            pin.direction == SN_LIB_INTERNAL)
+            continue;
+        auto it = std::find_if(ports.begin(), ports.end(), [&](const Symbol* p) {
+            return p->name == sn_lib_name(model, pin.name);
+        });
+        if (it == ports.end() || !(*it)->as_if<PortSymbol>() || pin.invalid ||
+            (pin.kind != SN_LIB_PIN_SCALAR && pin.kind != SN_LIB_PIN_BUS))
+            return false;
+        const auto& port = (*it)->as<PortSymbol>();
+        const auto& type = port.getType();
+        if ((port.direction == ArgumentDirection::In && pin.direction != SN_LIB_INPUT) ||
+            (port.direction == ArgumentDirection::Out && pin.direction != SN_LIB_OUTPUT) ||
+            (port.direction == ArgumentDirection::InOut && pin.direction != SN_LIB_INOUT) ||
+            port.direction == ArgumentDirection::Ref || !type.isIntegral() || type.isSigned())
+            return false;
+        if (pin.kind == SN_LIB_PIN_BUS)
+        {
+            if (!type.hasFixedRange() || type.getFixedRange() != ConstantRange(pin.bus_from, pin.bus_to) ||
+                type.getBitWidth() != type.getFixedRange().width())
+                return false;
+            for (uint32_t bit = cell.pin_first; bit < cell.pin_first + cell.pin_count; ++bit)
+                if (model->pins[bit].parent == i &&
+                    (model->pins[bit].invalid || model->pins[bit].direction != pin.direction))
+                    return false;
+        }
+        else if (type.getBitWidth() != 1)
+            return false;
+        ++matched;
+    }
+    return !cell.invalid && matched == ports.size();
+}
 
 static std::string_view blackbox_reason(const Compilation& compilation, const DefinitionSymbol& definition)
 {
@@ -11717,7 +12474,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    const char* port_layout_file = nullptr, bool preserve_state = false,
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
-                                   int library_unit_count = 0, const char* const* library_units = nullptr)
+                                   int library_unit_count = 0, const char* const* library_units = nullptr,
+                                   bool legacy = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -11798,6 +12556,15 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     // Unknown modules have no reliable port boundary; permissive legacy mode warns before dropping them.
     driver.options.compilationFlags.at(CompilationFlags::IgnoreUnknownModules) = !strict_modules;
     driver.options.compilationFlags.at(CompilationFlags::DisallowRefsToUnknownInstances) = true;
+    driver.options.compilationFlags.at(CompilationFlags::AllowSelfDeterminedStreamConcat) = true;
+    if (legacy)
+    {
+#if defined(SLANG_HAS_SN_LEGACY) && SLANG_HAS_SN_LEGACY >= 4
+        driver.options.compilationFlags[CompilationFlags::SnLegacy] = true;
+#else
+        std::fprintf(stderr, "sn-slang: warning: -c has limited support without the current SN Slang patch\n");
+#endif
+    }
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
     driver.options.timeScale = "1ns/1ns";
@@ -11839,11 +12606,6 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         }
         driver.sourceLoader.addLibraryMaps(library_maps[i], {}, driver.createParseOptionBag());
     }
-    for (int i = 0; i < library_unit_count; i++)
-    {
-        if (!add_library_unit(driver, library_units[i]))
-            return nullptr;
-    }
     for (int i = 0; i < file_count; i++)
     {
         if (!file_paths[i])
@@ -11855,16 +12617,27 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     }
     if (!driver.processOptions() || !driver.parseAllSources())
         return nullptr;
+    for (int i = 0; i < library_unit_count; i++)
+        if (!add_library_unit(driver, library_units[i], legacy, unknown_policy == SN_SLANG_UNKNOWN_WARN_DROP))
+            return nullptr;
 
     sn_library_t* parsed_library = nullptr;
+    std::unordered_set<std::string> rtl_cells;
     if (!libraries.empty() &&
-        !sn_slang_liberty::add_interfaces(driver, libraries, top_module, liberty_cache_dir, parsed_library))
+        !sn_slang_liberty::add_interfaces(driver, libraries, top_module, liberty_cache_dir, parsed_library,
+                                          legacy, rtl_cells))
         return nullptr;
     std::unique_ptr<sn_library_t, decltype(&sn_library_release)> library(parsed_library, sn_library_release);
 
     auto parse_end = clock::now();
 
+    if (legacy)
+    {
+        driver.diagEngine.setSeverity(diag::ImplicitNamedPortNotFound, DiagnosticSeverity::Warning);
+        driver.diagEngine.setSeverity(diag::ImplicitNamedPortTypeMismatch, DiagnosticSeverity::Warning);
+    }
     auto compilation = driver.createCompilation();
+    compilation->addSystemSubroutine(std::make_shared<DefaultClockFunction>());
     driver.reportCompilation(*compilation, true);
     if (!driver.reportDiagnostics(true))
     {
@@ -11908,14 +12681,47 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         }
     }
 
+    std::unordered_set<const InstanceBodySymbol*> stubs;
+    if (!rtl_cells.empty())
+        for (const auto* body : bodies)
+        {
+            std::string name(body->getDefinition().name);
+            if (!rtl_cells.contains(name))
+                continue;
+            // A parameter can change the function. Keep the elaborated black box in that case.
+            const bool model = body->getDefinition().cellDefine && body->getParameters().empty();
+            if (body == canonical_body(top.body) || (!model && !is_cell_stub(*compilation, *body)))
+            {
+                std::fprintf(stderr, "sn-slang: Liberty: cell '%s' is also defined in RTL; keeping the RTL definition\n",
+                             name.c_str());
+                continue;
+            }
+            if (!model && has_implicit_stub_driver(*body))
+            {
+                std::fprintf(stderr, "sn-slang: Liberty: refusing to replace RTL cell '%s' with an initializer, "
+                                     "supply or pull output, or output net alias\n", name.c_str());
+                return nullptr;
+            }
+            uint32_t cell = sn_library_find_cell(library.get(), name.c_str());
+            if (cell == SN_LIB_NONE || !stub_matches_cell(*body, library->cells[cell]))
+            {
+                std::fprintf(stderr, "sn-slang: Liberty: incompatible RTL stub for cell '%s': check pin names, "
+                                     "directions and widths; explicit power pins are unsupported\n", name.c_str());
+                return nullptr;
+            }
+            std::fprintf(stderr, "sn-slang: Liberty: using cell '%s' for %s\n", name.c_str(),
+                         model ? "celldefine model" : "undriven RTL stub");
+            stubs.insert(body);
+        }
     sn_design_t* design = sn_design_create();
     design->library = library.release();
     // Declaration-only slang bodies supply elaboration interfaces, but never
     // become SN modules. Instances refer directly to parser-order cell IDs.
     if (design->library)
         std::erase_if(bodies, [&](const InstanceBodySymbol* body) {
-            uint32_t cell = sn_library_find_cell(design->library, std::string(body->getDefinition().name).c_str());
-            return sn_library_scalar_cell(design->library, cell);
+            std::string name(body->getDefinition().name);
+            uint32_t cell = sn_library_find_cell(design->library, name.c_str());
+            return (!rtl_cells.contains(name) || stubs.contains(body)) && sn_library_scalar_cell(design->library, cell);
         });
     TranslateOffCache translate_off_cache(compilation->getSourceManager());
     std::unordered_map<const InstanceBodySymbol*, sn_module_id_t> body_modules;
@@ -11931,10 +12737,14 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     std::unordered_set<std::string> module_names;
     for (const InstanceBodySymbol* body : bodies)
         module_names.emplace(body->getDefinition().name);
+    // Different libraries may define modules with the same name; only the first keeps the plain name.
+    std::unordered_set<std::string> plain_names;
     for (const InstanceBodySymbol* body : bodies)
     {
         std::string base(body->getDefinition().name);
-        bool owns_definition_name = definition_owners.at(&body->getDefinition()) == body;
+        bool owns_definition_name = body == canonical_body(top.body) ||
+            (base != top.body.getDefinition().name && (!rtl_cells.contains(base) || stubs.contains(body)) &&
+             definition_owners.at(&body->getDefinition()) == body && plain_names.insert(base).second);
         std::string name = base;
         if (!owns_definition_name)
         {
@@ -11956,6 +12766,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                 &approximation_counters, &formal_statement_counters,
                                 memories_from_attributes_only, preserve_metadata, assertion_policy);
         importer.preserve_state = preserve_state;
+        importer.legacy = legacy;
         importer.add_module_metadata(*body);
         auto stage_start = clock::now();
         auto report_stage = [&](const char* stage) {
@@ -11977,7 +12788,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         if (!importer.add_inputs(*body))
             return stage_failed("input creation");
         report_stage("input creation");
-        std::string_view opaque_reason =
+        std::string_view opaque_reason = stubs.contains(body) ? "Liberty stub" :
             blackbox_reason(*compilation, *body, named_blackboxes, blackbox_empty_modules);
         if (!opaque_reason.empty())
         {
@@ -12143,7 +12954,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units);
+                          options->library_units, options->legacy);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,

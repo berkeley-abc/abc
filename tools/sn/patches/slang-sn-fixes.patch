@@ -1,0 +1,405 @@
+diff --git a/include/slang/ast/Compilation.h b/include/slang/ast/Compilation.h
+index 7fb9e8807..91c407618 100644
+--- a/include/slang/ast/Compilation.h
++++ b/include/slang/ast/Compilation.h
+@@ -151,6 +151,10 @@ enum class SLANG_EXPORT CompilationFlags {
+     /// additional lints, like port and parameter name checks, can run on it.
+     CheckUninstantiated = 1 << 21,
++
++    /// Opt-in handling of legacy synthesis sources in the SN companion.
++    SnLegacy = 1 << 22,
+ };
+-SLANG_BITMASK(CompilationFlags, CheckUninstantiated)
++SLANG_BITMASK(CompilationFlags, SnLegacy)
++#define SLANG_HAS_SN_LEGACY 4
+
+ /// Contains various options that can control compilation behavior.
+diff --git a/include/slang/parsing/Lexer.h b/include/slang/parsing/Lexer.h
+index 68dab3145..69e449f91 100644
+--- a/include/slang/parsing/Lexer.h
++++ b/include/slang/parsing/Lexer.h
+@@ -82,4 +82,7 @@ struct SLANG_EXPORT LexerOptions {
+     /// in macro definitions.
+     bool allowMacroTrailingSpace = false;
++
++    /// Tolerate embedded carriage returns in line comments of LF-based sources.
++    bool allowCommentCR = false;
+ };
+
+@@ -125,4 +128,5 @@ public:
+     /// scanning. Used when parsing library map file paths that may contain /* glob patterns.
+     void setFilePathMode(bool enable) { filePathMode = enable; }
++    void setSuppressCommentHandlers(bool enable) { suppressCommentHandlers = enable; }
+
+     /// Concatenates two tokens together. This may result in more than one output token
+@@ -219,4 +223,5 @@ private:
+     Diagnostics& diagnostics;
+     LexerOptions options;
++    bool suppressCommentHandlers = false;
+
+     // the source text and start and end pointers within it
+diff --git a/scripts/diagnostics.txt b/scripts/diagnostics.txt
+index b2b84e869..e7c40ed0a 100644
+--- a/scripts/diagnostics.txt
++++ b/scripts/diagnostics.txt
+@@ -40,4 +40,5 @@ error BadHexDigit "expected hexadecimal digit"
+ error TooManyLexerErrors "lexer has encountered too many errors (input is a binary file?)"
+ error UnclosedTranslateOff "missing '{}' counterpart for this directive"
++warning comment-cr CommentCR "treating text after a bare carriage return as part of this comment in legacy mode"
+ warning unknown-escape-code UnknownEscapeCode "unknown character escape sequence '\\\\{}'"
+ warning nonstandard-escape-code NonstandardEscapeCode "non-standard character escape sequence '\\\\{}'"
+@@ -1297,5 +1298,5 @@ group default = { real-underflow real-overflow vector-overflow int-overflow unco
+                   extra-pragma-args expected-diag-arg unknown-diag-arg pragma-diag-level explicit-static
+                   static-skipped elem-not-found dynarray-index dynarray-range queue-range empty-queue
+-                  unknown-escape-code missing-top warning-task unsized-concat finish-num
++                  comment-cr unknown-escape-code missing-top warning-task unsized-concat finish-num
+                   nonblocking-final constraint-missing missing-format dpi-spec enum-range udp-port-empty
+                   lifetime-prototype net-inconsistent port-coercion empty-body reversed-range
+diff --git a/source/ast/DefParamResolver.cpp b/source/ast/DefParamResolver.cpp
+index e057f6fea..a3a2bd75a 100644
+--- a/source/ast/DefParamResolver.cpp
++++ b/source/ast/DefParamResolver.cpp
+@@ -292,5 +292,10 @@ const ConfigBlockSymbol::InstanceOverride* getConfigInstanceOverrideNode(
+     auto node = &rootIt->second;
+     for (size_t i = parentStack.size() - 1; i > 0; i--) {
+-        auto childIt = node->childNodes.find(parentStack[i - 1]->name);
++        auto parent = parentStack[i - 1];
++        auto childIt = node->childNodes.find(parent->name);
++        if (auto block = parent->as_if<GenerateBlockSymbol>(); block && block->getArrayIndex()) {
++            if (auto index = block->getArrayIndex()->as<int32_t>())
++                childIt = node->childNodes.find(std::to_string(*index));
++        }
+         if (childIt == node->childNodes.end())
+             return nullptr;
+diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
+index 104b5046c..ae969309b 100644
+--- a/source/ast/Expression.cpp
++++ b/source/ast/Expression.cpp
+@@ -1561,4 +1561,12 @@ void Expression::findPotentiallyImplicitNets(
+             context(context), results(results) {}
+
++        void handle(const InvocationExpressionSyntax& invocation) {
++            // A function declared later is not an implicit net.
++            if (invocation.left->kind != SyntaxKind::IdentifierName)
++                visit(*invocation.left);
++            if (invocation.arguments)
++                visit(*invocation.arguments);
++        }
++
+         void handle(const NameSyntax& nameSyntax) {
+             if (nameSyntax.kind != SyntaxKind::IdentifierName)
+diff --git a/source/ast/Lookup.cpp b/source/ast/Lookup.cpp
+index 900620da6..5e1872837 100644
+--- a/source/ast/Lookup.cpp
++++ b/source/ast/Lookup.cpp
+@@ -2017,13 +2017,45 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
+                 case SymbolKind::GenerateBlock:
+                 case SymbolKind::GenerateBlockArray:
+-                    if (isBadGenblkAccess(*symbol, scope, flags)) {
+-                        // We can't actually access these blocks by name, so pretend
+-                        // we didn't find them.
+-                        done = false;
++                case SymbolKind::StatementBlock:
++                case SymbolKind::Instance:
++                case SymbolKind::InstanceArray: {
++                    // Only a simple name used as a value can skip a shadowing label.
++                    // The first component of a hierarchical reference must still bind.
++                    if (originalSyntax && !flags.has(LookupFlags::Type) &&
++                        !(originalSyntax->parent && originalSyntax->parent->kind == SyntaxKind::DisableStatement) &&
++                        !flags.has(LookupFlags::IfacePortConn) &&
++                        scope.getCompilation().hasFlag(CompilationFlags::SnLegacy)) {
++                        if (auto wid = scope.getWildcardImportData();
++                            wid && !flags.has(LookupFlags::DisallowWildcardImport)) {
++                            for (auto imp : wid->wildcardImports) {
++                                if (location < LookupLocation::after(*imp))
++                                    break;
++                                auto pkg = imp->getPackage();
++                                auto value = pkg ? pkg->findForImport(name) : nullptr;
++                                if (value && value->isValue()) {
++                                    done = false;
++                                    break;
++                                }
++                            }
++                        }
++                        for (auto p = scope.asSymbol().getParentScope(); done && p;
++                             p = p->asSymbol().getParentScope()) {
++                            auto& names = p->getUnelaboratedNameMap();
++                            auto it = names.find(name);
++                            if (it == names.end())
++                                continue;
++                            auto outer = it->second;
++                            if (outer->isValue() || outer->kind == SymbolKind::ExplicitImport ||
++                                outer->kind == SymbolKind::TransparentMember)
++                                done = false;
++                            break;
++                        }
+                     }
+-                    else {
++                    if (isBadGenblkAccess(*symbol, scope, flags))
++                        done = false;
++                    if (done)
+                         result.found = symbol;
+-                    }
+                     break;
++                }
+                 default:
+                     result.found = symbol;
+diff --git a/source/ast/symbols/InstanceSymbols.cpp b/source/ast/symbols/InstanceSymbols.cpp
+index 77f473124..b38919032 100644
+--- a/source/ast/symbols/InstanceSymbols.cpp
++++ b/source/ast/symbols/InstanceSymbols.cpp
+@@ -288,5 +288,10 @@ void resolveInstanceOverrides(const ResolvedConfig& resolvedConfig, const ASTCon
+     auto overrideNode = &rootIt->second;
+     for (size_t i = parentStack.size() - 1; i > 0; i--) {
+-        auto childIt = overrideNode->childNodes.find(parentStack[i - 1]->name);
++        auto parent = parentStack[i - 1];
++        auto childIt = overrideNode->childNodes.find(parent->name);
++        if (auto block = parent->as_if<GenerateBlockSymbol>(); block && block->getArrayIndex()) {
++            if (auto index = block->getArrayIndex()->as<int32_t>())
++                childIt = overrideNode->childNodes.find(std::to_string(*index));
++        }
+         if (childIt == overrideNode->childNodes.end())
+             return;
+diff --git a/source/ast/types/AllTypes.cpp b/source/ast/types/AllTypes.cpp
+index ed6616df6..e9c51f47a 100644
+--- a/source/ast/types/AllTypes.cpp
++++ b/source/ast/types/AllTypes.cpp
+@@ -431,4 +431,8 @@ const Type& EnumType::fromSyntax(Compilation& comp, const EnumTypeSyntax& syntax
+             }
+
++            // A uniform X/Z extension on a four-state enum is not a numeric overflow.
++            if (!good && context.getCompilation().hasFlag(CompilationFlags::SnLegacy) &&
++                value[int32_t(bitWidth - 1)].isUnknown())
++                good = value.isSignExtendedFrom(bitWidth - 1);
+             if (!good) {
+                 context.addDiag(diag::EnumValueOutOfRange, previousRange) << value << *base;
+diff --git a/source/driver/Driver.cpp b/source/driver/Driver.cpp
+index 0194cd0a2..f5fe33fcf 100644
+--- a/source/driver/Driver.cpp
++++ b/source/driver/Driver.cpp
+@@ -1193,4 +1193,7 @@ void Driver::addParseOptions(Bag& bag) const {
+     loptions.languageVersion = languageVersion;
+     loptions.enableLegacyProtect = options.enableLegacyProtect == true;
++    if (auto it = options.compilationFlags.find(ast::CompilationFlags::SnLegacy);
++        it != options.compilationFlags.end())
++        loptions.allowCommentCR = it->second == true;
+     if (options.maxLexerErrors.has_value())
+         loptions.maxErrors = *options.maxLexerErrors;
+diff --git a/source/parsing/Lexer.cpp b/source/parsing/Lexer.cpp
+index a91519cb4..7f1da5ad9 100644
+--- a/source/parsing/Lexer.cpp
++++ b/source/parsing/Lexer.cpp
+@@ -46,4 +46,16 @@ Lexer::Lexer(BufferID bufferId, std::string_view source, BumpAllocator& alloc,
+     SLANG_ASSERT(count);
+     SLANG_ASSERT(sourceEnd[-1] == '\0');
++    if (this->options.allowCommentCR) {
++        // A file with more bare CRs than line feeds uses CR line endings.
++        size_t cr = 0, lf = 0;
++        for (size_t i = 0; i < source.size(); i++) {
++            if (source[i] == '\n')
++                lf++;
++            else if (source[i] == '\r' && (i + 1 == source.size() || source[i + 1] != '\n'))
++                cr++;
++        }
++        if (cr > lf)
++            this->options.allowCommentCR = false;
++    }
+
+     // detect BOMs so we can give nice errors for invalid encoding
+@@ -1318,6 +1330,13 @@ void Lexer::scanLineComment() {
+         char c = peek();
+         if (isASCII(c)) {
+-            if (isNewline(c))
+-                break;
++            if (isNewline(c)) {
++                if (!options.allowCommentCR || c != '\r' || peek(1) == '\n')
++                    break;
++                auto next = sourceBuffer + 1;
++                while (isTabOrSpace(*next))
++                    ++next;
++                if (*next && !isNewline(*next) && !(next[0] == '/' && next[1] == '/'))
++                    addDiag(diag::CommentCR, currentOffset());
++            }
+
+             sawUTF8Error = false;
+@@ -1413,4 +1432,6 @@ bool Lexer::tryApplyCommentHandler() {
+
+     auto& handler = it2->second;
++    if (suppressCommentHandlers && handler.kind != CommentHandler::TranslateOff)
++        return false;
+     switch (handler.kind) {
+         case CommentHandler::Protect:
+@@ -1422,8 +1443,10 @@ bool Lexer::tryApplyCommentHandler() {
+             }
+             return false;
+-        case CommentHandler::TranslateOff:
++        case CommentHandler::TranslateOff: {
++            auto start = sourceBuffer;
+             scanDisabledRegion(firstWord, handler.endRegion, std::nullopt,
+                                diag::UnclosedTranslateOff);
+-            return true;
++            return sourceBuffer != start;
++        }
+         case CommentHandler::LintOff:
+             sourceManager.addDiagnosticDirective(loc(), nextWord(), DiagnosticSeverity::Ignored);
+@@ -1649,4 +1672,41 @@ void Lexer::scanEncodedText(ProtectEncoding encoding, uint32_t expectedBytes, bo
+ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view secondWord,
+                                std::optional<std::string_view> thirdWord, DiagCode unclosedDiag) {
++    size_t depth = 0;
++    // In an inactive branch, only actual conditional directives affect depth.
++    // Do not diagnose malformed tokens in text which is not being compiled.
++    // A stray CR in a hidden line comment must not expose a directive.
++    // The line before the pragma tells how lines end here: a classic Mac file
++    // may still contain a line feed, for example at its very end.
++    bool crLines = false;
++    if (suppressCommentHandlers) {
++        const char* line = marker;
++        while (line > originalBegin && line[-1] != '\n' && line[-1] != '\r')
++            --line;
++        if (line > originalBegin)
++            crLines = line[-1] == '\r';
++        else {
++            const char* end = marker;
++            while (*end && *end != '\n' && *end != '\r')
++                ++end;
++            crLines = end[0] == '\r' && end[1] != '\n';
++        }
++    }
++    bool macro = false; // within the text of a `define
++    auto skipLine = [&](bool macroText) {
++        while (peek()) {
++            if (macroText && peek() == '\\' && isNewline(peek(1))) {
++                advance();
++                consume('\r');
++                consume('\n');
++            }
++            else if (peek() == '\n' || (peek() == '\r' && (macroText || crLines || peek(1) == '\n')))
++                break;
++            else
++                advance();
++        }
++    };
++    bool block = suppressCommentHandlers && marker[1] == '*';
++    if (suppressCommentHandlers && !block)
++        skipLine(false); // rest of the opening pragma
+     auto matchWord = [&](std::string_view word) {
+         while (isTabOrSpace(peek()))
+@@ -1664,5 +1724,63 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
+     while (true) {
+         char c = peek();
++        // A macro ends with its line, also inside a block comment it opened.
++        if (macro && isNewline(c))
++            macro = false;
++        if (block && c == '*' && peek(1) == '/') {
++            advance(2);
++            block = false;
++            continue;
++        }
++        if (suppressCommentHandlers && !block && c == '"') {
++            advance();
++            while (peek() && !isNewline(peek()) && !consume('"')) {
++                // A backslash also continues the string on the next line.
++                if (peek() == '\\' && peek(1)) {
++                    advance();
++                    if (peek() == '\r' && peek(1) == '\n')
++                        advance();
++                }
++                advance();
++            }
++            continue;
++        }
++        if (suppressCommentHandlers && !block && c == '\\') {
++            if (macro && isNewline(peek(1))) {
++                advance();
++                consume('\r');
++                consume('\n');
++                continue;
++            }
++            while (peek() && !isWhitespace(peek()))
++                advance();
++            continue;
++        }
++        // Leave the enclosing branch delimiter for the preprocessor.
++        if (suppressCommentHandlers && !block && c == '`') {
++            auto begin = sourceBuffer++;
++            if (consume('`') || consume('"'))
++                continue;
++            while (isAlphaNumeric(peek()) || peek() == '_' || peek() == '$')
++                advance();
++            std::string_view directive(begin, size_t(sourceBuffer - begin));
++            if (macro)
++                continue; // a directive word in macro text is text
++            if (directive == "`define")
++                macro = true;
++            else if (directive == "`ifdef" || directive == "`ifndef")
++                ++depth;
++            else if (directive == "`endif" || directive == "`else" || directive == "`elsif") {
++                if (!depth) {
++                    sourceBuffer = begin;
++                    return;
++                }
++                if (directive == "`endif")
++                    --depth;
++            }
++            continue;
++        }
+         if (c == '\0' && reallyAtEnd()) {
++            if (suppressCommentHandlers)
++                return;
+             auto& diag = addDiag(unclosedDiag, currentOffset() - lexemeLength());
+             if (unclosedDiag == diag::UnclosedTranslateOff)
+@@ -1675,6 +1793,14 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
+             const bool isBlockComment = peek() == '*';
+             advance();
++            // Inside a block comment the star of "/*/" closes the comment.
++            if (block && isBlockComment && peek() == '/') {
++                advance();
++                block = false;
++                continue;
++            }
+
+-            if (matchWord(firstWord) && matchWord(secondWord)) {
++            // Do not return a nested conditional's closing directive to
++            // the preprocessor without its opening directive.
++            if (!depth && matchWord(firstWord) && matchWord(secondWord)) {
+                 if (!thirdWord || matchWord(*thirdWord)) {
+                     // Scan the rest of the comment and then return.
+@@ -1690,4 +1816,11 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
+                 }
+             }
++            // Still recognize translate_on inside an unterminated block comment.
++            if (suppressCommentHandlers && !block) {
++                if (isBlockComment)
++                    block = true;
++                else
++                    skipLine(macro); // a comment in macro text may end with a continuation
++            }
+         }
+     }
+diff --git a/source/parsing/Parser_members.cpp b/source/parsing/Parser_members.cpp
+index 630431ebb..6ca2bd6af 100644
+--- a/source/parsing/Parser_members.cpp
++++ b/source/parsing/Parser_members.cpp
+@@ -3905,4 +3905,11 @@ ConfigDeclarationSyntax& Parser::parseConfigDeclaration(AttrList attributes) {
+                 instanceNames.push_back(
+                     &factory.configInstanceIdentifier(dot, expect(TokenKind::Identifier)));
++                // A generate iteration is a distinct scope below its array label.
++                if (peek(TokenKind::OpenBracket)) {
++                    auto open = consume();
++                    instanceNames.push_back(
++                        &factory.configInstanceIdentifier(open, expect(TokenKind::IntegerLiteral)));
++                    expect(TokenKind::CloseBracket);
++                }
+             }
+
+diff --git a/source/parsing/Preprocessor.cpp b/source/parsing/Preprocessor.cpp
+index 4c29b8947..dd919e6ab 100644
+--- a/source/parsing/Preprocessor.cpp
++++ b/source/parsing/Preprocessor.cpp
+@@ -563,4 +563,6 @@ Token Preprocessor::nextRaw() {
+
+         SLANG_ASSERT(!lexerStack.empty());
++        lexerStack.back()->setSuppressCommentHandlers(!branchStack.empty() &&
++                                                      !branchStack.back().currentActive);
+         return lexerStack.back()->lex(keywordVersionStack.back().version);
+     };
