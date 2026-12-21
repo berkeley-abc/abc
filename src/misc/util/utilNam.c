@@ -299,22 +299,18 @@ int Abc_NamStrHash( const char * pStr, const char * pLim, int nTableSize )
         7393, 7477, 7523, 7561, 7607, 7681, 7727, 7817, 7877, 7933, 
         8011, 8039, 8059, 8081, 8093, 8111, 8123, 8147
     };
-    unsigned i, uHash;
+    // FNV-1a: the former multiply/xor scheme collapses to a few buckets on
+    // long hierarchical names, because it multiplies by even factors.
+    unsigned i, uHash = 2166136261u;
     if ( pLim )
     {
-        for ( uHash = 0, i = 0; pStr+i < pLim; i++ )
-            if ( i & 1 ) 
-                uHash *= pStr[i] * s_FPrimes[i & 0x7F];
-            else
-                uHash ^= pStr[i] * s_FPrimes[i & 0x7F];
+        for ( i = 0; pStr+i < pLim; i++ )
+            uHash = (uHash ^ (unsigned char)pStr[i]) * 16777619u;
     }
     else
     {
-        for ( uHash = 0, i = 0; pStr[i]; i++ )
-            if ( i & 1 ) 
-                uHash *= pStr[i] * s_FPrimes[i & 0x7F];
-            else
-                uHash ^= pStr[i] * s_FPrimes[i & 0x7F];
+        for ( i = 0; pStr[i]; i++ )
+            uHash = (uHash ^ (unsigned char)pStr[i]) * 16777619u;
     }
     return uHash % nTableSize;
 }
