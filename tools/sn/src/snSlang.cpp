@@ -9157,6 +9157,12 @@ struct ModuleImporter
             return handle_formal_statement(statement);
         if (const auto* return_statement = statement.as_if<ReturnStatement>())
         {
+            if (!return_statement->expr && !active_return_value && !active_subroutines.empty())
+            {
+                const uint32_t one_word = 1;
+                environment.return_flag = sn_module_add_const(module, 1, false, &one_word, nullptr);
+                return true;
+            }
             if (!active_return_value || !return_statement->expr)
             {
                 std::fprintf(stderr, "sn-slang: void or out-of-function return statements are unsupported\n");
