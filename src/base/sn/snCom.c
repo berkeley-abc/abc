@@ -3071,6 +3071,14 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
         Vec_PtrPush(pGia->vNamesOut, Abc_UtilStrsav(Name));
     }
     Nf_ManSetDefaultPars(&Pars);
+    // Cut sets are addressed by 32-bit offsets; shrink the per-node cut limit on very large
+    // partitions so the cut memory (about 6 words per stored cut) stays below 2^31 words.
+    {
+        double nAnds = (double)Gia_ManAndNum(pGia);
+        int nCuts = nAnds > 0 ? (int)(1.5e9 / (6.0 * nAnds)) : Pars.nCutNum;
+        if ( nCuts < Pars.nCutNum )
+            Pars.nCutNum = nCuts < 4 ? 4 : nCuts;
+    }
     pMapped = Nf_ManPerformMapping(pGia, &Pars);
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
