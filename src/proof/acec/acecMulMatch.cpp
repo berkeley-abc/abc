@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "acecInt.h"
+#include "base/wlc/wlc.h"
 #include "misc/util/utilTruth.h"
 
 ABC_NAMESPACE_IMPL_START
@@ -4741,6 +4742,90 @@ Gia_Man_t * DeriveMultiplier( Gia_Man_t * pGia, int fSimple, int fVerbose )
     return SelectMultiplierCones(pGia,p,target,ins,enc,plans,fSimple,fVerbose);
 }
 
+// Independently synthesize one complete unsigned reference. The only input
+// from the user's circuit is the operand width. No DUT nodes are imported.
+static Gia_Man_t * MakeBlastProduct( int n, int kind, bool swap, bool simple )
+{
+    Gia_Man_t * p = Gia_ManStart( 2*n+32 );
+    char name[] = "blast_ref";
+    p->pName = Abc_UtilStrsav(name);
+    p->fGiaSimple = simple;
+    if ( !simple ) Gia_ManHashStart(p);
+    std::vector<int> ci(2*n);
+    for ( int & bit : ci ) bit = Gia_ManAppendCi(p);
+    int * a = ci.data() + (swap ? n : 0);
+    int * b = ci.data() + (swap ? 0 : n);
+    Vec_Int_t * out = Vec_IntAlloc(2*n+4);
+    // Match the unsigned cases of Wlc_NtkBitBlast. The low bit selects -a.
+    int fast = kind & 1;
+    switch ( kind / 2 )
+    {
+    case 0:
+        if ( fast )
+            Wlc_BlastMultiplier3( p, a, b, n, n, out, 0, 1, NULL, 0 );
+        else
+        {
+            Vec_Int_t * tmp = Vec_IntAlloc(2*n);
+            Wlc_BlastMultiplier( p, a, b, n, n, tmp, out, 0 );
+            Vec_IntFree(tmp);
+        }
+        break;
+    case 1: Wlc_BlastBoothYJ( p, NULL, a, b, n, n, out, 0, fast, 0 ); break;
+    case 2: Wlc_BlastBooth( p, a, b, n, n, out, 0, fast, NULL, 0 ); break;
+    case 3: Wlc_BlastWallace( p, NULL, a, b, n, n, out, 0, fast, 0 ); break;
+    }
+    Vec_IntFillExtra(out,2*n,0);
+    for ( int i = 0; i < 2*n; ++i ) Gia_ManAppendCo(p,Vec_IntEntry(out,i));
+    Vec_IntFree(out);
+    if ( !simple )
+    {
+        Gia_ManHashStop(p);
+        Gia_Man_t * q = Gia_ManCleanup(p);
+        Gia_ManStop(p);
+        p = q;
+    }
+    return p;
+}
+
+// Signature overlap only ranks independent references. Even a perfect
+// score is not a verdict. The caller must still run &cec on all outputs.
+static Gia_Man_t * BlastMatch( Gia_Man_t * dut, int n, int verbose )
+{
+    const char * kinds[] = { "plain", "a", "b", "ba", "p", "pa", "w", "wa" };
+    SignatureIndex target(dut);
+    Gia_Man_t * best = NULL;
+    double bestScore = -1.0;
+    int bestDelta = 0, bestId = -1, tested = 0;
+    // Eight generators, both operand orders, with and without structural hashing.
+    for ( int id = 0; id < 32; id++ )
+    {
+        int kind = id % 8;
+        bool swap = (id & 8) != 0, simple = (id & 16) != 0;
+        Gia_Man_t * raw = MakeBlastProduct(n,kind,swap,simple);
+        SignatureIndex cand(raw);
+        int hits = 0;
+        for ( const Sig & x : cand.All ) hits += target.Has(x);
+        // Both signature sets include the primary inputs.
+        double score = (2.0*hits) / (target.All.size()+cand.All.size());
+        int delta = std::abs(Gia_ManAndNum(raw)-Gia_ManAndNum(dut));
+        ++tested;
+        if ( score > bestScore || (score == bestScore && delta < bestDelta) )
+        {
+            if ( best ) Gia_ManStop(best);
+            best = raw;
+            bestScore = score;
+            bestDelta = delta;
+            bestId = id;
+        }
+        else Gia_ManStop(raw);
+        if ( bestScore == 1.0 && bestDelta == 0 ) break;
+    }
+    if ( verbose )
+        Abc_Print(1,"&mulmatch: blast=%s swap=%d simple=%d tested=%d score=%.9f. Run &cec for proof.\n",
+            kinds[bestId % 8],(bestId >> 3) & 1,bestId >> 4,tested,bestScore);
+    return best;
+}
+
 } // namespace
 
 /**Function*************************************************************
@@ -4754,7 +4839,7 @@ Gia_Man_t * DeriveMultiplier( Gia_Man_t * pGia, int fSimple, int fVerbose )
   A separate integer simulation screens every returned reference.]
 
 ***********************************************************************/
-Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
+static Gia_Man_t * Acec_ManMulMatchInt( Gia_Man_t * pGia, int fSimple, int fVerbose, int fBlast )
 {
     int nIns = pGia ? Gia_ManPiNum(pGia) : 0;
     if ( !nIns || (nIns & 1) || Gia_ManRegNum(pGia) || Gia_ManPoNum(pGia)!=nIns )
@@ -4762,13 +4847,23 @@ Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
         Abc_Print(-1,"&mulmatch: expected a combinational AIG with 2N inputs and 2N outputs (N >= 1).\n");
         return NULL;
     }
-    Gia_Man_t * ref = DeriveMultiplier(pGia,fSimple,fVerbose);
+    Gia_Man_t * ref = fBlast ? BlastMatch(pGia,nIns/2,fVerbose) : DeriveMultiplier(pGia,fSimple,fVerbose);
     if ( ref && !Acec_MulCheckProduct(ref,nIns/2) )
     {
         Gia_ManStop(ref);
         return NULL;
     }
     return ref;
+}
+
+Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
+{
+    return Acec_ManMulMatchInt( pGia, fSimple, fVerbose, 0 );
+}
+
+Gia_Man_t * Acec_ManMulMatchBlast( Gia_Man_t * pGia, int fVerbose )
+{
+    return Acec_ManMulMatchInt( pGia, 0, fVerbose, 1 );
 }
 
 ABC_NAMESPACE_IMPL_END

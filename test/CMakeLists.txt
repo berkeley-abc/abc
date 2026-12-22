@@ -9,6 +9,8 @@ set_tests_properties(eslim_replace PROPERTIES SKIP_RETURN_CODE 77)
 if(UNIX)
     add_test(NAME acec_output_coverage
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/acec_output_coverage.sh $<TARGET_FILE:abc>)
+    add_test(NAME mulmatch_blast
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/mulmatch_blast.sh $<TARGET_FILE:abc>)
     add_test(NAME lutresyn
         COMMAND ${CMAKE_COMMAND} -E env "ABC=$<TARGET_FILE:abc>"
             bash "${CMAKE_CURRENT_SOURCE_DIR}/lutresyn.sh")
