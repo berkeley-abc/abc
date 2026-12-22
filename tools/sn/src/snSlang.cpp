@@ -6936,6 +6936,40 @@ struct ModuleImporter
         return visit(visit, 0);
     }
 
+    // Recognizes `for (int v = expr; v <= expr; v++)`, a one-iteration idiom used to declare a
+    // variable from a non-constant expression. Returns the loop variable when the loop applies.
+    const VariableSymbol* single_pass_loop_variable(const ForLoopStatement& loop)
+    {
+        if (loop.loopVars.size() != 1 || !loop.initializers.empty() || loop.steps.size() != 1 || !loop.stopExpr)
+            return nullptr;
+        const VariableSymbol* variable = loop.loopVars[0];
+        const Expression* initializer = variable->getInitializer();
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        if (!initializer || !stop || stop->op != BinaryOperator::LessThanEqual)
+            return nullptr;
+        auto strip = [](const Expression* expression) {
+            while (const auto* conversion = expression->as_if<ConversionExpression>())
+                expression = &conversion->operand();
+            return expression;
+        };
+        const auto* left = strip(&stop->left())->as_if<NamedValueExpression>();
+        if (!left || &left->symbol != variable)
+            return nullptr;
+        const Expression* init_core = strip(initializer);
+        const Expression* stop_core = strip(&stop->right());
+        if (!init_core->syntax || !stop_core->syntax)
+            return nullptr;
+        std::string a = init_core->syntax->toString(), b = stop_core->syntax->toString();
+        auto trim = [](std::string& v) {
+            size_t first = v.find_first_not_of(" \t\r\n");
+            size_t last = v.find_last_not_of(" \t\r\n");
+            v = first == std::string::npos ? std::string() : v.substr(first, last - first + 1);
+        };
+        trim(a);
+        trim(b);
+        return !a.empty() && a == b ? variable : nullptr;
+    }
+
     bool collect_sequential_targets(const Statement& statement, std::vector<const ValueSymbol*>& targets,
                                     std::vector<SelectedValue>& selected_targets,
                                     std::unordered_set<const ValueSymbol*>& seen,
@@ -7039,6 +7073,14 @@ struct ModuleImporter
             {
                 std::fprintf(stderr, "sn-slang: procedural for-loop target discovery requires a stop condition\n");
                 return false;
+            }
+            if (const VariableSymbol* single = single_pass_loop_variable(*loop))
+            {
+                EvalContext probe_context(*body->parentInstance);
+                if (!single->getInitializer()->eval(active_constant_context ? *active_constant_context : probe_context) &&
+                    !constant_integer(*single->getInitializer()))
+                    return collect_sequential_targets(loop->body, targets, selected_targets, seen, selected_seen,
+                                                      require_nonblocking);
             }
             if (!check_loop_writes(*loop))
                 return false;
@@ -9841,6 +9883,21 @@ struct ModuleImporter
             {
                 std::fprintf(stderr, "sn-slang: procedural for loops require a stop condition\n");
                 return false;
+            }
+            if (const VariableSymbol* single = single_pass_loop_variable(*loop))
+            {
+                EvalContext probe_context(*body->parentInstance);
+                if (!single->getInitializer()->eval(active_constant_context ? *active_constant_context : probe_context) &&
+                    !constant_integer(*single->getInitializer()))
+                {
+                    active_procedural_values = &environment;
+                    sn_obj_id_t value = lower_expression(*single->getInitializer());
+                    active_procedural_values = nullptr;
+                    if (value == SN_INVALID_ID)
+                        return false;
+                    environment.values[single] = value;
+                    return lower_statement(loop->body, environment);
+                }
             }
             if (!check_loop_writes(*loop))
                 return false;
