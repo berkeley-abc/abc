@@ -43,6 +43,20 @@ ABC_NAMESPACE_IMPL_START
 namespace
 {
 
+// Width of the cell standing for a node: mapped gate area, AIG polarity
+// width, or unit width for LUT nodes.
+double Pa_NodeWidth( Abc_Ntk_t * pNtk, Abc_Obj_t * pObj )
+{
+    if ( Abc_NtkHasMapping(pNtk) )
+    {
+        Mio_Gate_t * pGate = static_cast<Mio_Gate_t *>(pObj->pData);
+        return pGate ? std::max(0.0, Mio_GateReadArea(pGate)) : 0.0;
+    }
+    if ( Abc_NtkIsStrash(pNtk) )
+        return Abc_ObjFaninC0(pObj) && Abc_ObjFaninC1(pObj) ? 2.0 : 3.0;
+    return 1.0;
+}
+
 struct Pa_Point
 {
     Abc_Obj_t * object = nullptr;
@@ -294,7 +308,7 @@ class Pa_Placement
         Pa_Point & Point = objectPoints_[pObj];
         Point.object = pObj;
         Point.movable = true;
-        Point.width = Abc_ObjFaninC0(pObj) && Abc_ObjFaninC1(pObj) ? 2.0 : 3.0;
+        Point.width = Pa_NodeWidth(pNtk_, pObj);
         Point.x = Clamp(X, 0.5 * Point.width, width_ - 0.5 * Point.width);
         Point.y = Clamp(Y, 0.5, height_ - 0.5);
         const double SqrtTwo = std::sqrt(2.0);
@@ -430,18 +444,11 @@ class Pa_Placement
         points_.swap(NewPoints);
         nodeCount_ = Abc_NtkNodeNum(pNtk);
         totalCellArea_ = 0.0;
-        bool IsMapped = Abc_NtkHasMapping(pNtk);
         for ( Pa_Point & Point : points_ )
         {
             if ( !Point.movable || Point.object == nullptr )
                 continue;
-            if ( IsMapped )
-            {
-                Mio_Gate_t * pGate = static_cast<Mio_Gate_t *>(Point.object->pData);
-                Point.width = pGate ? std::max(0.0, Mio_GateReadArea(pGate)) : 0.0;
-            }
-            else
-                Point.width = Abc_ObjFaninC0(Point.object) && Abc_ObjFaninC1(Point.object) ? 2.0 : 3.0;
+            Point.width = Pa_NodeWidth(pNtk, Point.object);
             totalCellArea_ += Point.width;
         }
         // Fillers keep their positions across the rebuild.
@@ -578,7 +585,6 @@ class Pa_Placement
 
     void InitializeCellSizes()
     {
-        bool IsMapped = Abc_NtkHasMapping(pNtk_);
         Abc_Obj_t * pObj;
         int i;
         Abc_NtkForEachNode( pNtk_, pObj, i )
@@ -586,13 +592,7 @@ class Pa_Placement
             Pa_Point & Point = points_[pObj->Id];
             Point.object = pObj;
             Point.movable = true;
-            if ( IsMapped )
-            {
-                Mio_Gate_t * pGate = static_cast<Mio_Gate_t *>(pObj->pData);
-                Point.width = pGate ? std::max(0.0, Mio_GateReadArea(pGate)) : 0.0;
-            }
-            else
-                Point.width = Abc_ObjFaninC0(pObj) && Abc_ObjFaninC1(pObj) ? 2.0 : 3.0;
+            Point.width = Pa_NodeWidth(pNtk_, pObj);
             totalCellArea_ += Point.width;
         }
     }
@@ -864,13 +864,7 @@ class Pa_Placement
     {
         Point.object = pObject;
         Point.movable = true;
-        if ( Abc_NtkHasMapping(pNtk_) )
-        {
-            Mio_Gate_t * pGate = static_cast<Mio_Gate_t *>(pObject->pData);
-            Point.width = pGate ? std::max(0.0, Mio_GateReadArea(pGate)) : 0.0;
-        }
-        else
-            Point.width = Abc_ObjFaninC0(pObject) && Abc_ObjFaninC1(pObject) ? 2.0 : 3.0;
+        Point.width = Pa_NodeWidth(pNtk_, pObject);
         const double SqrtTwo = std::sqrt(2.0);
         Point.densityHalfX = std::max(0.5 * Point.width, 0.5 * SqrtTwo * binSizeX_);
         Point.densityHalfY = std::max(0.5, 0.5 * SqrtTwo * binSizeY_);
@@ -1423,9 +1417,14 @@ Pa_PlaceState & PlaceState()
   SeeAlso     []
 
 ***********************************************************************/
+int Pa_NtkIsPlaceable( Abc_Ntk_t * pNtk )
+{
+    return pNtk && (Abc_NtkIsStrash(pNtk) || Abc_NtkHasMapping(pNtk) || Abc_NtkIsLogic(pNtk));
+}
+
 int Pa_ManPlace( Abc_Ntk_t * pNtk, double Step )
 {
-    if ( pNtk == nullptr || Abc_NtkNodeNum(pNtk) == 0 || (!Abc_NtkIsStrash(pNtk) && !Abc_NtkHasMapping(pNtk)) )
+    if ( !Pa_NtkIsPlaceable(pNtk) || Abc_NtkNodeNum(pNtk) == 0 )
         return 0;
     Pa_Parameters Pars;
     Pars.step = Step;
