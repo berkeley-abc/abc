@@ -1543,6 +1543,26 @@ struct ModuleImporter
         return translate_off_cache->contains(location);
     }
 
+    // The actual of an output argument may be narrower or wider than the formal: strip conversions from the
+    // target and convert the value to the target's width and signedness.
+    sn_obj_id_t fit_output_argument(const Expression*& lvalue, sn_obj_id_t value)
+    {
+        const Expression* target = lvalue;
+        while (const auto* conversion = target->as_if<ConversionExpression>())
+            target = &conversion->operand();
+        if (!target->type)
+            return value;
+        uint32_t target_width = width(*target->type);
+        if (target_width && target_width != sn_obj_width(module, value))
+            value = sn_module_add_operator(module, SN_CAST, target_width, sn_obj_is_signed(module, value), 1, &value,
+                                           nullptr);
+        if (target_width && target->type->isSigned() != sn_obj_is_signed(module, value))
+            value = sn_module_add_operator(module, SN_CAST, target_width, target->type->isSigned(), 1, &value,
+                                           nullptr);
+        lvalue = target;
+        return value;
+    }
+
     std::optional<SelectedValue> named_element(const Expression& expression) const
     {
         const auto* select = expression.as_if<ElementSelectExpression>();
@@ -3075,8 +3095,11 @@ struct ModuleImporter
                         const Expression* lvalue = assignment && assignment->isLValueArg()
                                                        ? &assignment->left()
                                                        : call->arguments()[i];
-                        if (!active_procedural_writes || value == function_values.values.end() ||
-                            !assign_procedural_lvalue(*lvalue, value->second, *active_procedural_writes))
+                        sn_obj_id_t output_value = value == function_values.values.end()
+                                                       ? SN_INVALID_ID
+                                                       : fit_output_argument(lvalue, value->second);
+                        if (!active_procedural_writes || output_value == SN_INVALID_ID ||
+                            !assign_procedural_lvalue(*lvalue, output_value, *active_procedural_writes))
                         {
                             std::fprintf(stderr,
                                          "sn-slang: function '%.*s' output argument has an unsupported lvalue\n",
@@ -9303,8 +9326,9 @@ struct ModuleImporter
                     const auto* assignment = call->arguments()[i]->as_if<AssignmentExpression>();
                     const Expression* lvalue = assignment && assignment->isLValueArg() ? &assignment->left()
                                                                                        : call->arguments()[i];
-                    if (value == task_values.values.end() ||
-                        !assign_procedural_lvalue(*lvalue, value->second, environment))
+                    sn_obj_id_t output_value =
+                        value == task_values.values.end() ? SN_INVALID_ID : fit_output_argument(lvalue, value->second);
+                    if (output_value == SN_INVALID_ID || !assign_procedural_lvalue(*lvalue, output_value, environment))
                     {
                         std::fprintf(stderr, "sn-slang: task '%.*s' output argument has an unsupported lvalue\n",
                                      int(name.size()), name.data());
