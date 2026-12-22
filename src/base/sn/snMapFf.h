@@ -248,9 +248,11 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 reason = "reset value is narrower than the register";
                 goto cleanup;
             }
-            if (async_set && reset != SN_INVALID_ID)
+            // Async set and async reset together map to a cell with both controls; a sync reset does not.
+            bool joint = async_set && async_reset;
+            if (async_set && reset != SN_INVALID_ID && !async_reset)
             {
-                reason = "async set with higher-priority reset requires joint control semantics";
+                reason = "async set with higher-priority synchronous reset is not supported";
                 goto cleanup;
             }
             if (async_reset && reset_value != SN_INVALID_ID &&
@@ -285,7 +287,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 uint32_t chosen = SN_LIB_NONE;
                 bool phase = false, output_phase = false;
                 double best_area = HUGE_VAL;
-                bool reset_bit = async_set || (async_reset && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
+                bool reset_bit = (async_set && !joint) || (async_reset && !joint && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
                 if (initial != SN_INVALID_ID && (mask == SN_INVALID_ID || sn_const_bit(module, mask, bit)))
                 {
                     if (!discard_init)
@@ -299,7 +301,8 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 {
                     const sn_seq_info_t* candidate = &candidates[cell];
                     if (!target_cells[cell] || !candidate->state || candidate->map_reason || candidate->latch != latch ||
-                        ((async_reset || async_set) && candidate->clear == 0 && candidate->preset == 0))
+                        ((async_reset || async_set) && candidate->clear == 0 && candidate->preset == 0) ||
+                        (joint && (candidate->clear == 0 || candidate->preset == 0)))
                         continue;
                     const sn_library_cell_t* cell_interface = &library->cells[cell];
                     double area = cell_interface->model->cells[cell_interface->local_id].area;
@@ -318,7 +321,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                     output_phase = (output & 1) != 0;
                     // Prefer clear when both controls exist; the unused
                     // control is tied inactive, making collisions unreachable.
-                    phase = async_reset || async_set ? reset_bit != (candidate->clear == 0) : output_phase;
+                    phase = joint ? output_phase : async_reset || async_set ? reset_bit != (candidate->clear == 0) : output_phase;
                 }
                 if (chosen == SN_LIB_NONE)
                 {
@@ -353,7 +356,33 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 bool invert_clock = ((candidate->clock & 1) != 0) != (!latch && (flags & SN_REG_CLOCK_NEGEDGE));
                 pins[(candidate->clock >> 1) - 1] = invert_clock ? sn_ff_invert(module, clock, inverted, object_count) : clock;
                 stats->clock_inversions += invert_clock;
-                if (async_reset || async_set)
+                if (joint)
+                {
+                    // Reset has priority over set: set only forces 1 while reset is inactive, so the two
+                    // cell controls are never active together.
+                    sn_obj_id_t reset_active = flags & SN_REG_RESET_NEGEDGE ?
+                        sn_ff_invert(module, reset, inverted, object_count) : reset;
+                    sn_obj_id_t set_active = flags & SN_REG_SET_NEGEDGE ?
+                        sn_ff_invert(module, set, inverted, object_count) : set;
+                    uint32_t zero_bit = 0;
+                    sn_obj_id_t value = reset_value == SN_INVALID_ID ?
+                        sn_module_add_const(module, 1, false, &zero_bit, NULL) : sn_ff_bit(module, reset_value, bit);
+                    sn_obj_id_t pair_one[2] = {reset_active, value};
+                    sn_obj_id_t pair_zero[2] = {reset_active, sn_ff_invert(module, value, inverted, object_count)};
+                    sn_obj_id_t set_only[2] = {set_active, sn_ff_invert(module, reset_active, inverted, object_count)};
+                    sn_obj_id_t terms[2] = {
+                        sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, pair_one, NULL),
+                        sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, set_only, NULL)};
+                    sn_obj_id_t to_one = sn_module_add_operator(module, SN_BIT_OR, 1, false, 2, terms, NULL);
+                    sn_obj_id_t to_zero = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, pair_zero, NULL);
+                    sn_obj_id_t clear_active = phase ? to_one : to_zero;
+                    sn_obj_id_t preset_active = phase ? to_zero : to_one;
+                    pins[(candidate->clear >> 1) - 1] = (candidate->clear & 1) ?
+                        sn_ff_invert(module, clear_active, inverted, object_count) : clear_active;
+                    pins[(candidate->preset >> 1) - 1] = (candidate->preset & 1) ?
+                        sn_ff_invert(module, preset_active, inverted, object_count) : preset_active;
+                }
+                else if (async_reset || async_set)
                 {
                     sn_obj_id_t control = async_reset ? reset : set;
                     bool active_low = (flags & (async_reset ? SN_REG_RESET_NEGEDGE : SN_REG_SET_NEGEDGE)) != 0;
@@ -364,7 +393,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 sn_expr_lit_t active_port = async_reset || async_set ?
                     (candidate->clear ? candidate->clear : candidate->preset) : 0;
                 sn_expr_lit_t async_ports[] = {candidate->clear, candidate->preset};
-                for (unsigned port = 0; port < 2; ++port)
+                for (unsigned port = 0; port < 2 && !joint; ++port)
                     if (async_ports[port] && async_ports[port] != active_port)
                     {
                         uint32_t inactive = async_ports[port] & 1;
