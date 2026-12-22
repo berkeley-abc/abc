@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "acecInt.h"
+#include "base/wlc/wlc.h"
 #include "misc/util/utilTruth.h"
 
 ABC_NAMESPACE_IMPL_START
@@ -4741,20 +4742,113 @@ Gia_Man_t * DeriveMultiplier( Gia_Man_t * pGia, int fSimple, int fVerbose )
     return SelectMultiplierCones(pGia,p,target,ins,enc,plans,fSimple,fVerbose);
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Builds a complete unsigned reference from the operand width.]
+
+  Description [Masahiro Fujita's selector uses the same generators as
+  %blast. No nodes from the target circuit are imported.]
+
+***********************************************************************/
+static Gia_Man_t * MakeBlastProduct( int n, int iGen, int fast, bool swap, bool simple )
+{
+    Gia_Man_t * p = Gia_ManStart( 2*n+32 );
+    char name[] = "blast_ref";
+    p->pName = Abc_UtilStrsav(name);
+    p->fGiaSimple = simple;
+    if ( !simple ) Gia_ManHashStart(p);
+    std::vector<int> ci(2*n);
+    for ( int & bit : ci ) bit = Gia_ManAppendCi(p);
+    int * a = ci.data() + (swap ? n : 0);
+    int * b = ci.data() + (swap ? 0 : n);
+    Vec_Int_t * out = Vec_IntAlloc(2*n+4);
+    Vec_Int_t tmp = {};
+    Wlc_BlastMul( p, NULL, a, b, n, n, &tmp, out, 0, iGen, fast, 0 );
+    Vec_IntErase( &tmp );
+    Vec_IntFillExtra(out,2*n,0);
+    for ( int i = 0; i < 2*n; ++i ) Gia_ManAppendCo(p,Vec_IntEntry(out,i));
+    Vec_IntFree(out);
+    if ( !simple )
+    {
+        Gia_ManHashStop(p);
+        Gia_Man_t * q = Gia_ManCleanup(p);
+        Gia_ManStop(p);
+        p = q;
+    }
+    return p;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Selects a %blast reference using signature overlap.]
+
+  Description [Contributed by Masahiro Fujita. Even a perfect match
+  requires a separate equivalence check on all outputs.]
+
+***********************************************************************/
+static Gia_Man_t * BlastMatch( Gia_Man_t * dut, int n, int verbose )
+{
+    SignatureIndex target(dut);
+    Gia_Man_t * best = NULL;
+    const char * bestName = NULL;
+    double bestScore = -1.0;
+    int bestDelta = 0, bestSwap = 0, bestSimple = 0, tested = 0;
+    auto consider = [&]( int iGen, int fast, int swap, int simple )
+    {
+        Gia_Man_t * raw = MakeBlastProduct(n,iGen,fast,swap,simple);
+        SignatureIndex cand(raw);
+        int hits = 0;
+        for ( const Sig & x : cand.All ) hits += target.Has(x);
+        // Both signature sets include the primary inputs.
+        double score = (2.0*hits) / (target.All.size()+cand.All.size());
+        int delta = std::abs(Gia_ManAndNum(raw)-Gia_ManAndNum(dut));
+        ++tested;
+        if ( score > bestScore || (score == bestScore && delta < bestDelta) )
+        {
+            if ( best ) Gia_ManStop(best);
+            best = raw;
+            bestScore = score;
+            bestDelta = delta;
+            bestName = Wlc_BlastMulName( iGen, fast );
+            bestSwap = swap;
+            bestSimple = simple;
+        }
+        else Gia_ManStop(raw);
+        return bestScore == 1.0 && bestDelta == 0;
+    };
+    // Preserve the original search order for candidates with equal scores and sizes.
+    for ( int simple : {0,1} )
+        for ( int swap : {0,1} )
+            for ( int iGen = 0; Wlc_BlastMulName(iGen, 0); ++iGen )
+                for ( int fast : {0,1} )
+                    if ( consider(iGen, fast, swap, simple) )
+                        goto done;
+done:
+    if ( verbose )
+        Abc_Print(1,"&mulmatch: blast=%s swap=%d simple=%d tested=%d score=%.9f. Run &cec for proof.\n",
+            bestName,bestSwap,bestSimple,tested,bestScore);
+    // Low overlap is only an interface hint. Always leave the verdict to CEC.
+    if ( bestScore < 0.10 )
+        Abc_Print(ABC_WARNING, "&mulmatch: low signature overlap (%.3f). Check that inputs are unsigned A then B "
+            "(%%blast -r interleaves inputs).\n", bestScore);
+    return best;
+}
+
 } // namespace
 
 /**Function*************************************************************
 
   Synopsis    [Derives and checks a full-width unsigned multiplication reference.]
 
-  Description [Arithmetic identities define the product. Internal proofs
+  Description [The %blast path selects an independent reference. In the
+  original path arithmetic identities define the product. Internal proofs
   allow target signals to replace arithmetic bits, and signed corrections
   preserve unresolved differences. All output cones can be shared when
   internally certified. Subsequent CEC checks the remaining differences.
   A separate integer simulation screens every returned reference.]
 
 ***********************************************************************/
-Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
+static Gia_Man_t * Acec_ManMulMatchInt( Gia_Man_t * pGia, int fSimple, int fVerbose, int fBlast )
 {
     int nIns = pGia ? Gia_ManPiNum(pGia) : 0;
     if ( !nIns || (nIns & 1) || Gia_ManRegNum(pGia) || Gia_ManPoNum(pGia)!=nIns )
@@ -4762,13 +4856,33 @@ Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
         Abc_Print(-1,"&mulmatch: expected a combinational AIG with 2N inputs and 2N outputs (N >= 1).\n");
         return NULL;
     }
-    Gia_Man_t * ref = DeriveMultiplier(pGia,fSimple,fVerbose);
+    Gia_Man_t * ref = fBlast ? BlastMatch(pGia,nIns/2,fVerbose) : DeriveMultiplier(pGia,fSimple,fVerbose);
     if ( ref && !Acec_MulCheckProduct(ref,nIns/2) )
     {
         Gia_ManStop(ref);
         return NULL;
     }
     return ref;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Derives a reference by reconstructing the arithmetic.]
+
+***********************************************************************/
+Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
+{
+    return Acec_ManMulMatchInt( pGia, fSimple, fVerbose, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Derives an independent product with Masahiro Fujita's %blast selector.]
+
+***********************************************************************/
+Gia_Man_t * Acec_ManMulMatchBlast( Gia_Man_t * pGia, int fVerbose )
+{
+    return Acec_ManMulMatchInt( pGia, 0, fVerbose, 1 );
 }
 
 ABC_NAMESPACE_IMPL_END
