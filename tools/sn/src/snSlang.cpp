@@ -4698,15 +4698,23 @@ struct ModuleImporter
                 selected_values.emplace(selected, value);
                 return true;
             }
+            // A combinational block that writes only some fields of the element declares a whole-element
+            // placeholder; partial drivers of the other fields coexist with it (see drivers_overlap_mask).
+            auto whole_it = selected_values.find(selected);
+            auto placeholder_it = combinational_selected_placeholders.find(selected);
+            bool placeholder_only = whole_it != selected_values.end() &&
+                                    placeholder_it != combinational_selected_placeholders.end() &&
+                                    whole_it->second == placeholder_it->second;
             if (selected_assignments.contains(selected) ||
-                (selected_values.contains(selected) && !partial_selected_drivers.contains(selected)))
+                (whole_it != selected_values.end() && !partial_selected_drivers.contains(selected) &&
+                 !placeholder_only))
             {
                 std::fprintf(stderr, "sn-slang: whole and partial array-element drivers overlap for '%.*s[%lld]'\n",
                              int(selected.symbol->name.size()), selected.symbol->name.data(),
                              static_cast<long long>(selected.index));
                 return false;
             }
-            if (partial_selected_drivers.contains(selected))
+            if (placeholder_only || partial_selected_drivers.contains(selected))
                 selected_values.erase(selected); // Invalidate an aggregate materialized from earlier partials.
             auto& drivers = partial_selected_drivers[selected];
             if (!add_partial_driver(drivers, total_width, target_offset, value_width, value))
