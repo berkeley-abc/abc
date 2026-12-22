@@ -56,6 +56,8 @@ struct Cec3_Man_t_
 {
     Gia_Man_t * pAig, * pCore;
     Cec_ParCor_t * pPars;
+    Cec_CorStats_t * pStats;
+    Cec_CorHooks_t * pHooks;
     Cbs_Man_t * pSat;
     Cec4_Sat_t * pSat4;
     int nSides;
@@ -860,6 +862,35 @@ static void Cec3_Partition( Cec3_Man_t * p )
 }
 /**Function*************************************************************
 
+  Synopsis    [Reports induction replay splits before repartitioning a class.]
+
+  Description [The old representative and every member still have live
+  signatures. A constant class uses object zero as its representative.]
+
+  SideEffects []
+
+  SeeAlso     [Cec3_Refine]
+
+***********************************************************************/
+static void Cec3_ReportSplit( Cec3_Man_t * p, int Head, int f )
+{
+    int i, Id, Last = p->nFrames;
+    word First;
+    if ( !p->pHooks || !p->pHooks->pStepSplit || p->fBase )
+        return;
+    First = Cec3_Signature( p, Head, f );
+    for ( i = 0; i < p->nSort; i++ )
+    {
+        Id = p->pSort[i].Id;
+        if ( p->pSort[i].Signature != First )
+            p->pHooks->pStepSplit( p->pHooks->pData, Head, Id, f - Last,
+                Cec3_Signature(p, Id, Last) ^ Cec3_Signature(p, Head, Last),
+                Cec3_Signature(p, Id, Last+1) ^ Cec3_Signature(p, Head, Last+1) );
+    }
+}
+
+/**Function*************************************************************
+
   Synopsis    [Splits a class whose simulation signatures differ.]
 
   Description []
@@ -881,6 +912,7 @@ static void Cec3_RefineClass( Cec3_Man_t * p, int Head, int f )
     p->nSort = 0;
     Gia_ClassForEachObj( p->pAig, Head, Id )
         Cec3_SortPush( p, Cec3_Signature( p, Id, f ), Id );
+    Cec3_ReportSplit( p, Head, f );
     Cec3_Partition( p );
 }
 /**Function*************************************************************
@@ -937,7 +969,10 @@ static void Cec3_Refine( Cec3_Man_t * p )
         Vec_IntForEachEntry( p->vConstants, Id, k )
             Cec3_SortPush( p, Cec3_Signature( p, Id, f ), Id );
         if ( p->nSort )
+        {
+            Cec3_ReportSplit( p, 0, f );
             Cec3_Partition( p );
+        }
         i = j;
     }
     Vec_IntClear( p->vChanged );
@@ -1170,6 +1205,12 @@ static void Cec3_Flush( Cec3_Man_t * p )
 {
     int Var, i;
     p->nBatches++;
+    // A partial step model need not describe a reachable state. Do not
+    // combine it with unrelated register assignments from older batches.
+    // Keep every specified bit, then enforce the producing pass's RO map.
+    if ( !p->fBase && p->pPars->fZeroFill )
+        for ( Var = 0; Var < p->nRegs; Var++ )
+            Cec3_SetInput( p, Var, p->pInputs[Var] & p->pPresence[Var] );
     Cec3_Remap( p );
     Cec3_Simulate( p );
     Vec_IntForEachEntry( p->vPresence, Var, i )
@@ -1252,6 +1293,8 @@ static void Cec3_Resimulate( Cec3_Man_t * p, Vec_Int_t * vStore )
 static void Cec3_CoreStart( Cec3_Man_t * p )
 {
     int i, f;
+    if ( p->pSat4 && p->pStats )
+        Cec4_SatCollect( p->pSat4, p->pStats );
     if ( p->pSat4 )
         Cec4_SatStop( p->pSat4 );
     p->pSat4 = NULL;
@@ -1453,6 +1496,14 @@ static Cec3_Man_t * Cec3_Start( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int fBas
 ***********************************************************************/
 static void Cec3_Stop( Cec3_Man_t * p )
 {
+    if ( p->pStats )
+    {
+        if ( p->pSat4 )
+            Cec4_SatCollect( p->pSat4, p->pStats );
+        p->pStats->nSplits = p->nSplits;
+        p->pStats->nUnknown = p->nUnknown;
+        p->pStats->nBatches = p->nBatches;
+    }
     if ( p->pSat4 )
         Cec4_SatStop( p->pSat4 );
     Vec_IntFree( p->vSides );
@@ -1957,12 +2008,21 @@ static int Cec3_Run( Cec3_Man_t * p )
                 Vec_IntWriteEntry( p->vSeen, Lit, p->SolveStamp );
                 if ( p->pSat4 && Cec4_SatProven(p->pSat4, Lit) )
                     goto proved;
+                // A stopped proof cannot certify any prefix of the classes.
+                if ( p->pHooks && p->pHooks->pQuery && !p->pHooks->pQuery(p->pHooks->pData) )
+                {
+                    p->pHooks->fStopped = 1;
+                    fOk = 0;
+                    goto finish;
+                }
                 if ( p->pSat4 && !p->pHard[Key] && (!p->pPars->nBTLimit || p->pPars->nBTLimit >= 8) &&
                      !(Vec_WrdEntry(p->vCoreSims, Abc_Lit2Var(Lit)) ^ -(word)Abc_LitIsCompl(Lit)) )
                 {
                     p->nProbe++;
                     Status = Vec_IntSize(p->vSides) ? Cbs_ManSolveNoModel( p->pSat, Gia_ObjFromLit(p->pCore, Lit) )
                                                    : Cbs_ManSolve( p->pSat, Gia_ObjFromLit(p->pCore, Lit) );
+                    if ( p->pStats )
+                        p->pStats->nSolves[Status == 1 ? 0 : Status == 0 ? 2 : 1]++;
                     nConfs = Cbs_ManReadConflictNum( p->pSat );
                     if ( Status == 1 )
                     {
@@ -2004,6 +2064,8 @@ static int Cec3_Run( Cec3_Man_t * p )
                 p->nSat++;
                 Status = p->pSat4 ? Cec4_SatSolve( p->pSat4, p->vModel, nConfs )
                                  : Cbs_ManSolve( p->pSat, Gia_ObjFromLit(p->pCore, Lit) );
+                if ( p->pStats && !p->pSat4 )
+                    p->pStats->nSolves[Status == 1 ? 0 : Status == 0 ? 2 : 1]++;
                 if ( Status == 1 )
                 {
                     fConditional = p->pSat4 && Cec4_SatConditional(p->pSat4);
@@ -2325,7 +2387,7 @@ static int Cec3_InitialRound( Cec_ManSim_t * p, Vec_Int_t * vBins )
   SeeAlso     []
 
 ***********************************************************************/
-static int Cec3_InitialClasses( Cec_ManSim_t * p, int fFast )
+static int Cec3_InitialClasses( Cec_ManSim_t * p, int fFast, Vec_Bit_t * vSelect )
 {
     extern void Cec_ManSimCreateInfo( Cec_ManSim_t *, Vec_Ptr_t *, Vec_Ptr_t * );
     Gia_Obj_t * pObj;
@@ -2343,7 +2405,7 @@ static int Cec3_InitialClasses( Cec_ManSim_t * p, int fFast )
     Gia_ManForEachObj( p->pAig, pObj, i )
     {
         p->pSimInfo[i] = i * nWords;
-        Gia_ObjSetRepr( p->pAig, i, Gia_ObjIsAnd( pObj ) ? 0 : GIA_VOID );
+        Gia_ObjSetRepr( p->pAig, i, Gia_ObjIsAnd(pObj) && (!vSelect || Vec_BitEntry(vSelect, i)) ? 0 : GIA_VOID );
     }
     // These vectors own only pointer arrays; pMems owns the values.
     // Input generation and register carry address the flat slices directly.
@@ -2361,7 +2423,7 @@ static int Cec3_InitialClasses( Cec_ManSim_t * p, int fFast )
                 p->pMems + 1 + p->pSimInfo[Gia_ObjId(p->pAig, pObj)] : NULL );
     }
     Gia_ManForEachRo( p->pAig, pObj, i )
-        if ( pObj->Value )
+        if ( pObj->Value && (!vSelect || Vec_BitEntry(vSelect, Gia_ObjId(p->pAig, pObj))) )
             Gia_ObjSetRepr( p->pAig, Gia_ObjId( p->pAig, pObj ), 0 );
     p->nWords = 1;
     for ( ;; )
@@ -2388,43 +2450,49 @@ static int Cec3_InitialClasses( Cec_ManSim_t * p, int fFast )
 
 /**Function*************************************************************
 
-  Synopsis    [Computes signal correspondence with persistent speculative reduction.]
+  Synopsis    [Proves signal correspondences before reduction and cleanup.]
 
-  Description []
+  Description [On success the input owns the surviving classes in its
+  original numbering. Optional statistics have two entries, base and
+  induction. A failed or interrupted run leaves no candidate classes.]
 
-  SideEffects []
+  SideEffects [Replaces the input's equivalence data. Uses GIA scratch.]
 
-  SeeAlso     []
+  SeeAlso     [Cec_ManLSCorrespondenceShared]
 
 ***********************************************************************/
-Gia_Man_t * Cec_ManLSCorrespondenceShared( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nSides )
+int Cec_ManCorProve( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nSides, Cec_CorStats_t * pStats, Cec_CorHooks_t * pHooks )
 {
-    extern Gia_Man_t * Gia_ManCorrReduce( Gia_Man_t * );
     Cec_ParSim_t SimPars;
     Cec_ManSim_t * pSim;
     Cec3_Man_t * p;
-    Gia_Man_t * pNew, * pTemp;
-    int fOwnFanout = pAig->vFanout == NULL, fOk, i;
+    int fOwnFanout = pAig->vFanout == NULL, fOk;
     const char * pName = nSides >= -1 ? "scorr4" : "scorr3";
-    Gia_Obj_t * pObj;
-    abctime clk = Abc_Clock();
+    Vec_Bit_t * vSelect = pHooks ? pHooks->vCandidates : NULL;
+    if ( pStats )
+        memset( pStats, 0, 2 * sizeof(Cec_CorStats_t) );
+    if ( pHooks )
+        pHooks->fStopped = 0;
+    // Vec_BitStart rounds the bit count up to a word boundary.
+    if ( vSelect && Vec_BitSize(vSelect) < Gia_ManObjNum(pAig) )
+        return 0;
     // Representatives have the lowest object ID in their class.  Putting
     // CIs first ensures a register can only map to a register or constant
     // during counterexample replay.  Reject before modifying the input.
     if ( !Gia_ManIsNormalized( pAig ) )
     {
         Abc_Print( -1, "%s: normalize the AIG (CIs first, COs last) before correspondence.\n", pName );
-        return NULL;
+        return 0;
     }
     if ( Gia_ManXorNum(pAig) || Gia_ManMuxNum(pAig) || Gia_ManBufNum(pAig) )
     {
         Abc_Print( -1, "%s: expand XORs, MUXes, and buffers into an AND/inverter graph first.\n", pName );
-        return NULL;
+        return 0;
     }
     if ( pPars->nFrames < 1 || 3 * ( (ABC_INT64_T)pPars->nFrames + 2 ) * Gia_ManObjNum( pAig ) > INT_MAX - 64 )
     {
         Abc_Print( -1, "%s: timeframe/object count exceeds indexing capacity.\n", pName );
-        return NULL;
+        return 0;
     }
     ABC_FREE( pAig->pReprs );
     ABC_FREE( pAig->pNexts );
@@ -2434,8 +2502,13 @@ Gia_Man_t * Cec_ManLSCorrespondenceShared( Gia_Man_t * pAig, Cec_ParCor_t * pPar
     SimPars.nFrames = pPars->nFrames;
     SimPars.fSeqSimulate = 1;
     pSim = Cec_ManSimStart( pAig, &SimPars );
-    if ( !Cec3_InitialClasses( pSim, nSides >= -1 ) )
+    if ( !Cec3_InitialClasses( pSim, nSides >= -1, vSelect ) )
     {
+        if ( vSelect )
+        {
+            Cec_ManSimStop( pSim );
+            return 0;
+        }
         Cec_ManSimClassesPrepare( pSim, -1 );
         Cec_ManSimClassesRefine( pSim );
     }
@@ -2443,11 +2516,15 @@ Gia_Man_t * Cec_ManLSCorrespondenceShared( Gia_Man_t * pAig, Cec_ParCor_t * pPar
     if ( fOwnFanout )
         Gia_ManStaticFanoutStart( pAig );
     p = Cec3_Start( pAig, pPars, 1, nSides );
+    p->pStats = pStats;
+    p->pHooks = pHooks;
     fOk = Cec3_Run( p );
     Cec3_Stop( p );
     if ( fOk )
     {
         p = Cec3_Start( pAig, pPars, 0, nSides );
+        p->pStats = pStats ? pStats + 1 : NULL;
+        p->pHooks = pHooks;
         fOk = Cec3_Run( p );
         Cec3_Stop( p );
     }
@@ -2459,10 +2536,34 @@ Gia_Man_t * Cec_ManLSCorrespondenceShared( Gia_Man_t * pAig, Cec_ParCor_t * pPar
     {
         ABC_FREE( pAig->pReprs );
         ABC_FREE( pAig->pNexts );
-        if ( pPars->fVerbose || !pPars->pFunc )
+        if ( (!pHooks || !pHooks->fStopped) && (pPars->fVerbose || !pPars->pFunc) )
             Abc_Print( -1, "%s: no reduction returned.\n", pName );
-        return NULL;
+        return 0;
     }
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Computes signal correspondence with persistent speculative reduction.]
+
+  Description [The scorr commands default to their original replay and cleanup.]
+
+  SideEffects []
+
+  SeeAlso     [Cec_ManCorProve]
+
+***********************************************************************/
+Gia_Man_t * Cec_ManLSCorrespondenceShared( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nSides )
+{
+    extern Gia_Man_t * Gia_ManCorrReduce( Gia_Man_t * );
+    Gia_Man_t * pNew, * pTemp;
+    Gia_Obj_t * pObj;
+    int i;
+    const char * pName = nSides >= -1 ? "scorr4" : "scorr3";
+    abctime clk = Abc_Clock();
+    if ( !Cec_ManCorProve( pAig, pPars, nSides, NULL, NULL ) )
+        return NULL;
     pTemp = Gia_ManCorrReduce( pAig );
     pTemp->nConstrs = pAig->nConstrs;
     pNew = Gia_ManSeqCleanup( pTemp );

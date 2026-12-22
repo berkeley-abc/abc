@@ -968,13 +968,10 @@ int Cec_ManLoadCounterExamples2( Vec_Ptr_t * vInfo, Vec_Int_t * vCexStore, int i
 { 
     unsigned * pInfo;
     int nBits = 32 * Vec_PtrReadWordsSimInfo(vInfo); 
-    int k, iLit, nLits, Out, iBit = 1;
+    int k, iLit, nLits, iBit = 1;
     while ( iStart < Vec_IntSize(vCexStore) )
     {
-        // skip the output number
-//        iStart++;
-        Out = Vec_IntEntry( vCexStore, iStart++ );
-//        Abc_Print( 1, "iBit = %d. Out = %d.\n", iBit, Out );
+        iStart++; // skip the output number
         // get the number of items
         nLits = Vec_IntEntry( vCexStore, iStart++ );
         if ( nLits <= 0 )
@@ -1601,7 +1598,7 @@ void Cec_ManLSCorrespondenceBmc( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nPr
     Vec_Int_t * vCexStore;
     Cec_ManSim_t * pSim;
     Gia_Man_t * pSrm;
-    int fChanges, RetValue, i;
+    int fChanges, i;
     int nBmcResimFrames = pPars->nFrames + 1 + nPrefs;
     int fBmcPersist = 0;
     // fine-grained profiling (-w only); zero-cost when fVeryVerbose is off
@@ -1768,7 +1765,7 @@ void Cec_ManLSCorrespondenceBmc( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nPr
                 // persistent simulation background over-refines classes and can
                 // significantly hurt gate QoR.  The main correspondence loop
                 // below still uses -I for its ordinary refinement batches.
-                RetValue = Cec_ManResimulateCounterExamples( pSim,
+                Cec_ManResimulateCounterExamples( pSim,
                     vCexStore, nBmcResimFrames, NULL, vOutputs,
                     pPars, 0 );
                 Prof.tSim = Abc_ClockHr() - tH;
@@ -2043,7 +2040,7 @@ int Cec_ManLSCorrespondenceClasses( Gia_Man_t * pAig, Cec_ParCor_t * pPars )
     Cec_ParSat_t ParsSat, * pParsSat = &ParsSat;
     Cec_ManSim_t * pSim;
     Gia_Man_t * pSrm;
-    int r, RetValue, nPrev[4] = {0};
+    int r, nPrev[4] = {0};
     int fCertFailed = 0;
     abctime clkTotal = Abc_Clock();
     abctime clkSat = 0, clkSim = 0, clkSrm = 0;
@@ -2410,7 +2407,7 @@ int Cec_ManLSCorrespondenceClasses( Gia_Man_t * pAig, Cec_ParCor_t * pPars )
             if ( Prof.nCexReal > 0 || !pPars->fSkipFailResim )
             {
                 tH = Abc_ClockHr();
-                RetValue = Cec_ManResimulateCounterExamples( pSim,
+                Cec_ManResimulateCounterExamples( pSim,
                     vCexStore, pPars->nFrames + 1 + nAddFrames,
                     pSeedSim, vOutputs, pPars, 1 );
                 Prof.tSim = Abc_ClockHr() - tH;

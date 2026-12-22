@@ -41,7 +41,8 @@ struct Cec4_Sat_t_
     int (*pBuild)( void *, int );
     Vec_Int_t * vHeads, * vLinks, * vSideLits, * vSideMarks, * vSideKeys;
     Vec_Int_t * vSeen, * vQueue, * vAssumps, * vRoots;
-    ABC_INT64_T nQueries, nSelected, nSearch, nConditional;
+    ABC_INT64_T nQueries, nSelected, nSearch, nConditional, nUsed;
+    word nSolves[3];
 };
 
 ////////////////////////////////////////////////////////////////////////
@@ -378,6 +379,7 @@ int Cec4_SatSolve( Cec4_Sat_t * p, Vec_Int_t * vModel, int nSpent )
         bmcg3_sat_solver_select_cones( p->pSat, Vec_IntArray(p->vRoots), Vec_IntSize(p->vRoots) );
         bmcg3_sat_solver_set_conflict_budget( p->pSat, p->nConfs ? p->nConfs - nSpent - (int)Used : 0 );
         Status = bmcg3_sat_solver_solve( p->pSat, Vec_IntArray(p->vAssumps), Vec_IntSize(p->vAssumps) );
+        p->nSolves[Status+1]++;
         if ( Status != GLUCOSE3_SAT ) break;
         {
             int * pCex = bmcg3_sat_solver_read_cex( p->pSat );
@@ -400,7 +402,10 @@ int Cec4_SatSolve( Cec4_Sat_t * p, Vec_Int_t * vModel, int nSpent )
         int * pFinal, nFinal = bmcg3_sat_solver_final( p->pSat, &pFinal );
         for ( i = 0; i < nFinal; i++ )
             if ( pFinal[i] != (Vec_IntEntry(p->vAssumps, 0) ^ 1) )
+            {
                 p->fConditional = 1;
+                p->nUsed++;
+            }
         p->nConditional += p->fConditional;
     }
     return Status == GLUCOSE3_UNSAT ? 1 : Status == GLUCOSE3_SAT ? 0 : -1;
@@ -476,6 +481,29 @@ void Cec4_SatDependencies( Cec4_Sat_t * p, Vec_Int_t * vDeps )
         if ( pFinal[i] != (Vec_IntEntry(p->vAssumps, 0) ^ 1) )
             Vec_IntPush( vDeps, pFinal[i] ^ 1 );
     Vec_IntWriteEntry( vDeps, Start, Vec_IntSize(vDeps) - Start - 1 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects hypothesis counts before retiring a core generation.]
+
+  Description [In full mode the conjunction counts as one proof assumption.
+  Selection counts its constituent hypotheses.]
+
+  SideEffects []
+
+  SeeAlso     [Cec4_SatDependencies]
+
+***********************************************************************/
+void Cec4_SatCollect( Cec4_Sat_t * p, Cec_CorStats_t * pStats )
+{
+    int i;
+    for ( i = 0; i < 3; i++ )
+        pStats->nSolves[i] += p->nSolves[i];
+    pStats->nAvailable = Abc_MaxInt( pStats->nAvailable, p->nAvailableMax );
+    pStats->nSelected += p->nSelected;
+    pStats->nUsed += p->nUsed;
+    pStats->nConditional += p->nConditional;
 }
 
 /**Function*************************************************************

@@ -418,6 +418,31 @@ extern ABC_THREAD_LOCAL ABC_INT64_T          Cec_ScorrConfLimit;  // total confl
 extern ABC_THREAD_LOCAL ABC_INT64_T          Cec_ScorrConfUsed;   // exact conflicts/backtracks consumed by that call
 extern ABC_THREAD_LOCAL int                  Cec_ScorrConfStop;   // the total conflict cap has been reached
 //=== cecCorr3.c ============================================================
+typedef struct Cec_CorStats_t_ Cec_CorStats_t;
+struct Cec_CorStats_t_
+{
+    int              nAvailable;     // peak number of indexed hypotheses
+    ABC_INT64_T      nSelected;      // hypotheses selected across all queries
+    ABC_INT64_T      nUsed;          // side assumptions in final UNSAT cores
+    ABC_INT64_T      nConditional;   // proofs using one or more assumptions
+    ABC_INT64_T      nSplits;        // representative changes
+    int              nUnknown;       // inconclusive SAT calls
+    int              nBatches;       // packed counterexample batches
+    word             nSolves[3];     // actual UNSAT, unknown and SAT calls including probes
+};
+// Optional per-call controls. Candidate bits use the original GIA IDs.
+// A step split reports the frame relative to the target (zero) and the
+// phase-normalized differences at the target and the following frame.
+typedef struct Cec_CorHooks_t_ Cec_CorHooks_t;
+struct Cec_CorHooks_t_
+{
+    Vec_Bit_t *      vCandidates;
+    void *           pData;
+    int              (*pQuery)( void * );  // return zero to cancel before a new proof request
+    void             (*pStepSplit)( void *, int Head, int Id, int Offset, word Diff, word NextDiff );
+    int              fStopped;       // output: the query callback stopped the proof
+};
+extern int                  Cec_ManCorProve( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nSides, Cec_CorStats_t * pStats, Cec_CorHooks_t * pHooks );
 extern Gia_Man_t *          Cec_ManLSCorrespondenceShared( Gia_Man_t * pAig, Cec_ParCor_t * pPars, int nSides );
 //=== cecCorr4.c ============================================================
 // The scorr4 backend shares the persistent unroller and refinement engine.
@@ -434,6 +459,7 @@ extern int                  Cec4_SatConditional( Cec4_Sat_t * p );
 extern void                 Cec4_SatDependencies( Cec4_Sat_t * p, Vec_Int_t * vDeps );
 extern int                  Cec4_Check( Gia_Man_t * pAig, Cec_ParCor_t * pPars );
 extern void                 Cec4_SatPrint( Cec4_Sat_t * p );
+extern void                 Cec4_SatCollect( Cec4_Sat_t * p, Cec_CorStats_t * pStats );
 /*=== cecCorrCert.c =========================================================*/
 extern int                  Cec_ManCorrKissatCertify( Gia_Man_t * pSrm, Vec_Int_t * vOutputs, Vec_Int_t ** pvCexStore, Vec_Str_t ** pvStatus, int * piOut, int fVerbose );
 /*=== cecCorrIncr.c ============================================================*/

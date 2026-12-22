@@ -403,7 +403,7 @@ static Gia_Man_t * CecZ_ManStartNew( Gia_Man_t * pAig, int Capacity, Vec_Int_t *
     Gia_Man_t * pNew = Gia_ManStart( Capacity );
     pNew->pName = Abc_UtilStrsav( pAig->pName );
     pNew->pSpec = Abc_UtilStrsav( pAig->pSpec );
-    if ( pAig->pMuxes )
+    if ( pAig->pMuxes || Gia_ManXorNum(pAig) )
         pNew->pMuxes = ABC_CALLOC( unsigned, pNew->nObjsAlloc );
     Gia_ManFillValue( pAig );
     Gia_ManConst0(pAig)->Value = 0;
@@ -1143,6 +1143,9 @@ static int CecZ_ManGeneratePatterns_rec( CecZ_Gen_t * pCtx, Gia_Obj_t * pObj, in
     // Reuse this frame when only one child remains to be justified.
 again:
     assert( !pObj->fMark0 && !pObj->fMark1 );
+    // Simple GIAs can have explicit constant fanins before strashing.
+    if ( Gia_ObjIsConst0(pObj) )
+        return Value == 0;
     if ( Value )
         pObj->fMark1 = 1;
     else
@@ -1622,7 +1625,9 @@ static int CecZ_LocalProveInt( CecZ_Man_t * p, int Id0, int Id1, int Phase, int 
     Lits[0] = Abc_Var2Lit( Var0, 1 );
     Lits[1] = Abc_Var2Lit( Var1, Phase );
     sat_solver_set_conflict_budget( p->pLocal, Limit ? Abc_MinInt(100, Limit) : 100 );
-    Status = sat_solver_solve( p->pLocal, Lits, 2 );
+    // Assuming the pinned constant again would add an empty decision
+    // level and overrun Glucose3's level array on a two-variable cone.
+    Status = sat_solver_solve( p->pLocal, Lits + !Var0, 2 - !Var0 );
     if ( Status == GLUCOSE3_UNSAT && Var0 )
     {
         Lits[0] ^= 1;
@@ -2223,7 +2228,7 @@ static Gia_Man_t * CecZ_ExportSparse( CecZ_Man_t * p )
     q = Gia_ManStart(nLive);
     q->pName = Abc_UtilStrsav(p->pAig->pName);
     q->pSpec = Abc_UtilStrsav(p->pAig->pSpec);
-    if ( p->pAig->pMuxes )
+    if ( p->pAig->pMuxes || Gia_ManXorNum(p->pAig) )
         q->pMuxes = ABC_CALLOC( unsigned, q->nObjsAlloc );
     Gia_ManConst0(g)->Value = 0;
     Gia_ManForEachCi(g, pObj, i)
@@ -2544,6 +2549,8 @@ finalize:
     {
         // Early miter exits must preserve explicit XORs as well.
         *ppNew = p->pMuxes ? Gia_ManDupMarked(p) : Gia_ManDup(p);
+        if ( !(*ppNew)->pMuxes && Gia_ManXorNum(*ppNew) )
+            (*ppNew)->pMuxes = ABC_CALLOC( unsigned, (*ppNew)->nObjsAlloc );
         if ( p->pMuxes && p->pCexSeq )
             (*ppNew)->pCexSeq = Abc_CexDup( p->pCexSeq, Gia_ManRegNum(p) );
     }
