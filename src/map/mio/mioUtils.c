@@ -775,7 +775,7 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
 {
     Mio_Gate_t * pGate0;
     Mio_Cell2_t * ppCells0, * ppCells, * pCell;
-    int i, h, nHash, * pHash, nGates, iCell0 = 0, iCell = 4;
+    int i, h, nBits, nHash, * pHash, nGates, iCell0 = 0, iCell = 4;
     // create space for new cells
     nGates = Mio_LibraryReadGateNum( pLib );
     ppCells  = ABC_CALLOC( Mio_Cell2_t, nGates + 4 );
@@ -790,14 +790,14 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
     // if these are also equal, select lexicographically smaller name
     // a hash table keyed by the truth table finds the selected gate with the same functionality
     // (open addressing; stores index+1 into ppCells, 0 = empty)
-    nHash = 64;
-    while ( nHash < 2 * (nGates + 4) )
-        nHash <<= 1;
+    for ( nBits = 6; (1 << nBits) < 2 * (nGates + 4); nBits++ )
+        ;
+    nHash = 1 << nBits;
     pHash = ABC_CALLOC( int, nHash );
     for ( pCell = ppCells0; pCell < ppCells0 + iCell0; pCell++ )
     {
         // check if the gate with this functionality already exists
-        h = (int)(((pCell->uTruth * ABC_CONST(0x9E3779B97F4A7C15)) >> 32) & (word)(nHash - 1));
+        h = (int)((pCell->uTruth * ABC_CONST(0x9E3779B97F4A7C15)) >> (64 - nBits));
         while ( pHash[h] && ppCells[pHash[h]-1].uTruth != pCell->uTruth )
             h = (h + 1) & (nHash - 1);
         if ( pHash[h] )
