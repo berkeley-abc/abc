@@ -1949,6 +1949,69 @@ void Wlc_BlastWallace( Gia_Man_t * pNew, Wlc_BlastTim_t * pTim, int * pArgA, int
         Wlc_BlastTimStop( pTimLocal );
 }
 
+// Generator order also determines how &mulmatch breaks exact ties.
+enum { WLC_MUL_PLAIN, WLC_MUL_BOOTH, WLC_MUL_BOOTH_OLD, WLC_MUL_WALLACE };
+typedef struct Wlc_MulGen_t_ Wlc_MulGen_t;
+struct Wlc_MulGen_t_
+{
+    const char * pName[2];  // regular and fast adder
+    void (*pTimed)( Gia_Man_t *, Wlc_BlastTim_t *, int *, int *, int, int, Vec_Int_t *, int, int, int );
+    void (*pMatrix)( Gia_Man_t *, int *, int *, int, int, Vec_Int_t *, int, int, Vec_Wec_t **, int );
+};
+static const Wlc_MulGen_t s_MulGens[] =
+{
+    { { "plain", "a"  }, NULL,             Wlc_BlastMultiplier3 },
+    { { "b",     "ba" }, Wlc_BlastBoothYJ, NULL                 },
+    { { "p",     "pa" }, NULL,             Wlc_BlastBooth       },
+    { { "w",     "wa" }, Wlc_BlastWallace, NULL                 }
+};
+
+/**Function*************************************************************
+
+  Synopsis    [Returns the %blast option name, or NULL after the last generator.]
+
+  Description [Masahiro Fujita's &mulmatch selector enumerates these
+  generators in both adder modes.]
+
+***********************************************************************/
+const char * Wlc_BlastMulName( int iGen, int fCla )
+{
+    if ( iGen < 0 || iGen >= (int)(sizeof(s_MulGens) / sizeof(s_MulGens[0])) )
+        return NULL;
+    return s_MulGens[iGen].pName[fCla != 0];
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds a multiplier for %blast or &mulmatch.]
+
+  Description [The plain array uses operands extended to the larger width.
+  Other generators use the original widths. Bit-blasting can share a
+  timing memo across multipliers. A standalone reference uses a local memo.]
+
+***********************************************************************/
+void Wlc_BlastMul( Gia_Man_t * pNew, Wlc_BlastTim_t ** ppTim, int * pArgA, int * pArgB,
+                   int nArgA, int nArgB, Vec_Int_t * vTemp, Vec_Int_t * vRes,
+                   int fSigned, int iGen, int fCla, int fVerbose )
+{
+    const Wlc_MulGen_t * pGen;
+    assert( Wlc_BlastMulName(iGen, fCla) != NULL );
+    pGen = &s_MulGens[iGen];
+    if ( iGen == WLC_MUL_PLAIN && !fCla )
+    {
+        int nMax = Abc_MaxInt( nArgA, nArgB );
+        Wlc_BlastMultiplier( pNew, pArgA, pArgB, nMax, nMax, vTemp, vRes, fSigned );
+    }
+    else if ( pGen->pTimed )
+    {
+        if ( ppTim && !*ppTim )
+            *ppTim = Wlc_BlastTimStart();
+        pGen->pTimed( pNew, ppTim ? *ppTim : NULL, pArgA, pArgB, nArgA, nArgB, vRes, fSigned, fCla, fVerbose );
+    }
+    else
+        pGen->pMatrix( pNew, pArgA, pArgB, nArgA, nArgB, vRes, fSigned, fCla, NULL, fVerbose );
+}
+
 void Wlc_NtkDumpMulties( Wlc_Ntk_t * p, Gia_Man_t * pNew )
 {
     Wlc_Obj_t * pObj; int i;
@@ -2659,25 +2722,10 @@ Gia_Man_t * Wlc_NtkBitBlast( Wlc_Ntk_t * p, Wlc_BstPar_t * pParIn )
                     ABC_SWAP( int *, pArg0, pArg1 );
                     ABC_SWAP( int, nRange0, nRange1 );
                 }
-                if ( pPar->fBooth )
-                {
-                    if ( pTim == NULL )
-                        pTim = Wlc_BlastTimStart();
-                    Wlc_BlastBoothYJ( pNew, pTim, pArg0, pArg1, nRange0, nRange1, vRes, fSigned, pPar->fCla, pParIn->fVerbose );
-                }
-                else if ( pPar->fBoothOld )
-                    Wlc_BlastBooth( pNew, pArg0, pArg1, nRange0, nRange1, vRes, fSigned, pPar->fCla, NULL, pParIn->fVerbose );
-                else if ( pPar->fWallace )
-                {
-                    if ( pTim == NULL )
-                        pTim = Wlc_BlastTimStart();
-                    Wlc_BlastWallace( pNew, pTim, pArg0, pArg1, nRange0, nRange1, vRes, fSigned, pPar->fCla, pParIn->fVerbose );
-                }
-                else if ( pPar->fCla )
-                    Wlc_BlastMultiplier3( pNew, pArg0, pArg1, nRange0, nRange1, vRes, Wlc_ObjIsSignedFanin01(p, pObj), pPar->fCla, NULL, pParIn->fVerbose );
-                else
-                    Wlc_BlastMultiplier( pNew, pArg0, pArg1, nRangeMax, nRangeMax, vTemp2, vRes, fSigned );
-                    //Wlc_BlastMultiplierC( pNew, pArg0, pArg1, nRangeMax, nRangeMax, vTemp2, vRes, fSigned );
+                int iGen = pPar->fBooth ? WLC_MUL_BOOTH : pPar->fBoothOld ? WLC_MUL_BOOTH_OLD :
+                           pPar->fWallace ? WLC_MUL_WALLACE : WLC_MUL_PLAIN;
+                Wlc_BlastMul( pNew, &pTim, pArg0, pArg1, nRange0, nRange1, vTemp2, vRes,
+                              fSigned, iGen, pPar->fCla, pPar->fVerbose );
                 if ( nRange > Vec_IntSize(vRes) )
                     Vec_IntFillExtra( vRes, nRange, fSigned ? Vec_IntEntryLast(vRes) : 0 );
                 else

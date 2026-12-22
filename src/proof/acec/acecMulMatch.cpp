@@ -4742,9 +4742,15 @@ Gia_Man_t * DeriveMultiplier( Gia_Man_t * pGia, int fSimple, int fVerbose )
     return SelectMultiplierCones(pGia,p,target,ins,enc,plans,fSimple,fVerbose);
 }
 
-// Independently synthesize one complete unsigned reference. The only input
-// from the user's circuit is the operand width. No DUT nodes are imported.
-static Gia_Man_t * MakeBlastProduct( int n, int kind, bool swap, bool simple )
+/**Function*************************************************************
+
+  Synopsis    [Builds a complete unsigned reference from the operand width.]
+
+  Description [Masahiro Fujita's selector uses the same generators as
+  %blast. No nodes from the target circuit are imported.]
+
+***********************************************************************/
+static Gia_Man_t * MakeBlastProduct( int n, int iGen, int fast, bool swap, bool simple )
 {
     Gia_Man_t * p = Gia_ManStart( 2*n+32 );
     char name[] = "blast_ref";
@@ -4756,24 +4762,9 @@ static Gia_Man_t * MakeBlastProduct( int n, int kind, bool swap, bool simple )
     int * a = ci.data() + (swap ? n : 0);
     int * b = ci.data() + (swap ? 0 : n);
     Vec_Int_t * out = Vec_IntAlloc(2*n+4);
-    // Match the unsigned cases of Wlc_NtkBitBlast. The low bit selects -a.
-    int fast = kind & 1;
-    switch ( kind / 2 )
-    {
-    case 0:
-        if ( fast )
-            Wlc_BlastMultiplier3( p, a, b, n, n, out, 0, 1, NULL, 0 );
-        else
-        {
-            Vec_Int_t * tmp = Vec_IntAlloc(2*n);
-            Wlc_BlastMultiplier( p, a, b, n, n, tmp, out, 0 );
-            Vec_IntFree(tmp);
-        }
-        break;
-    case 1: Wlc_BlastBoothYJ( p, NULL, a, b, n, n, out, 0, fast, 0 ); break;
-    case 2: Wlc_BlastBooth( p, a, b, n, n, out, 0, fast, NULL, 0 ); break;
-    case 3: Wlc_BlastWallace( p, NULL, a, b, n, n, out, 0, fast, 0 ); break;
-    }
+    Vec_Int_t tmp = {};
+    Wlc_BlastMul( p, NULL, a, b, n, n, &tmp, out, 0, iGen, fast, 0 );
+    Vec_IntErase( &tmp );
     Vec_IntFillExtra(out,2*n,0);
     for ( int i = 0; i < 2*n; ++i ) Gia_ManAppendCo(p,Vec_IntEntry(out,i));
     Vec_IntFree(out);
@@ -4787,21 +4778,24 @@ static Gia_Man_t * MakeBlastProduct( int n, int kind, bool swap, bool simple )
     return p;
 }
 
-// Signature overlap only ranks independent references. Even a perfect
-// score is not a verdict. The caller must still run &cec on all outputs.
+/**Function*************************************************************
+
+  Synopsis    [Selects a %blast reference using signature overlap.]
+
+  Description [Contributed by Masahiro Fujita. Even a perfect match
+  requires a separate equivalence check on all outputs.]
+
+***********************************************************************/
 static Gia_Man_t * BlastMatch( Gia_Man_t * dut, int n, int verbose )
 {
-    const char * kinds[] = { "plain", "a", "b", "ba", "p", "pa", "w", "wa" };
     SignatureIndex target(dut);
     Gia_Man_t * best = NULL;
+    const char * bestName = NULL;
     double bestScore = -1.0;
-    int bestDelta = 0, bestId = -1, tested = 0;
-    // Eight generators, both operand orders, with and without structural hashing.
-    for ( int id = 0; id < 32; id++ )
+    int bestDelta = 0, bestSwap = 0, bestSimple = 0, tested = 0;
+    auto consider = [&]( int iGen, int fast, int swap, int simple )
     {
-        int kind = id % 8;
-        bool swap = (id & 8) != 0, simple = (id & 16) != 0;
-        Gia_Man_t * raw = MakeBlastProduct(n,kind,swap,simple);
+        Gia_Man_t * raw = MakeBlastProduct(n,iGen,fast,swap,simple);
         SignatureIndex cand(raw);
         int hits = 0;
         for ( const Sig & x : cand.All ) hits += target.Has(x);
@@ -4815,14 +4809,28 @@ static Gia_Man_t * BlastMatch( Gia_Man_t * dut, int n, int verbose )
             best = raw;
             bestScore = score;
             bestDelta = delta;
-            bestId = id;
+            bestName = Wlc_BlastMulName( iGen, fast );
+            bestSwap = swap;
+            bestSimple = simple;
         }
         else Gia_ManStop(raw);
-        if ( bestScore == 1.0 && bestDelta == 0 ) break;
-    }
+        return bestScore == 1.0 && bestDelta == 0;
+    };
+    // Preserve the original search order for candidates with equal scores and sizes.
+    for ( int simple : {0,1} )
+        for ( int swap : {0,1} )
+            for ( int iGen = 0; Wlc_BlastMulName(iGen, 0); ++iGen )
+                for ( int fast : {0,1} )
+                    if ( consider(iGen, fast, swap, simple) )
+                        goto done;
+done:
     if ( verbose )
         Abc_Print(1,"&mulmatch: blast=%s swap=%d simple=%d tested=%d score=%.9f. Run &cec for proof.\n",
-            kinds[bestId % 8],(bestId >> 3) & 1,bestId >> 4,tested,bestScore);
+            bestName,bestSwap,bestSimple,tested,bestScore);
+    // Low overlap is only an interface hint. Always leave the verdict to CEC.
+    if ( bestScore < 0.10 )
+        Abc_Print(ABC_WARNING, "&mulmatch: low signature overlap (%.3f). Check that inputs are unsigned A then B "
+            "(%%blast -r interleaves inputs).\n", bestScore);
     return best;
 }
 
@@ -4832,7 +4840,8 @@ static Gia_Man_t * BlastMatch( Gia_Man_t * dut, int n, int verbose )
 
   Synopsis    [Derives and checks a full-width unsigned multiplication reference.]
 
-  Description [Arithmetic identities define the product. Internal proofs
+  Description [The %blast path selects an independent reference. In the
+  original path arithmetic identities define the product. Internal proofs
   allow target signals to replace arithmetic bits, and signed corrections
   preserve unresolved differences. All output cones can be shared when
   internally certified. Subsequent CEC checks the remaining differences.
@@ -4856,11 +4865,21 @@ static Gia_Man_t * Acec_ManMulMatchInt( Gia_Man_t * pGia, int fSimple, int fVerb
     return ref;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Derives a reference by reconstructing the arithmetic.]
+
+***********************************************************************/
 Gia_Man_t * Acec_ManMulMatch( Gia_Man_t * pGia, int fSimple, int fVerbose )
 {
     return Acec_ManMulMatchInt( pGia, fSimple, fVerbose, 0 );
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Derives an independent product with Masahiro Fujita's %blast selector.]
+
+***********************************************************************/
 Gia_Man_t * Acec_ManMulMatchBlast( Gia_Man_t * pGia, int fVerbose )
 {
     return Acec_ManMulMatchInt( pGia, 0, fVerbose, 1 );

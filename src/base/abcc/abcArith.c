@@ -1414,7 +1414,8 @@ usage:
 
   Synopsis    [Derives a multiplication reference from the current AIG.]
 
-  Description []
+  Description [Masahiro Fujita's %blast selector derives an independent
+  reference. Use &cec for the final comparison.]
 
   SideEffects [Replaces the current GIA on success.]
 
@@ -1426,37 +1427,47 @@ static int Abc_CommandAbc9MulMatch( Abc_Frame_t * pAbc, int argc, char ** argv )
     Gia_Man_t * pRef;
     int c, fBlast = 0, fSimple = 0, fVerbose = 0;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "Bsvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "bsvh")) != EOF )
     {
-        if ( c == 'B' ) fBlast ^= 1;
+        if ( c == 'b' ) fBlast ^= 1;
         else if ( c == 's' ) fSimple ^= 1;
         else if ( c == 'v' ) fVerbose ^= 1;
         else goto usage;
     }
-    if ( globalUtilOptind != argc || (fBlast && fSimple) ) goto usage;
+    if ( globalUtilOptind != argc ) goto usage;
+    if ( fBlast && fSimple )
+    {
+        Abc_Print(-1, "&mulmatch: -b and -s select different references and cannot be combined.\n");
+        goto usage;
+    }
     if ( !pAbc->pGia ) { Abc_Print(-1, "&mulmatch: there is no current AIG.\n"); return 1; }
-    pRef = fBlast ? Acec_ManMulMatchBlast( pAbc->pGia, fVerbose ) : Acec_ManMulMatch( pAbc->pGia, fSimple, fVerbose );
+    pRef = fBlast ? Acec_ManMulMatchBlast( pAbc->pGia, fVerbose )
+                  : Acec_ManMulMatch( pAbc->pGia, fSimple, fVerbose );
     if ( !pRef ) return 1;
     Abc_FrameUpdateGia( pAbc, pRef );
     return 0;
 usage:
-    Abc_Print(-2, "usage: &mulmatch [-B | -s] [-vh]\n");
+    Abc_Print(-2, "usage: &mulmatch [-bsvh]\n");
     Abc_Print(-2, "\t     derives an unsigned N-by-N multiplication reference\n");
     Abc_Print(-2, "\t     inputs are A then B, each LSB first; the 2N outputs are LSB first\n");
-    Abc_Print(-2, "\t-B : select among %%blast multiplier references (incompatible with -s)\n");
-    Abc_Print(-2, "\t     use &cec to check the selected reference against the design\n");
+    Abc_Print(-2, "\t     replaces the current AIG with the reference. Use &cec for proof.\n");
+    Abc_Print(-2, "\t     check signedness and bit order before interpreting a mismatch (%%blast -r interleaves inputs)\n");
+    Abc_Print(-2, "\t-b : toggle selecting a %%blast reference (excludes -s) [default = %s]\n", fBlast ? "yes" : "no");
     Abc_Print(-2, "\t-s : toggle preferring a simpler arithmetic tree [default = %s]\n", fSimple ? "yes" : "no");
     Abc_Print(-2, "\t-v : toggle printing matching statistics [default = %s]\n", fVerbose ? "yes" : "no");
     Abc_Print(-2, "\t-h : print the command usage\n");
     Abc_Print(-2, "\tExample: &r design.aig; &mulmatch; &cec design.aig\n");
+    Abc_Print(-2, "\tExample: &r design.aig; &mulmatch -bv; &cec -y -C 200 design.aig\n");
     Abc_Print(-2, "\n");
-    Abc_Print(-2, "\t     We thank the authors of LibSCAT for inspiring our work on\n");
-    Abc_Print(-2, "\t     formal verification of optimized multipliers.\n");
-    Abc_Print(-2, "\t     Rui Li, Masahiro Fujita, Heng Yu, Guangyao Yan, Lin Li, and Yajun Ha.\n");
-    Abc_Print(-2, "\t     \"LibSCAT: Library-Based Formal Verification of Heavily Optimized\n");
-    Abc_Print(-2, "\t     Multipliers via GNN-Guided Reference Selection\".\n");
-    Abc_Print(-2, "\t     IEEE TCAD, vol. 45, no. 8, pp. 3780-3793, August 2026.\n");
-    Abc_Print(-2, "\t     https://doi.org/10.1109/TCAD.2025.3645205\n");
+    Abc_Print(-2, "\tThis command is developed in collaboration of Masahiro Fujita (Universite of Tokyo)\n");
+    Abc_Print(-2, "\n");
+    Abc_Print(-2, "\tWe thank the authors of LibSCAT for inspiring our work on\n");
+    Abc_Print(-2, "\tformal verification of optimized multipliers.\n");
+    Abc_Print(-2, "\tRui Li, Masahiro Fujita, Heng Yu, Guangyao Yan, Lin Li, and Yajun Ha.\n");
+    Abc_Print(-2, "\t\"LibSCAT: Library-Based Formal Verification of Heavily Optimized\n");
+    Abc_Print(-2, "\tMultipliers via GNN-Guided Reference Selection\".\n");
+    Abc_Print(-2, "\tIEEE TCAD, vol. 45, no. 8, pp. 3780-3793, August 2026.\n");
+    Abc_Print(-2, "\thttps://doi.org/10.1109/TCAD.2025.3645205\n");
     return 1;
 }
 
