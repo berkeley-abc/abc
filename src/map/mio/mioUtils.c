@@ -775,7 +775,7 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
 {
     Mio_Gate_t * pGate0;
     Mio_Cell2_t * ppCells0, * ppCells, * pCell;
-    int i, nGates, iCell0 = 0, iCell = 4;
+    int i, h, nHash, * pHash, nGates, iCell0 = 0, iCell = 4;
     // create space for new cells
     nGates = Mio_LibraryReadGateNum( pLib );
     ppCells  = ABC_CALLOC( Mio_Cell2_t, nGates + 4 );
@@ -788,23 +788,31 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
     // for each functionality, select gate with the smallest area
     // if equal areas, select gate with smaller average pin delay
     // if these are also equal, select lexicographically smaller name
+    // a hash table keyed by the truth table finds the selected gate with the same functionality
+    // (open addressing; stores index+1 into ppCells, 0 = empty)
+    nHash = 64;
+    while ( nHash < 2 * (nGates + 4) )
+        nHash <<= 1;
+    pHash = ABC_CALLOC( int, nHash );
     for ( pCell = ppCells0; pCell < ppCells0 + iCell0; pCell++ )
     {
         // check if the gate with this functionality already exists
-        for ( i = 0; i < iCell; i++ )
-            if ( ppCells[i].pName && ppCells[i].uTruth == pCell->uTruth )
-            {
-                if ( Mio_CompareTwo2( ppCells + i, pCell ) )
-                    ppCells[i] = *pCell;
-                break;
-            }
-        if ( i < iCell )
+        h = (int)(((pCell->uTruth * ABC_CONST(0x9E3779B97F4A7C15)) >> 32) & (word)(nHash - 1));
+        while ( pHash[h] && ppCells[pHash[h]-1].uTruth != pCell->uTruth )
+            h = (h + 1) & (nHash - 1);
+        if ( pHash[h] )
+        {
+            i = pHash[h] - 1;
+            if ( Mio_CompareTwo2( ppCells + i, pCell ) )
+                ppCells[i] = *pCell;
             continue;
+        }
         if ( pCell->uTruth == 0 || pCell->uTruth == ~(word)0 )
         {
             int Idx = (int)(pCell->uTruth == ~(word)0);
             assert( pCell->nFanins == 0 );
             ppCells[Idx] = *pCell;
+            pHash[h] = Idx + 1;
             continue;
         }
         if ( pCell->uTruth == ABC_CONST(0xAAAAAAAAAAAAAAAA) || pCell->uTruth == ~ABC_CONST(0xAAAAAAAAAAAAAAAA) )
@@ -812,10 +820,13 @@ Mio_Cell2_t * Mio_CollectRootsNew2( Mio_Library_t * pLib, int nInputs, int * pnG
             int Idx = 2 + (int)(pCell->uTruth == ~ABC_CONST(0xAAAAAAAAAAAAAAAA));
             assert( pCell->nFanins == 1 );
             ppCells[Idx] = *pCell;
+            pHash[h] = Idx + 1;
             continue;
         }
+        pHash[h] = iCell + 1;
         ppCells[iCell++] = *pCell;
     }
+    ABC_FREE( pHash );
     ABC_FREE( ppCells0 );
     if ( ppCells[0].pName == NULL )
         { printf( "Error: Cannot find constant 0 gate in the library.\n" ); return NULL; }
