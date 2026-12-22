@@ -403,3 +403,221 @@ index 4c29b8947..dd919e6ab 100644
 +                                                      !branchStack.back().currentActive);
          return lexerStack.back()->lex(keywordVersionStack.back().version);
      };
+diff --git i/external/CMakeLists.txt w/external/CMakeLists.txt
+index 3ef001930..afd91d6d9 100644
+--- i/external/CMakeLists.txt
++++ w/external/CMakeLists.txt
+@@ -8,7 +8,9 @@ execute_process(
+     bash -c
+     "git remote get-url origin | sed -E 's#(git@[^:]+:|ssh://git@[^/]+/|https://[^/]+/).*#\\1#'"
+   OUTPUT_VARIABLE GITHUB_PREFIX
+-  OUTPUT_STRIP_TRAILING_WHITESPACE)
++  OUTPUT_STRIP_TRAILING_WHITESPACE
++  ERROR_QUIET
++  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+ message(STATUS "Git remote URL: ${GITHUB_PREFIX}")
+ 
+ # --- fmt lib ---
+diff --git i/include/slang/ast/Bitstream.h w/include/slang/ast/Bitstream.h
+index d0cbd79cc..d181eac74 100644
+--- i/include/slang/ast/Bitstream.h
++++ w/include/slang/ast/Bitstream.h
+@@ -45,7 +45,8 @@ public:
+                             SourceRange assignmentRange, const ASTContext& context);
+ 
+     /// Compile-time check that bit-streaming cast on a streaming operator is valid.
+-    static bool isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg);
++    static bool isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg,
++                                bool allowNarrowStream = false);
+ 
+     /// Checks that the given type is accessible for bit-stream casting from the provided
+     /// scope. This is always true unless the type is a class type with private or protected
+diff --git i/include/slang/ast/Compilation.h w/include/slang/ast/Compilation.h
+index 91c407618..30c49195b 100644
+--- i/include/slang/ast/Compilation.h
++++ w/include/slang/ast/Compilation.h
+@@ -499,6 +499,10 @@ public:
+     /// Gets the package with the give name, or nullptr if there is no such package.
+     const PackageSymbol* getPackage(std::string_view name) const;
+ 
++    /// Gets the package with the given name, preferring one from the same source library as
++    /// the given scope when several libraries define packages of that name.
++    const PackageSymbol* getPackage(std::string_view name, const Scope& from) const;
++
+     /// Gets the built-in 'std' package.
+     const PackageSymbol& getStdPackage() const { return *stdPkg; }
+ 
+@@ -941,6 +945,7 @@ private:
+     // The name map for packages. Note that packages have their own namespace,
+     // which is why they can't share the definitions name table.
+     flat_hash_map<std::string_view, const PackageSymbol*> packageMap;
++    flat_hash_map<std::string_view, std::vector<const PackageSymbol*>> duplicatePackages;
+ 
+     // A list of known system subroutines, indexed via KnownSystemName values.
+     std::vector<std::shared_ptr<SystemSubroutine>> systemSubroutines;
+diff --git i/source/ast/Bitstream.cpp w/source/ast/Bitstream.cpp
+index 2bb86cb60..12fecc0f3 100644
+--- i/source/ast/Bitstream.cpp
++++ w/source/ast/Bitstream.cpp
+@@ -603,12 +603,17 @@ bool Bitstream::canBeSource(const Type& target, const StreamingConcatenationExpr
+     return true;
+ }
+ 
+-bool Bitstream::isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg) {
++bool Bitstream::isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg,
++                                bool allowNarrowStream) {
+     if (!type.isBitstreamType(true))
+         return false;
+ 
+-    if (type.isFixedSize() && arg.isFixedSize())
++    if (type.isFixedSize() && arg.isFixedSize()) {
++        // Legacy synthesis extension: allow a narrower stream to be cast to a wider integral type.
++        if (allowNarrowStream && type.isIntegral() && arg.getBitstreamWidth() < type.getBitstreamWidth())
++            return true;
+         return type.getBitstreamWidth() == arg.getBitstreamWidth();
++    }
+ 
+     return dynamicSizesMatch(type, arg);
+ }
+diff --git i/source/ast/Compilation.cpp w/source/ast/Compilation.cpp
+index 76c916a4d..10c1f2603 100644
+--- i/source/ast/Compilation.cpp
++++ w/source/ast/Compilation.cpp
+@@ -954,6 +954,17 @@ const PackageSymbol* Compilation::getPackage(std::string_view lookupName) const
+     return it->second;
+ }
+ 
++const PackageSymbol* Compilation::getPackage(std::string_view lookupName, const Scope& from) const {
++    if (auto dup = duplicatePackages.find(lookupName); dup != duplicatePackages.end()) {
++        auto lib = from.asSymbol().getSourceLibrary();
++        for (auto pkg : dup->second) {
++            if (pkg->getSourceLibrary() == lib)
++                return pkg;
++        }
++    }
++    return getPackage(lookupName);
++}
++
+ const PackageSymbol& Compilation::createPackage(const Scope& scope,
+                                                 const ModuleDeclarationSyntax& syntax) {
+     SLANG_ASSERT(!isFrozen());
+@@ -966,6 +977,12 @@ const PackageSymbol& Compilation::createPackage(const Scope& scope,
+                                               metadata.timeScale);
+ 
+     auto [it, inserted] = packageMap.emplace(package.name, &package);
++    if (!inserted && !package.name.empty()) {
++        auto& dups = duplicatePackages[package.name];
++        if (dups.empty())
++            dups.push_back(it->second);
++        dups.push_back(&package);
++    }
+     if (!inserted && !package.name.empty() &&
+         scope.asSymbol().kind == SymbolKind::CompilationUnit) {
+         auto& diag = scope.addDiag(diag::DuplicateDefinition, package.location);
+diff --git i/source/ast/ElabVisitors.h w/source/ast/ElabVisitors.h
+index 5f2d33a47..01be6eb9b 100644
+--- i/source/ast/ElabVisitors.h
++++ w/source/ast/ElabVisitors.h
+@@ -372,14 +372,17 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
+         if (!visitInstances || !handleDefault(symbol))
+             return;
+ 
+-        symbol.makeDefaultInstance();
++        // Legacy synthesis: an unused declaration's default-argument check (e.g. "clk=null") is irrelevant.
++        if (!symbol.getCompilation().hasFlag(CompilationFlags::SnLegacy))
++            symbol.makeDefaultInstance();
+     }
+ 
+     void handle(const PropertySymbol& symbol) {
+         if (!visitInstances || !handleDefault(symbol))
+             return;
+ 
+-        symbol.makeDefaultInstance();
++        if (!symbol.getCompilation().hasFlag(CompilationFlags::SnLegacy))
++            symbol.makeDefaultInstance();
+     }
+ 
+     void handle(const LetDeclSymbol& symbol) {
+diff --git i/source/ast/Lookup.cpp w/source/ast/Lookup.cpp
+index 5e1872837..fc3659cef 100644
+--- i/source/ast/Lookup.cpp
++++ w/source/ast/Lookup.cpp
+@@ -780,7 +780,7 @@ bool resolveColonNames(SmallVectorBase<NamePlusLoc>& nameParts, int colonParts,
+     }
+ 
+     if (lookForPackage) {
+-        symbol = context.getCompilation().getPackage(name.text);
++        symbol = context.getCompilation().getPackage(name.text, *context.scope);
+         if (!symbol) {
+             if (!context.scope->isUninstantiated()) {
+                 result.addDiag(*context.scope, diag::UnknownClassOrPackage, name.range)
+diff --git i/source/ast/expressions/ConversionExpression.cpp w/source/ast/expressions/ConversionExpression.cpp
+index 3e1f4b11a..372242bd7 100644
+--- i/source/ast/expressions/ConversionExpression.cpp
++++ w/source/ast/expressions/ConversionExpression.cpp
+@@ -334,8 +334,8 @@ Expression& ConversionExpression::fromSyntax(Compilation& comp, const CastExpres
+         }
+ 
+         if (operand->kind == ExpressionKind::Streaming) {
+-            if (!Bitstream::isBitstreamCast(*type,
+-                                            operand->as<StreamingConcatenationExpression>())) {
++            if (!Bitstream::isBitstreamCast(*type, operand->as<StreamingConcatenationExpression>(),
++                                            comp.hasFlag(CompilationFlags::SnLegacy))) {
+                 auto& diag = context.addDiag(diag::BadStreamCast, syntax.apostrophe.location());
+                 diag << *type;
+                 diag << targetExpr.sourceRange << operand->sourceRange;
+diff --git i/source/ast/symbols/MemberSymbols.cpp w/source/ast/symbols/MemberSymbols.cpp
+index 6f5730098..3a924f15d 100644
+--- i/source/ast/symbols/MemberSymbols.cpp
++++ w/source/ast/symbols/MemberSymbols.cpp
+@@ -71,7 +71,7 @@ const PackageSymbol* ExplicitImportSymbol::package() const {
+ static const PackageSymbol* findPackage(std::string_view packageName, const Scope& lookupScope,
+                                         SourceLocation errorLoc) {
+     auto& comp = lookupScope.getCompilation();
+-    auto package = comp.getPackage(packageName);
++    auto package = comp.getPackage(packageName, lookupScope);
+     if (!package) {
+         if (!packageName.empty() && !comp.hasFlag(CompilationFlags::LintMode))
+             lookupScope.addDiag(diag::UnknownPackage, errorLoc) << packageName;
+diff --git i/source/driver/SourceLoader.cpp w/source/driver/SourceLoader.cpp
+index bcb666e75..117ea1dde 100644
+--- i/source/driver/SourceLoader.cpp
++++ w/source/driver/SourceLoader.cpp
+@@ -284,8 +284,18 @@ SourceLoader::SyntaxTreeList SourceLoader::loadAndParseSources(const Bag& option
+     auto parseSeparateUnit = [&](const UnitEntry& unit, const std::vector<SourceBuffer>& buffers) {
+         auto unitOptions = optionBag;
+         auto& ppOptions = unitOptions.insertOrGet<parsing::PreprocessorOptions>();
+-        ppOptions.predefines.insert(ppOptions.predefines.end(), unit.defines.begin(),
+-                                    unit.defines.end());
++        // A unit define of the form "-NAME" undefines NAME, including defines inherited from global options.
++        for (auto& define : unit.defines) {
++            if (!define.empty() && define[0] == '-') {
++                auto name = define.substr(1);
++                std::erase_if(ppOptions.predefines, [&](const std::string& existing) {
++                    return existing == name || existing.rfind(name + "=", 0) == 0;
++                });
++                ppOptions.undefines.push_back(name);
++            }
++            else
++                ppOptions.predefines.push_back(define);
++        }
+         ppOptions.additionalIncludePaths.insert(ppOptions.additionalIncludePaths.end(),
+                                                 unit.includePaths.begin(), unit.includePaths.end());
+ 
+diff --git i/source/parsing/Preprocessor_macros.cpp w/source/parsing/Preprocessor_macros.cpp
+index f9de57855..46db95d35 100644
+--- i/source/parsing/Preprocessor_macros.cpp
++++ w/source/parsing/Preprocessor_macros.cpp
+@@ -173,6 +173,12 @@ private:
+     }
+ 
+     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
++        // Consecutive paste operators (e.g. a``b````c) are treated by other tools as a single paste.
++        if (index + 1 < inputTokens.size() && inputTokens[index + 1].kind == TokenKind::MacroPaste &&
++            index != 0 && token.trivia().empty() && inputTokens[index + 1].trivia().empty()) {
++            return false;
++        }
++
+         // Paste together previous token and next token; a macro paste on either end
+         // of the buffer or one that borders whitespace should be ignored.
+         // This isn't specified in the standard so I'm just guessing.

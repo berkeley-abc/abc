@@ -1314,6 +1314,14 @@ struct ModuleImporter
                sn_module_is_blackbox(sn_design_get_module_const(module->design, sn_inst_module_id(module, inst)));
     }
 
+    bool is_instance_output(sn_obj_id_t object) const
+    {
+        while (sn_obj_type(module, object) == SN_SLICE)
+            object = sn_obj_fanin(module, object, 0);
+        sn_obj_type_t type = sn_obj_type(module, object);
+        return type == SN_FAN || type == SN_INST;
+    }
+
     sn_obj_id_t resolve_net_driver(const ValueSymbol& symbol, sn_obj_id_t first, sn_obj_id_t second)
     {
         if (sn_obj_same_typed_value(module, first, second))
@@ -1344,7 +1352,9 @@ struct ModuleImporter
         };
         if (legacy && first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end() &&
             ((is_macro_output(first) && is_macro_output(second)) ||
-             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first))))
+             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first)) ||
+             (is_instance_output(first) && is_instance_output(second)) ||
+             (is_pad_input(first) && is_instance_output(second)) || (is_pad_input(second) && is_instance_output(first))))
         {
             // Analog or pad-like nets joined by opaque macros cannot be resolved logically.
             std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' with its first driver\n",
@@ -1543,6 +1553,26 @@ struct ModuleImporter
         return translate_off_cache->contains(location);
     }
 
+    // The actual of an output argument may be narrower or wider than the formal: strip conversions from the
+    // target and convert the value to the target's width and signedness.
+    sn_obj_id_t fit_output_argument(const Expression*& lvalue, sn_obj_id_t value)
+    {
+        const Expression* target = lvalue;
+        while (const auto* conversion = target->as_if<ConversionExpression>())
+            target = &conversion->operand();
+        if (!target->type)
+            return value;
+        uint32_t target_width = width(*target->type);
+        if (target_width && target_width != sn_obj_width(module, value))
+            value = sn_module_add_operator(module, SN_CAST, target_width, sn_obj_is_signed(module, value), 1, &value,
+                                           nullptr);
+        if (target_width && target->type->isSigned() != sn_obj_is_signed(module, value))
+            value = sn_module_add_operator(module, SN_CAST, target_width, target->type->isSigned(), 1, &value,
+                                           nullptr);
+        lvalue = target;
+        return value;
+    }
+
     std::optional<SelectedValue> named_element(const Expression& expression) const
     {
         const auto* select = expression.as_if<ElementSelectExpression>();
@@ -1557,6 +1587,14 @@ struct ModuleImporter
         };
         const ValueSymbol* value = select ? selected_base(selected_base, select->value()) : nullptr;
         if (!value)
+            return std::nullopt;
+        // Selecting from a procedural-local packed struct or union is a bit select that must stay
+        // coherent with whole-variable reads, unlike element-wise drivers of module-level variables.
+        const Type& selected_type = select->value().type->getCanonicalType();
+        if ((selected_type.isPackedUnion() || selected_type.kind == SymbolKind::PackedStructType) &&
+            value->getParentScope() &&
+            (value->getParentScope()->asSymbol().kind == SymbolKind::StatementBlock ||
+             value->getParentScope()->asSymbol().kind == SymbolKind::Subroutine))
             return std::nullopt;
         auto index = constant_integer(select->selector());
         if (!index)
@@ -2222,9 +2260,15 @@ struct ModuleImporter
             if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
                 continue;
             if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
-                uint64_t(driver_offset) < uint64_t(offset) + bits &&
-                !lower_structured_assignment(*assignment))
-                return false;
+                uint64_t(driver_offset) < uint64_t(offset) + bits)
+            {
+                // Sibling members of an unpacked structure share one root symbol, so a member read while its
+                // sibling's assignment is being lowered is not a true cycle.
+                if (lowering_structured.contains(assignment))
+                    continue;
+                if (!lower_structured_assignment(*assignment))
+                    return false;
+            }
         }
         return true;
     }
@@ -2870,8 +2914,17 @@ struct ModuleImporter
         {
             if (const Expression* connection = retained_boundary_port_connection(*hierarchical))
                 return lower_expression(*connection);
+            if (!legacy)
+            {
+                report_timing_error(expression.sourceRange.start(),
+                                    "hierarchical reference crosses a retained module boundary");
+                return SN_INVALID_ID;
+            }
+            // Legacy mode only: multi-level references would need hidden ports; tie them to zero and warn.
             report_timing_error(expression.sourceRange.start(),
-                                "hierarchical reference crosses a retained module boundary");
+                                "warning: multi-level hierarchical reference crosses a retained module boundary; tying to zero");
+            if (uint32_t bits = width(*expression.type))
+                return lower_integer(SVInt(bits, 0, expression.type->isSigned()), *expression.type);
             return SN_INVALID_ID;
         }
         EvalContext local_constant_context(*body->parentInstance);
@@ -2967,6 +3020,50 @@ struct ModuleImporter
                     sn_obj_is_signed(module, operand) == call->type->isSigned())
                     return operand;
                 return sn_module_add_operator(module, SN_CAST, bits, call->type->isSigned(), 1, &operand, nullptr);
+            }
+            if (call->isSystemCall() && call->arguments().size() == 1 &&
+                (name == "$countones" || name == "$onehot" || name == "$onehot0"))
+            {
+                sn_obj_id_t operand = lower_expression(*call->arguments()[0]);
+                uint32_t result_bits = width(*call->type);
+                uint32_t operand_bits = operand == SN_INVALID_ID ? 0 : sn_obj_width(module, operand);
+                if (!operand_bits || !result_bits)
+                    return SN_INVALID_ID;
+                // Sum the bits in a balanced adder tree wide enough for the count, then fit the result type.
+                uint32_t count_bits = 1;
+                while ((uint64_t(1) << count_bits) <= operand_bits)
+                    count_bits++;
+                std::vector<sn_obj_id_t> terms;
+                for (uint32_t bit = 0; bit < operand_bits; bit++)
+                {
+                    sn_obj_id_t slice = sn_module_add_slice(module, operand, int32_t(bit), int32_t(bit), nullptr);
+                    terms.push_back(sn_module_add_operator(module, SN_CAST, count_bits, false, 1, &slice, nullptr));
+                }
+                while (terms.size() > 1)
+                {
+                    std::vector<sn_obj_id_t> next;
+                    for (size_t i = 0; i + 1 < terms.size(); i += 2)
+                    {
+                        sn_obj_id_t fanins[2] = {terms[i], terms[i + 1]};
+                        next.push_back(sn_module_add_operator(module, SN_ADD, count_bits, false, 2, fanins, nullptr));
+                    }
+                    if (terms.size() % 2)
+                        next.push_back(terms.back());
+                    terms = std::move(next);
+                }
+                sn_obj_id_t count = terms[0];
+                if (name != "$countones")
+                {
+                    std::vector<uint32_t> one_words(sn_const_word_count(count_bits));
+                    one_words[0] = 1;
+                    sn_obj_id_t one = sn_module_add_const(module, count_bits, false, one_words.data(), nullptr);
+                    sn_obj_id_t fanins[2] = {count, one};
+                    count = sn_module_add_operator(module, name == "$onehot" ? SN_EQ : SN_LE, 1, false, 2, fanins,
+                                                   nullptr);
+                }
+                if (sn_obj_width(module, count) == result_bits && sn_obj_is_signed(module, count) == call->type->isSigned())
+                    return count;
+                return sn_module_add_operator(module, SN_CAST, result_bits, call->type->isSigned(), 1, &count, nullptr);
             }
             if (!call->isSystemCall())
             {
@@ -3075,8 +3172,11 @@ struct ModuleImporter
                         const Expression* lvalue = assignment && assignment->isLValueArg()
                                                        ? &assignment->left()
                                                        : call->arguments()[i];
-                        if (!active_procedural_writes || value == function_values.values.end() ||
-                            !assign_procedural_lvalue(*lvalue, value->second, *active_procedural_writes))
+                        sn_obj_id_t output_value = value == function_values.values.end()
+                                                       ? SN_INVALID_ID
+                                                       : fit_output_argument(lvalue, value->second);
+                        if (!active_procedural_writes || output_value == SN_INVALID_ID ||
+                            !assign_procedural_lvalue(*lvalue, output_value, *active_procedural_writes))
                         {
                             std::fprintf(stderr,
                                          "sn-slang: function '%.*s' output argument has an unsupported lvalue\n",
@@ -4698,15 +4798,23 @@ struct ModuleImporter
                 selected_values.emplace(selected, value);
                 return true;
             }
+            // A combinational block that writes only some fields of the element declares a whole-element
+            // placeholder; partial drivers of the other fields coexist with it (see drivers_overlap_mask).
+            auto whole_it = selected_values.find(selected);
+            auto placeholder_it = combinational_selected_placeholders.find(selected);
+            bool placeholder_only = whole_it != selected_values.end() &&
+                                    placeholder_it != combinational_selected_placeholders.end() &&
+                                    whole_it->second == placeholder_it->second;
             if (selected_assignments.contains(selected) ||
-                (selected_values.contains(selected) && !partial_selected_drivers.contains(selected)))
+                (whole_it != selected_values.end() && !partial_selected_drivers.contains(selected) &&
+                 !placeholder_only))
             {
                 std::fprintf(stderr, "sn-slang: whole and partial array-element drivers overlap for '%.*s[%lld]'\n",
                              int(selected.symbol->name.size()), selected.symbol->name.data(),
                              static_cast<long long>(selected.index));
                 return false;
             }
-            if (partial_selected_drivers.contains(selected))
+            if (placeholder_only || partial_selected_drivers.contains(selected))
                 selected_values.erase(selected); // Invalidate an aggregate materialized from earlier partials.
             auto& drivers = partial_selected_drivers[selected];
             if (!add_partial_driver(drivers, total_width, target_offset, value_width, value))
@@ -5631,6 +5739,233 @@ struct ModuleImporter
         return decrements ? std::optional<uint32_t>(uint32_t(*initial) + 1) : std::nullopt;
     }
 
+    // `i < N && <dynamic>` ends no later than the constant conjunct does, which bounds the iteration count.
+    // Folds a cone of constants and simple operators (up to 64 bits) to its value, so loop bounds that depend on
+    // procedural locals with known values can be resolved during unrolling.
+    std::optional<uint64_t> fold_small_constant(sn_obj_id_t object, uint32_t depth = 0) const
+    {
+        if (object == SN_INVALID_ID || depth > 64)
+            return std::nullopt;
+        uint32_t bits = sn_obj_width(module, object);
+        if (!bits || bits > 64)
+            return std::nullopt;
+        uint64_t mask = bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+        auto extend = [&](sn_obj_id_t operand, uint64_t value) -> int64_t {
+            uint32_t operand_bits = sn_obj_width(module, operand);
+            if (sn_obj_is_signed(module, operand) && operand_bits < 64 && (value >> (operand_bits - 1)) & 1)
+                value |= ~uint64_t(0) << operand_bits;
+            return int64_t(value);
+        };
+        sn_obj_type_t type = sn_obj_type(module, object);
+        if (type == SN_CONST0)
+            return 0;
+        if (type == SN_CONST1)
+            return 1;
+        if (type == SN_CONST)
+        {
+            uint64_t value = sn_const_word(module, object, 0);
+            if (bits > 32)
+                value |= uint64_t(sn_const_word(module, object, 1)) << 32;
+            return value & mask;
+        }
+        uint32_t count = sn_obj_fanin_count(module, object);
+        std::vector<sn_obj_id_t> operands;
+        std::vector<uint64_t> values;
+        for (uint32_t i = 0; i < count; i++)
+        {
+            sn_obj_id_t operand = sn_obj_fanin(module, object, i);
+            if (type == SN_MUX && i > 0)
+            {
+                // Only the selected branch needs to be constant.
+                auto select = fold_small_constant(operands[0], depth + 1);
+                if (!select)
+                    return std::nullopt;
+                sn_obj_id_t chosen = sn_obj_fanin(module, object, *select ? 1 : count - 1);
+                auto value = fold_small_constant(chosen, depth + 1);
+                if (!value)
+                    return std::nullopt;
+                return uint64_t(extend(chosen, *value)) & mask;
+            }
+            auto value = fold_small_constant(operand, depth + 1);
+            if (!value)
+                return std::nullopt;
+            operands.push_back(operand);
+            values.push_back(*value);
+        }
+        if (type == SN_MUX)
+            return std::nullopt;
+        auto signed_operand = [&](size_t i) { return extend(operands[i], values[i]); };
+        auto unsigned_cmp = [&]() {
+            return !sn_obj_is_signed(module, operands[0]) || !sn_obj_is_signed(module, operands[1]);
+        };
+        auto compare = [&](auto less) -> uint64_t {
+            return unsigned_cmp() ? less(uint64_t(signed_operand(0)) & (sn_obj_width(module, operands[0]) >= 64
+                                                                              ? ~uint64_t(0)
+                                                                              : (uint64_t(1) << sn_obj_width(module, operands[0])) - 1),
+                                         uint64_t(signed_operand(1)) & (sn_obj_width(module, operands[1]) >= 64
+                                                                              ? ~uint64_t(0)
+                                                                              : (uint64_t(1) << sn_obj_width(module, operands[1])) - 1))
+                                  : less(signed_operand(0), signed_operand(1));
+        };
+        uint64_t result = 0;
+        switch (type)
+        {
+        case SN_CAST:
+        {
+            bool sign_extend = sn_obj_is_signed(module, object) && sn_obj_is_signed(module, operands[0]);
+            result = sign_extend ? uint64_t(signed_operand(0)) : values[0];
+            break;
+        }
+        case SN_BUF:
+            if (count != 1)
+                return std::nullopt;
+            result = values[0];
+            break;
+        case SN_POS:
+            result = uint64_t(signed_operand(0));
+            break;
+        case SN_NEG:
+            result = uint64_t(-signed_operand(0));
+            break;
+        case SN_BIT_NOT:
+            result = ~values[0];
+            break;
+        case SN_LOG_NOT:
+            result = values[0] == 0;
+            break;
+        case SN_ADD:
+        case SN_SUB:
+        case SN_MUL:
+        case SN_BIT_AND:
+        case SN_BIT_OR:
+        case SN_BIT_XOR:
+        case SN_LOG_AND:
+        case SN_LOG_OR:
+        {
+            if (count < 2)
+                return std::nullopt;
+            result = type == SN_LOG_AND || type == SN_LOG_OR ? uint64_t(values[0] != 0) : uint64_t(signed_operand(0));
+            for (uint32_t i = 1; i < count; i++)
+            {
+                uint64_t rhs = type == SN_LOG_AND || type == SN_LOG_OR ? uint64_t(values[i] != 0)
+                                                                        : uint64_t(signed_operand(i));
+                switch (type)
+                {
+                case SN_ADD: result += rhs; break;
+                case SN_SUB: result -= rhs; break;
+                case SN_MUL: result *= rhs; break;
+                case SN_BIT_AND:
+                case SN_LOG_AND: result &= rhs; break;
+                case SN_BIT_OR:
+                case SN_LOG_OR: result |= rhs; break;
+                default: result ^= rhs; break;
+                }
+            }
+            break;
+        }
+        case SN_EQ:
+        case SN_NE:
+            if (count != 2)
+                return std::nullopt;
+            result = compare([](auto a, auto b) { return a == b; });
+            if (type == SN_NE)
+                result = !result;
+            break;
+        case SN_LT:
+            result = count == 2 ? compare([](auto a, auto b) { return a < b; }) : 0;
+            break;
+        case SN_LE:
+            result = count == 2 ? compare([](auto a, auto b) { return a <= b; }) : 0;
+            break;
+        case SN_GT:
+            result = count == 2 ? compare([](auto a, auto b) { return a > b; }) : 0;
+            break;
+        case SN_GE:
+            result = count == 2 ? compare([](auto a, auto b) { return a >= b; }) : 0;
+            break;
+        case SN_DIV:
+        case SN_MOD:
+        {
+            if (count != 2 || !values[1])
+                return std::nullopt;
+            if (sn_obj_is_signed(module, operands[0]) && sn_obj_is_signed(module, operands[1]))
+            {
+                int64_t a = signed_operand(0), b = signed_operand(1);
+                if (b == -1)
+                    result = type == SN_DIV ? uint64_t(-a) : 0;
+                else
+                    result = uint64_t(type == SN_DIV ? a / b : a % b);
+            }
+            else
+                result = type == SN_DIV ? values[0] / values[1] : values[0] % values[1];
+            break;
+        }
+        case SN_SHL:
+            if (count != 2 || values[1] >= 64)
+                return std::nullopt;
+            result = values[0] << values[1];
+            break;
+        case SN_SHR:
+            if (count != 2 || values[1] >= 64)
+                return std::nullopt;
+            result = values[0] >> values[1];
+            break;
+        default:
+            return std::nullopt;
+        }
+        return result & mask;
+    }
+
+    std::optional<uint32_t> conjunct_loop_limit(const ForLoopStatement& loop) const
+    {
+        if (loop.steps.size() != 1 || !loop.stopExpr)
+            return std::nullopt;
+        const ValueSymbol* loop_variable = nullptr;
+        const Expression* initializer = nullptr;
+        if (loop.loopVars.size() == 1)
+        {
+            loop_variable = loop.loopVars[0];
+            initializer = loop_variable->getInitializer();
+        }
+        else if (loop.loopVars.empty() && loop.initializers.size() == 1)
+        {
+            const auto* assignment = loop.initializers[0]->as_if<AssignmentExpression>();
+            const auto* named = assignment ? assignment->left().as_if<NamedValueExpression>() : nullptr;
+            loop_variable = named ? &named->symbol : nullptr;
+            initializer = assignment ? &assignment->right() : nullptr;
+        }
+        auto initial = initializer ? constant_integer(*initializer) : std::nullopt;
+        if (!loop_variable || !initial || *initial < 0)
+            return std::nullopt;
+        auto strip = [](const Expression* expression) {
+            while (const auto* conversion = expression->as_if<ConversionExpression>())
+                expression = &conversion->operand();
+            return expression;
+        };
+        std::optional<uint32_t> limit;
+        auto visit = [&](auto&& self, const Expression* expression) -> void {
+            const auto* binary = strip(expression)->as_if<BinaryExpression>();
+            if (!binary)
+                return;
+            if (binary->op == BinaryOperator::LogicalAnd)
+            {
+                self(self, &binary->left());
+                self(self, &binary->right());
+                return;
+            }
+            if (binary->op != BinaryOperator::LessThan && binary->op != BinaryOperator::LessThanEqual)
+                return;
+            const auto* variable = strip(&binary->left())->as_if<NamedValueExpression>();
+            auto bound = constant_integer(binary->right());
+            if (!variable || &variable->symbol != loop_variable || !bound || *bound < *initial || *bound > 1000000)
+                return;
+            uint32_t count = uint32_t(*bound - *initial) + (binary->op == BinaryOperator::LessThanEqual ? 1 : 0);
+            limit = limit ? std::min(*limit, count) : count;
+        };
+        visit(visit, loop.stopExpr);
+        return limit;
+    }
+
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -5649,10 +5984,11 @@ struct ModuleImporter
             const Type* element_type = array_type.getArrayElementType();
             ConstantRange range = array_type.getFixedRange();
             // Give fixed banks independent register drivers for their fields.
-            // Keep sparse memories so unwritten words retain their initial state.
+            // Keep sparse memories so unwritten words retain their initial state, except in legacy mode where
+            // constant-index-only banks become registers (separate per-word clocks cannot share memory ports).
             auto fixed = eligibility.fixed_words.find(symbol);
             if (element_type && !element_type->isUnpackedArray() && !memory_hints.contains(symbol) &&
-                fixed != eligibility.fixed_words.end() && fixed->second.size() == range.width() &&
+                fixed != eligibility.fixed_words.end() && (legacy || fixed->second.size() == range.width()) &&
                 !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
@@ -6607,6 +6943,17 @@ struct ModuleImporter
                 return collect_dynamic_lvalue_roots(*select->inner, targets, selected_targets, seen,
                                                     selected_seen, offset + *selected_offset,
                                                     span ? span : lvalue.width);
+            // A dynamic part select directly on a variable is lowered as a read-modify-write of the whole
+            // variable, so the whole variable is the target.
+            if (!select->element)
+                if (const auto* inner_variable = std::get_if<sn_lvalue_t::variable_t>(&select->inner->descriptor))
+                {
+                    if (is_automatic_value(*inner_variable->symbol))
+                        return true;
+                    if (seen.emplace(inner_variable->symbol).second)
+                        targets.push_back(inner_variable->symbol);
+                    return true;
+                }
             if (!select->input_type || !select->input_type->hasFixedRange())
                 return false;
             ConstantRange range = select->input_type->getFixedRange();
@@ -6816,7 +7163,7 @@ struct ModuleImporter
                 }
                 return true;
             }
-            if (seen.emplace(&element_named->symbol).second)
+            if (!is_automatic_value(element_named->symbol) && seen.emplace(&element_named->symbol).second)
                 targets.push_back(&element_named->symbol);
             return true;
         }
@@ -6936,6 +7283,40 @@ struct ModuleImporter
         return visit(visit, 0);
     }
 
+    // Recognizes `for (int v = expr; v <= expr; v++)`, a one-iteration idiom used to declare a
+    // variable from a non-constant expression. Returns the loop variable when the loop applies.
+    const VariableSymbol* single_pass_loop_variable(const ForLoopStatement& loop)
+    {
+        if (loop.loopVars.size() != 1 || !loop.initializers.empty() || loop.steps.size() != 1 || !loop.stopExpr)
+            return nullptr;
+        const VariableSymbol* variable = loop.loopVars[0];
+        const Expression* initializer = variable->getInitializer();
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        if (!initializer || !stop || stop->op != BinaryOperator::LessThanEqual)
+            return nullptr;
+        auto strip = [](const Expression* expression) {
+            while (const auto* conversion = expression->as_if<ConversionExpression>())
+                expression = &conversion->operand();
+            return expression;
+        };
+        const auto* left = strip(&stop->left())->as_if<NamedValueExpression>();
+        if (!left || &left->symbol != variable)
+            return nullptr;
+        const Expression* init_core = strip(initializer);
+        const Expression* stop_core = strip(&stop->right());
+        if (!init_core->syntax || !stop_core->syntax)
+            return nullptr;
+        std::string a = init_core->syntax->toString(), b = stop_core->syntax->toString();
+        auto trim = [](std::string& v) {
+            size_t first = v.find_first_not_of(" \t\r\n");
+            size_t last = v.find_last_not_of(" \t\r\n");
+            v = first == std::string::npos ? std::string() : v.substr(first, last - first + 1);
+        };
+        trim(a);
+        trim(b);
+        return !a.empty() && a == b ? variable : nullptr;
+    }
+
     bool collect_sequential_targets(const Statement& statement, std::vector<const ValueSymbol*>& targets,
                                     std::vector<SelectedValue>& selected_targets,
                                     std::unordered_set<const ValueSymbol*>& seen,
@@ -7040,6 +7421,14 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: procedural for-loop target discovery requires a stop condition\n");
                 return false;
             }
+            if (const VariableSymbol* single = single_pass_loop_variable(*loop))
+            {
+                EvalContext probe_context(*body->parentInstance);
+                if (!single->getInitializer()->eval(active_constant_context ? *active_constant_context : probe_context) &&
+                    !constant_integer(*single->getInitializer()))
+                    return collect_sequential_targets(loop->body, targets, selected_targets, seen, selected_seen,
+                                                      require_nonblocking);
+            }
             if (!check_loop_writes(*loop))
                 return false;
             EvalContext local_loop_context(*body->parentInstance);
@@ -7081,7 +7470,7 @@ struct ModuleImporter
             if (loop->loopVars.size() == 1 && loop->steps.size() == 1 && stop_binary &&
                 (stop_binary->op == BinaryOperator::LessThan || stop_binary->op == BinaryOperator::LessThanEqual) &&
                 loop->loopVars[0]->getInitializer() &&
-                constant_integer(*loop->loopVars[0]->getInitializer()) == 0)
+                constant_integer(*loop->loopVars[0]->getInitializer()).value_or(-1) >= 0)
             {
                 auto strip_conversions = [](const Expression* expression) {
                     while (const auto* conversion = expression->as_if<ConversionExpression>())
@@ -7128,6 +7517,8 @@ struct ModuleImporter
             }
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop).value_or(0);
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
@@ -7135,6 +7526,17 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
+                        // The bound depends on procedural locals that only the lowering pass can fold; collect the
+                        // targets of one representative iteration and leave bound checking to lowering.
+                        if (!dynamic_iteration_limit && iteration == 0)
+                        {
+                            EvalContext* previous_constant_context = active_constant_context;
+                            active_constant_context = &loop_context;
+                            bool body_ok = collect_sequential_targets(loop->body, targets, selected_targets, seen,
+                                                                      selected_seen, require_nonblocking);
+                            active_constant_context = previous_constant_context;
+                            return body_ok;
+                        }
                         std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
                         return false;
                     }
@@ -7475,6 +7877,7 @@ struct ModuleImporter
         }
         // A direct binding must never hide more specific bindings from another
         // process. Writes in the same process have already been coalesced.
+        std::vector<SelectedValue> overlapping_words;
         for (const SelectedValue& word : split_words)
         {
             SelectedValue outer{word.symbol, word.index};
@@ -7484,8 +7887,17 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s[%lld][%lld]'\n",
                              int(word.symbol->name.size()), word.symbol->name.data(),
                              static_cast<long long>(word.index), static_cast<long long>(word.bit));
-                return false;
+                if (!legacy)
+                    return false;
+                overlapping_words.push_back(word);
             }
+        }
+        // Legacy mode keeps the whole-word driver and stops treating the word as split.
+        for (const SelectedValue& word : overlapping_words)
+        {
+            std::fprintf(stderr, "sn-slang: warning: ignoring the partial drivers of '%.*s[%lld]' in favor of its whole driver\n",
+                         int(word.symbol->name.size()), word.symbol->name.data(), static_cast<long long>(word.index));
+            split_words.erase(word);
         }
 
         // A packed word can have independent writers for different slices. Complete
@@ -8292,6 +8704,12 @@ struct ModuleImporter
                 auto current = environment.values.find(variable->symbol);
                 sn_obj_id_t old_value = current == environment.values.end() ? uninitialized_or_lowered(*variable->symbol)
                                                                             : current->second;
+                if (old_value == SN_INVALID_ID && is_automatic_value(*variable->symbol))
+                {
+                    // An automatic variable has no prior value before its first partial write.
+                    std::vector<uint32_t> words(sn_const_word_count(total_width));
+                    old_value = sn_module_add_const(module, total_width, false, words.data(), nullptr);
+                }
                 if (old_value == SN_INVALID_ID || uint64_t(target_offset) + value_width > total_width)
                     return false;
                 environment.values[variable->symbol] =
@@ -8305,7 +8723,8 @@ struct ModuleImporter
             if (!element->constant_index)
                 return false;
             if (environment.values.contains(element->symbol) || sequential_registers.contains(element->symbol) ||
-                combinational_placeholders.contains(element->symbol))
+                combinational_placeholders.contains(element->symbol) ||
+                (is_automatic_value(*element->symbol) && element->symbol->getType().hasFixedRange()))
             {
                 const Type& outer_type = element->symbol->getType();
                 if (!outer_type.hasFixedRange() || *element->constant_index < INT32_MIN ||
@@ -8322,6 +8741,11 @@ struct ModuleImporter
                 auto current = environment.values.find(element->symbol);
                 sn_obj_id_t old_value = current == environment.values.end() ? lower_value(*element->symbol)
                                                                             : current->second;
+                if (old_value == SN_INVALID_ID && is_automatic_value(*element->symbol))
+                {
+                    std::vector<uint32_t> words(sn_const_word_count(total_width));
+                    old_value = sn_module_add_const(module, total_width, false, words.data(), nullptr);
+                }
                 if (old_value == SN_INVALID_ID)
                     return false;
                 environment.values[element->symbol] =
@@ -9087,6 +9511,9 @@ struct ModuleImporter
         sn_obj_id_t escape = procedural_escape(environment);
         if (escape == SN_INVALID_ID)
             return lower_statement(statement, environment);
+        // Code after an escape that is always taken is unreachable and may not even be well defined.
+        if (auto taken = fold_small_constant(escape); taken && *taken)
+            return true;
         ProceduralValues branch = environment;
         branch.return_flag = SN_INVALID_ID;
         branch.break_flag = SN_INVALID_ID;
@@ -9157,6 +9584,12 @@ struct ModuleImporter
             return handle_formal_statement(statement);
         if (const auto* return_statement = statement.as_if<ReturnStatement>())
         {
+            if (!return_statement->expr && !active_return_value && !active_subroutines.empty())
+            {
+                const uint32_t one_word = 1;
+                environment.return_flag = sn_module_add_const(module, 1, false, &one_word, nullptr);
+                return true;
+            }
             if (!active_return_value || !return_statement->expr)
             {
                 std::fprintf(stderr, "sn-slang: void or out-of-function return statements are unsupported\n");
@@ -9303,8 +9736,9 @@ struct ModuleImporter
                     const auto* assignment = call->arguments()[i]->as_if<AssignmentExpression>();
                     const Expression* lvalue = assignment && assignment->isLValueArg() ? &assignment->left()
                                                                                        : call->arguments()[i];
-                    if (value == task_values.values.end() ||
-                        !assign_procedural_lvalue(*lvalue, value->second, environment))
+                    sn_obj_id_t output_value =
+                        value == task_values.values.end() ? SN_INVALID_ID : fit_output_argument(lvalue, value->second);
+                    if (output_value == SN_INVALID_ID || !assign_procedural_lvalue(*lvalue, output_value, environment))
                     {
                         std::fprintf(stderr, "sn-slang: task '%.*s' output argument has an unsupported lvalue\n",
                                      int(name.size()), name.data());
@@ -9842,6 +10276,21 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: procedural for loops require a stop condition\n");
                 return false;
             }
+            if (const VariableSymbol* single = single_pass_loop_variable(*loop))
+            {
+                EvalContext probe_context(*body->parentInstance);
+                if (!single->getInitializer()->eval(active_constant_context ? *active_constant_context : probe_context) &&
+                    !constant_integer(*single->getInitializer()))
+                {
+                    active_procedural_values = &environment;
+                    sn_obj_id_t value = lower_expression(*single->getInitializer());
+                    active_procedural_values = nullptr;
+                    if (value == SN_INVALID_ID)
+                        return false;
+                    environment.values[single] = value;
+                    return lower_statement(loop->body, environment);
+                }
+            }
             if (!check_loop_writes(*loop))
                 return false;
             EvalContext local_loop_context(*body->parentInstance);
@@ -9918,14 +10367,14 @@ struct ModuleImporter
                 {
                     loop_variable = loop->loopVars[0];
                     starts_at_zero = loop_variable->getInitializer() &&
-                                     constant_integer(*loop_variable->getInitializer()) == 0;
+                                     constant_integer(*loop_variable->getInitializer()).value_or(-1) >= 0;
                 }
                 else if (loop->initializers.size() == 1)
                 {
                     const auto* initializer = loop->initializers[0]->as_if<AssignmentExpression>();
                     const auto* named = initializer ? initializer->left().as_if<NamedValueExpression>() : nullptr;
                     loop_variable = named ? &named->symbol : nullptr;
-                    starts_at_zero = initializer && constant_integer(initializer->right()) == 0;
+                    starts_at_zero = initializer && constant_integer(initializer->right()).value_or(-1) >= 0;
                 }
                 const auto* stop_variable = strip_conversions(&stop_binary->left())->as_if<NamedValueExpression>();
                 const Expression* step_expression = strip_conversions(loop->steps[0]);
@@ -9953,6 +10402,8 @@ struct ModuleImporter
             }
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop).value_or(0);
 
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
@@ -9971,11 +10422,6 @@ struct ModuleImporter
                 }
                 else
                 {
-                    if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
-                    {
-                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
-                        return false;
-                    }
                     EvalContext* previous_constant_context = active_constant_context;
                     active_constant_context = &loop_context;
                     active_procedural_values = procedural_reads(environment);
@@ -9987,6 +10433,37 @@ struct ModuleImporter
                         return false;
                     }
                     condition = normalize_condition(condition);
+                    // A bound computed from procedural locals folds to a constant once their values are known.
+                    sn_obj_type_t condition_type = sn_obj_type(module, condition);
+                    if (condition_type != SN_CONST0 && condition_type != SN_CONST1)
+                        if (auto folded = fold_small_constant(condition))
+                            condition_type = *folded ? SN_CONST1 : SN_CONST0;
+                    if (condition_type == SN_CONST0)
+                    {
+                        active_constant_context = previous_constant_context;
+                        return true;
+                    }
+                    if (condition_type == SN_CONST1)
+                    {
+                        bool body_ok = lower_guarded_statement(loop->body, environment);
+                        active_constant_context = previous_constant_context;
+                        if (!body_ok)
+                            return false;
+                        flow_guard.next_iteration();
+                        for (const Expression* step : loop->steps)
+                            if (!step->eval(loop_context))
+                            {
+                                std::fprintf(stderr, "sn-slang: unsupported procedural for-loop step\n");
+                                return false;
+                            }
+                        continue;
+                    }
+                    if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
+                    {
+                        active_constant_context = previous_constant_context;
+                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
+                        return false;
+                    }
                     ProceduralValues branch = environment;
                     bool body_ok = lower_guarded_statement(loop->body, branch);
                     active_constant_context = previous_constant_context;
@@ -10208,7 +10685,12 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: procedural targets collected (values=%zu selected=%zu)\n",
                              targets.size(), selected_targets.size());
             if (!lower_statement(procedural->getBody(), environment))
+            {
+                SourceLocation location = source_manager->getFullyOriginalLoc(procedural->location);
+                std::fprintf(stderr, "sn-slang: lowering failed for the procedural block at line %zu\n",
+                             location ? source_manager->getLineNumber(location) : 0);
                 return false;
+            }
             if (std::getenv("SN_PROGRESS"))
                 std::fprintf(stderr,
                              "sn-slang: procedural block lowered (values=%zu selected=%zu objects=%zu)\n",
@@ -10857,13 +11339,15 @@ struct ModuleImporter
         };
         std::unordered_map<const ValueSymbol*, std::vector<Port>> ports;
         std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
-        for (const SequentialBlock& sequential : sequential_blocks)
+        for (const SequentialBlock& original_sequential : sequential_blocks)
         {
+            SequentialBlock sequential = original_sequential;
             const Statement* normal_statement = sequential.synchronous_body;
             if (!normal_statement)
                 return false;
             std::vector<const ValueSymbol*> unreset_targets;
             std::vector<SelectedValue> unreset_selected_targets;
+            bool set_first = false;
             if (sequential.reset != SN_INVALID_ID)
             {
                 if (!sequential.asynchronous_body)
@@ -10895,24 +11379,81 @@ struct ModuleImporter
                     ProceduralValues set_values;
                     if (!lower_reset_branch(*sequential.set_body, set_values))
                         return false;
-                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
-                        auto it = high.find(key);
-                        if (it == high.end() || !low.contains(key))
+                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
+                        auto it = values.find(key);
+                        if (it == values.end())
                             return false;
                         auto value = materialize_constant_slice(it->second);
                         auto type = sn_obj_type(module, value);
-                        if (type != SN_CONST1 && type != SN_CONST)
+                        if (ones ? (type != SN_CONST1 && type != SN_CONST) : (type != SN_CONST0 && type != SN_CONST))
                             return false;
                         for (uint32_t bit = 0; bit < sn_obj_width(module, value); ++bit)
-                            if (!sn_const_bit(module, value, bit))
+                            if (sn_const_bit(module, value, bit) != ones)
                                 return false;
                         return true;
+                    };
+                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
+                        return low.contains(key) && const_bits(high, key, true);
+                    };
+                    // The first branch may instead be the set (all ones) and the second the reset (all zeros),
+                    // e.g. "if (set) q <= '1; else if (rst) q <= '0;" with edges "set or rst".
+                    auto set_then_reset = [&](const auto& key, const auto& first, const auto& second) {
+                        return const_bits(first, key, true) && const_bits(second, key, false);
                     };
                     bool ok = true;
                     for (const auto* target : sequential.targets)
                         ok = ok && reset_set(target, reset_values.values, set_values.values);
                     for (const auto& target : sequential.selected_targets)
                         ok = ok && reset_set(target, reset_values.selected_values, set_values.selected_values);
+                    if (!ok)
+                    {
+                        bool swapped_ok = true;
+                        for (const auto* target : sequential.targets)
+                            swapped_ok = swapped_ok && set_then_reset(target, reset_values.values, set_values.values);
+                        for (const auto& target : sequential.selected_targets)
+                            swapped_ok = swapped_ok && set_then_reset(target, reset_values.selected_values,
+                                                                       set_values.selected_values);
+                        if (swapped_ok)
+                        {
+                            ok = true;
+                            set_first = true;
+                        }
+                    }
+                    if (!ok)
+                    {
+                        // Two asynchronous controls that load the same constant (e.g. a reset and a second
+                        // "clear" event) act as one reset asserted when either is active.
+                        bool same_zero = true, same_ones = true;
+                        for (const auto* target : sequential.targets)
+                        {
+                            same_zero = same_zero && const_bits(reset_values.values, target, false) &&
+                                        const_bits(set_values.values, target, false);
+                            same_ones = same_ones && const_bits(reset_values.values, target, true) &&
+                                        const_bits(set_values.values, target, true);
+                        }
+                        for (const auto& target : sequential.selected_targets)
+                        {
+                            same_zero = same_zero && const_bits(reset_values.selected_values, target, false) &&
+                                        const_bits(set_values.selected_values, target, false);
+                            same_ones = same_ones && const_bits(reset_values.selected_values, target, true) &&
+                                        const_bits(set_values.selected_values, target, true);
+                        }
+                        if (same_zero || same_ones)
+                        {
+                            auto active_high = [&](sn_obj_id_t signal, bool negedge) {
+                                return negedge ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                                               : signal;
+                            };
+                            sn_obj_id_t either[2] = {
+                                active_high(sequential.reset, sequential.flags & SN_REG_RESET_NEGEDGE),
+                                active_high(sequential.set, sequential.flags & SN_REG_SET_NEGEDGE)};
+                            sequential.reset = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, either, nullptr);
+                            sequential.flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
+                            sequential.set_body = nullptr;
+                            sequential.set = SN_INVALID_ID;
+                            ok = true;
+                        }
+                    }
                     if (!ok)
                     {
                         report_block_targets(sequential, "asynchronous controls require reset then set for each register");
@@ -10924,9 +11465,9 @@ struct ModuleImporter
                     sn_obj_type_t reset_type = sn_obj_type(module, reset_value);
                     if (sequential.set_body)
                     {
-                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, sequential.reset);
-                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
-                        if (reset_type != SN_CONST0)
+                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, set_first ? sequential.set : sequential.reset);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, set_first ? sequential.reset : sequential.set);
+                        if (!set_first && reset_type != SN_CONST0)
                             sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
                         sn_reg_set_flags(module, pair.out, sequential.flags | SN_REG_SET_ASYNC);
                         return true;
@@ -11481,9 +12022,9 @@ struct ModuleImporter
                     });
                 if (!touches_inout && sn_module_output_only_inout(child, inout_slot))
                     inout_slot = SN_INVALID_ID;
-                else if (!touches_inout && sn_module_is_blackbox(child) && (legacy || lib_cell == SN_LIB_NONE))
+                else if (!touches_inout && (sn_module_is_blackbox(child) ? (legacy || lib_cell == SN_LIB_NONE) : legacy))
                 {
-                    if (lib_cell != SN_LIB_NONE)
+                    if (lib_cell != SN_LIB_NONE || !sn_module_is_blackbox(child))
                         std::fprintf(stderr, "sn-slang: warning: approximating inout pin of pad '%s' as an output "
                                              "outside a parent inout port\n", name.c_str());
                     inout_slot = SN_INVALID_ID;
@@ -11501,16 +12042,27 @@ struct ModuleImporter
                     target_width != sn_obj_width(module, value) ||
                     uint64_t(offset) + target_width > sn_obj_width(module, values.at(root)))
                 {
-                    std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a constant, "
-                                         "in-range selection of matching width\n", name.c_str());
-                    return false;
+                    if (!legacy)
+                    {
+                        std::fprintf(stderr, "sn-slang: inout pin of '%s' (connected to '%s') requires a parent inout "
+                                             "port or a constant, in-range selection of matching width\n", name.c_str(),
+                                     root ? std::string(root->name).c_str()
+                                          : (expression->syntax ? expression->syntax->toString().c_str() : "<expression>"));
+                        return false;
+                    }
+                    std::fprintf(stderr, "sn-slang: warning: approximating inout pin of '%s' as an output; its "
+                                         "connection is not a plain parent inout selection\n", name.c_str());
+                    inout_slot = SN_INVALID_ID;
                 }
-                sn_obj_id_t input = values.at(root);
-                if (target_width != sn_obj_width(module, input))
-                    input = sn_module_add_slice(module, input, int32_t(offset + target_width - 1), int32_t(offset), nullptr);
-                sn_obj_connect(module, object, inout_slot, input);
-                inout_parts[root].push_back({offset, target_width, value});
-                continue;
+                if (inout_slot != SN_INVALID_ID)
+                {
+                    sn_obj_id_t input = values.at(root);
+                    if (target_width != sn_obj_width(module, input))
+                        input = sn_module_add_slice(module, input, int32_t(offset + target_width - 1), int32_t(offset), nullptr);
+                    sn_obj_connect(module, object, inout_slot, input);
+                    inout_parts[root].push_back({offset, target_width, value});
+                    continue;
+                }
             }
             if (target_width && target_width != sn_obj_width(module, value))
                 value = sn_module_add_operator(module, SN_CAST, target_width, sn_obj_is_signed(module, value),
@@ -12564,6 +13116,14 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 #else
         std::fprintf(stderr, "sn-slang: warning: -c has limited support without the current SN Slang patch\n");
 #endif
+        // Production RTL often redeclares an ANSI port as a body variable ("output logic x; ... logic x;").
+        driver.options.compilationFlags.at(CompilationFlags::AllowMergingAnsiPorts) = true;
+        driver.options.compilationFlags.at(CompilationFlags::AllowHierarchicalConst) = true;
+        // The same package may be defined in several libraries; the first definition is used.
+        driver.options.warningOptions.emplace_back("no-duplicate-definition");
+        driver.options.warningOptions.emplace_back("no-range-select-reversed");
+        driver.options.warningOptions.emplace_back("no-implicit-port-type-mismatch");
+        driver.options.warningOptions.emplace_back("no-implicit-named-port-not-found");
     }
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
