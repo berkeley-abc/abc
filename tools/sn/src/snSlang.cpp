@@ -5539,6 +5539,7 @@ struct ModuleImporter
     struct AssignedSymbols : ASTVisitor<AssignedSymbols, VisitFlags::Statements | VisitFlags::Expressions>
     {
         std::unordered_set<const ValueSymbol*> assigned;
+        bool has_call = false;
 
         static const ValueSymbol* root_symbol(const Expression* expression)
         {
@@ -5570,6 +5571,12 @@ struct ModuleImporter
         void handle(const AssignmentExpression& expression)
         {
             mark_written(expression.left());
+            visitDefault(expression);
+        }
+
+        void handle(const CallExpression& expression)
+        {
+            has_call = true;
             visitDefault(expression);
         }
 
@@ -7006,6 +7013,66 @@ struct ModuleImporter
         return visit(visit, 0);
     }
 
+    // For (int i = n; i <= n; ++i), require a stable name or constant slice
+    // and an induction variable wide enough to hold both n and n + 1.
+    const VariableSymbol* single_pass_loop_variable(const ForLoopStatement& loop) const
+    {
+        if (loop.loopVars.size() != 1 || !loop.initializers.empty() || loop.steps.size() != 1 || !loop.stopExpr)
+            return nullptr;
+        const VariableSymbol* variable = loop.loopVars[0];
+        const Expression* initializer = variable->getInitializer();
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        const auto* step = loop.steps[0]->as_if<UnaryExpression>();
+        if (!initializer || !stop || stop->op != BinaryOperator::LessThanEqual || !step ||
+            (step->op != UnaryOperator::Preincrement && step->op != UnaryOperator::Postincrement))
+            return nullptr;
+        auto operand = [](const Expression& expression) {
+            const Expression* expr = &expression;
+            while (const auto* conversion = expr->as_if<ConversionExpression>())
+            {
+                if (!conversion->isImplicit())
+                    break;
+                expr = &conversion->operand();
+            }
+            return expr;
+        };
+        auto named = [](const Expression* expr) -> const ValueSymbol* {
+            const auto* ref = expr->as_if<NamedValueExpression>();
+            return ref ? &ref->symbol : nullptr;
+        };
+        if (named(operand(stop->left())) != variable || named(operand(step->operand())) != variable ||
+            constant_integer(*initializer))
+            return nullptr;
+        const Expression* first = operand(*initializer);
+        const Expression* last = operand(stop->right());
+        const Type& index_type = variable->getType();
+        const Type& bound_type = *first->type;
+        if (const auto* a = first->as_if<RangeSelectExpression>())
+        {
+            const auto* b = last->as_if<RangeSelectExpression>();
+            if (!b || a->getSelectionKind() != RangeSelectionKind::Simple ||
+                b->getSelectionKind() != RangeSelectionKind::Simple || !a->value().type->isIntegral())
+                return nullptr;
+            auto left = constant_integer(a->left());
+            auto right = constant_integer(a->right());
+            if (!left || !right || left != constant_integer(b->left()) || right != constant_integer(b->right()))
+                return nullptr;
+            first = &a->value();
+            last = &b->value();
+        }
+        const ValueSymbol* bound = named(first);
+        if (!bound || bound == variable || named(last) != bound)
+            return nullptr;
+        if (!index_type.isIntegral() || !bound_type.isIntegral() ||
+            (bound_type.isSigned() && !index_type.isSigned()) ||
+            width(index_type) <= width(bound_type) + (index_type.isSigned() && !bound_type.isSigned()))
+            return nullptr;
+        AssignedSymbols written;
+        loop.body.visit(written);
+        // A task can change n without passing it as an argument.
+        return written.has_call || written.assigned.contains(bound) ? nullptr : variable;
+    }
+
     bool collect_sequential_targets(const Statement& statement, std::vector<const ValueSymbol*>& targets,
                                     std::vector<SelectedValue>& selected_targets,
                                     std::unordered_set<const ValueSymbol*>& seen,
@@ -7112,6 +7179,9 @@ struct ModuleImporter
             }
             if (!check_loop_writes(*loop))
                 return false;
+            if (single_pass_loop_variable(*loop))
+                return collect_sequential_targets(loop->body, targets, selected_targets, seen, selected_seen,
+                                                  require_nonblocking);
             EvalContext local_loop_context(*body->parentInstance);
             EvalContext& loop_context = active_constant_context ? *active_constant_context : local_loop_context;
             EvalFrameGuard loop_frame(loop_context, !active_constant_context);
@@ -9921,6 +9991,17 @@ struct ModuleImporter
             }
             if (!check_loop_writes(*loop))
                 return false;
+            if (const VariableSymbol* single = single_pass_loop_variable(*loop))
+            {
+                active_procedural_values = procedural_reads(environment);
+                sn_obj_id_t value = lower_expression(*single->getInitializer());
+                active_procedural_values = nullptr;
+                if (value == SN_INVALID_ID)
+                    return false;
+                environment.values[single] = value;
+                ProceduralLoopGuard flow_guard(environment, procedural_loop_depth);
+                return lower_statement(loop->body, environment);
+            }
             EvalContext local_loop_context(*body->parentInstance);
             EvalContext& loop_context = active_constant_context ? *active_constant_context : local_loop_context;
             EvalFrameGuard loop_frame(loop_context, !active_constant_context);
