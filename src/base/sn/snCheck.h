@@ -81,17 +81,21 @@ static inline bool sn_check_const_type(sn_obj_type_t type)
     return type == SN_CONST0 || type == SN_CONST1 || type == SN_CONST;
 }
 
+// The name manager also holds file names and attribute values. The Verilog writer spells design names that are
+// not valid identifiers without changing them, so only an empty name is rejected here. Library names are written
+// as they are and must be printable.
 static inline bool sn_check_name_is_emittable(const char* name)
 {
-    size_t i;
+    return name && name[0];
+}
+
+static inline bool sn_check_library_name_is_writable(const char* name)
+{
     if (!name || !name[0])
         return false;
-    for (i = 0; name[i]; i++)
-    {
-        unsigned char c = (unsigned char)name[i];
-        if (c <= 32 || c >= 127 || c == '\\')
+    for (size_t i = 0; name[i]; i++)
+        if ((unsigned char)name[i] <= 32 || (unsigned char)name[i] >= 127 || name[i] == '\\')
             return false;
-    }
     return true;
 }
 
@@ -1483,9 +1487,27 @@ static inline bool sn_design_check_output(const sn_design_t* design, FILE* out, 
         const char* name = sn_vec_at(char*, &design->names.names, i);
         SN_CHECK(&ctx, NULL, SN_INVALID_ID, name != NULL, "name %zu has a null string", i);
         if (name)
-            SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name),
-                     "name %zu (\"%s\") cannot be emitted losslessly as a Verilog identifier", i, name);
+            SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name), "name %zu is empty", i);
     }
+    if (design->library)
+        for (uint32_t cell = 0; cell < design->library->cell_count; cell++)
+        {
+            const char* cell_name = sn_library_cell_name(design->library, cell);
+            SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_library_name_is_writable(cell_name),
+                     "library cell name \"%s\" cannot be written as a Verilog identifier", cell_name ? cell_name : "");
+            if (!sn_library_scalar_cell(design->library, cell))
+                continue;
+            for (uint32_t direction = SN_LIB_INPUT; direction <= SN_LIB_OUTPUT; direction++)
+                for (uint32_t p = 0; p < sn_library_port_count(design->library, cell, direction); p++)
+                {
+                    uint32_t pin = sn_library_pin(design->library, cell, direction, p);
+                    const char* pin_name = sn_lib_name(design->library->cells[cell].model,
+                                                       design->library->cells[cell].model->pins[pin].name);
+                    SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_library_name_is_writable(pin_name),
+                             "pin name \"%s\" of library cell \"%s\" cannot be written as a Verilog identifier",
+                             pin_name ? pin_name : "", cell_name);
+                }
+        }
     uint8_t* name_seen = design->names.names.size ? (uint8_t*)calloc(design->names.names.size, 1) : NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design->names.names.size == 0 || name_seen != NULL,
              "cannot allocate name-hash validation state");

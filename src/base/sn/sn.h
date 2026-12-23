@@ -4236,9 +4236,17 @@ static inline bool sn_verilog_is_simple_identifier(const char* text)
     return !sn_verilog_is_keyword(text);
 }
 
-// Escaped Verilog identifiers terminate at whitespace. SN names containing whitespace or a backslash cannot be emitted
-// losslessly and are rejected as construction errors; all other non-simple names and language keywords are escaped.
-static inline void sn_write_verilog_identifier(FILE* out, const char* text)
+// An identifier can be written escaped, "\\name ", when it has only printable ASCII bytes other than a backslash.
+static inline bool sn_verilog_is_printable_identifier(const char* text)
+{
+    for (size_t i = 0; text[i]; i++)
+        if ((unsigned char)text[i] <= 32 || (unsigned char)text[i] >= 127 || text[i] == '\\')
+            return false;
+    return true;
+}
+
+// Library cell and pin names are written exactly as the library spells them.
+static inline void sn_write_verilog_library_identifier(FILE* out, const char* text)
 {
     assert(out && text && text[0]);
     if (sn_verilog_is_simple_identifier(text))
@@ -4246,11 +4254,63 @@ static inline void sn_write_verilog_identifier(FILE* out, const char* text)
         fputs(text, out);
         return;
     }
-    for (size_t i = 0; text[i]; i++)
-        assert((unsigned char)text[i] > 32 && (unsigned char)text[i] < 127 && text[i] != '\\');
+    assert(sn_verilog_is_printable_identifier(text));
     fputc('\\', out);
     fputs(text, out);
     fputc(' ', out);
+}
+
+// Every printable name is written as it is, escaped when it is not a simple identifier. A name with whitespace, a
+// backslash or a non-ASCII byte cannot be written that way, so it gets a spelling in which each such byte and each '~'
+// is "~HH" (two hex digits). That spelling is injective among such names and ends in a complete "~HH", so appending
+// '~' until the result is not a name of the design gives a spelling that no other name can have. It depends only on
+// the name and on the design, and reading the written file back gives printable names that are then kept as they are.
+static inline void sn_write_verilog_identifier(FILE* out, const sn_name_mgr_t* names, const char* text)
+{
+    assert(out && text && text[0]);
+    if (sn_verilog_is_simple_identifier(text))
+    {
+        fputs(text, out);
+        return;
+    }
+    fputc('\\', out);
+    if (sn_verilog_is_printable_identifier(text))
+    {
+        fputs(text, out);
+        fputc(' ', out);
+        return;
+    }
+    size_t length = strlen(text);
+    char* spelling = (char*)malloc(3 * length + 1);
+    size_t used = 0;
+    assert(spelling);
+    for (const unsigned char* p = (const unsigned char*)text; *p; p++)
+        if (*p <= 32 || *p >= 127 || *p == '\\' || *p == '~')
+            used += (size_t)sprintf(spelling + used, "~%02X", *p);
+        else
+            spelling[used++] = (char)*p;
+    spelling[used] = 0;
+    size_t extra = 0;
+    while (names && sn_name_find(names, spelling) != SN_INVALID_ID)
+    {
+        spelling = (char*)realloc(spelling, used + extra + 2);
+        assert(spelling);
+        spelling[used + extra++] = '~';
+        spelling[used + extra] = 0;
+    }
+    fputs(spelling, out);
+    fputc(' ', out);
+    free(spelling);
+}
+
+// Names of a library cell, its pins and its ports stay as the library spells them.
+static inline bool sn_module_is_library_interface(const sn_module_t* module);
+static inline void sn_write_verilog_module_identifier(FILE* out, const sn_module_t* owner, const char* text)
+{
+    if (sn_module_is_library_interface(owner))
+        sn_write_verilog_library_identifier(out, text);
+    else
+        sn_write_verilog_identifier(out, &owner->design->names, text);
 }
 
 // A shared signal/instance namespace is counted once. Ambiguous or unprintable
@@ -4310,13 +4370,13 @@ static inline void sn_write_verilog_generated_name_ctx(FILE* out, const sn_veril
     sn_obj_type_t type = sn_obj_type(module, object);
     if (type == SN_REG_OUT && writer->port_registers && writer->port_registers[object] != SN_INVALID_ID)
     {
-        sn_write_verilog_identifier(out, sn_obj_name(module, writer->port_registers[object]));
+        sn_write_verilog_identifier(out, &module->design->names, sn_obj_name(module, writer->port_registers[object]));
         return;
     }
     if (!strcmp(role, "mem") || (!strcmp(role, "obj") && type != SN_INST && type != SN_GATE))
     {
         const char* original = sn_write_verilog_unique_name(module, object, writer->name_counts);
-        if (original) { sn_write_verilog_identifier(out, original); return; }
+        if (original) { sn_write_verilog_identifier(out, &module->design->names, original); return; }
     }
     char name[160];
     if (strcmp(role, "obj") == 0)
@@ -4421,7 +4481,7 @@ static inline void sn_write_verilog_ref_ctx(FILE* out, const sn_verilog_writer_t
     assert(object < module->obj_types.size);
     sn_obj_type_t type = sn_obj_type(module, object);
     if (type == SN_PI || type == SN_PO)
-        sn_write_verilog_identifier(out, sn_obj_name(module, object));
+        sn_write_verilog_module_identifier(out, module, sn_obj_name(module, object));
     else if (type == SN_CONST0 || type == SN_CONST1 || type == SN_CONST)
         sn_write_verilog_constant(out, module, object);
     else
@@ -4761,10 +4821,10 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
     assert(sn_obj_fanin_count(module, inst) == child->type_objects[SN_PI].size);
     sn_write_verilog_sec_identity(out, writer, inst, "sn_sec_instance");
     fputs("  ", out);
-    sn_write_verilog_identifier(out, sn_name_get(&module->design->names, child->name));
+    sn_write_verilog_module_identifier(out, child, sn_name_get(&module->design->names, child->name));
     fputc(' ', out);
     if (emitted_name)
-        sn_write_verilog_identifier(out, emitted_name);
+        sn_write_verilog_identifier(out, &module->design->names, emitted_name);
     else
         sn_write_verilog_generated_name_ctx(out, writer, "inst", inst);
     fputs(" (", out);
@@ -4782,7 +4842,7 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
         sn_obj_id_t port = sn_vec_at(sn_obj_id_t, &child->type_objects[SN_PI], i);
         sn_obj_id_t output_port = sn_module_find_named_type_object(child, SN_PO, sn_obj_name_id(child, port));
         fputs("    .", out);
-        sn_write_verilog_identifier(out, sn_obj_name(child, port));
+        sn_write_verilog_module_identifier(out, child, sn_obj_name(child, port));
         fputc('(', out);
         sn_obj_id_t input = sn_obj_fanin(module, inst, (uint32_t)i);
         sn_obj_id_t output = output_port == SN_INVALID_ID ? SN_INVALID_ID :
@@ -4809,7 +4869,7 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
         if (sn_module_find_named_type_object(child, SN_PI, sn_obj_name_id(child, port)) != SN_INVALID_ID)
             continue;
         fputs("    .", out);
-        sn_write_verilog_identifier(out, sn_obj_name(child, port));
+        sn_write_verilog_module_identifier(out, child, sn_obj_name(child, port));
         fputc('(', out);
         sn_obj_id_t output = sn_inst_output(module, inst, (uint32_t)i);
         if (!writer->used || writer->used[output])
@@ -4888,10 +4948,10 @@ static inline void sn_write_verilog_gate_named_ctx(FILE* out, const sn_verilog_w
     {
         uint32_t cell = sn_obj_gate_id(module, object);
         fputs("  ", out);
-        sn_write_verilog_identifier(out, sn_library_cell_name(lib, cell));
+        sn_write_verilog_library_identifier(out, sn_library_cell_name(lib, cell));
         fputc(' ', out);
         if (emitted_name)
-            sn_write_verilog_identifier(out, emitted_name);
+            sn_write_verilog_identifier(out, &module->design->names, emitted_name);
         else
             sn_write_verilog_generated_name_ctx(out, writer, "gate", object);
         fputs(" (", out);
@@ -4902,7 +4962,7 @@ static inline void sn_write_verilog_gate_named_ctx(FILE* out, const sn_verilog_w
                 uint32_t pin = sn_library_pin(lib, cell, direction, p);
                 fputs(first ? "." : ", .", out);
                 first = false;
-                sn_write_verilog_identifier(out, sn_lib_name(lib->cells[cell].model, lib->cells[cell].model->pins[pin].name));
+                sn_write_verilog_library_identifier(out, sn_lib_name(lib->cells[cell].model, lib->cells[cell].model->pins[pin].name));
                 fputc('(', out);
                 sn_obj_id_t signal = direction == SN_LIB_INPUT ? sn_obj_fanin(module, object, p) :
                                      sn_owner_output(module, object, p);
@@ -4916,7 +4976,7 @@ static inline void sn_write_verilog_gate_named_ctx(FILE* out, const sn_verilog_w
     const char* gate_name = sn_obj_name(module, object);
     assert(gate_name);
     fputs("  ", out);
-    sn_write_verilog_identifier(out, gate_name);
+    sn_write_verilog_identifier(out, &module->design->names, gate_name);
     fputc(' ', out);
     sn_write_verilog_generated_name_ctx(out, writer, "gate", object);
     fputs(" (", out);
@@ -5312,7 +5372,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
     if (sn_module_is_blackbox(module))
         fputs("(* blackbox *) ", out);
     fputs("module ", out);
-    sn_write_verilog_identifier(out, emitted_name);
+    sn_write_verilog_module_identifier(out, module, emitted_name);
     fputs(" (", out);
     fputc(10, out);
     size_t inout_count = 0;
@@ -5334,7 +5394,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
                 sn_module_find_named_type_object(module, SN_PI, sn_obj_name_id(module, object)) != SN_INVALID_ID)
                 continue;
             fputs("  ", out);
-            sn_write_verilog_identifier(out, sn_obj_name(module, object));
+            sn_write_verilog_module_identifier(out, module, sn_obj_name(module, object));
             fputs(port_index + 1 == port_count ? "" : ",", out);
             fputc(10, out);
             port_index++;
@@ -5358,7 +5418,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
             fprintf(out, "  %s %s", matching != SN_INVALID_ID ? "inout" : type == SN_PI ? "input" : "output",
                     output_reg ? "reg " : "");
             sn_write_verilog_range(out, module, object);
-            sn_write_verilog_identifier(out, sn_obj_name(module, object));
+            sn_write_verilog_module_identifier(out, module, sn_obj_name(module, object));
             fputc(';', out);
             fputc(10, out);
         }
