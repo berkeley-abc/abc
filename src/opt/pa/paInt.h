@@ -62,6 +62,7 @@ struct Pa_Filter_t_
 /*=== paCommands.c ======================================================*/
 extern void *        Pa_FrameState( int Slot, void * (*pAlloc)( void ), void (*pFree)( void * ) );
 /*=== paPlace.cpp =======================================================*/
+extern int           Pa_NtkIsPlaceable( Abc_Ntk_t * pNtk );
 extern int           Pa_ManPlace( Abc_Ntk_t * pNtk, double Step );
 extern int           Pa_ManHasPlacement( Abc_Ntk_t * pNtk );
 extern int           Pa_ManHasInheritedPlacement( Abc_Ntk_t * pNtk );

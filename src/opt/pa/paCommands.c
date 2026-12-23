@@ -114,9 +114,9 @@ static int Pa_CommandPlace( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print( -1, "pa_place: there is no current network.\n" );
         return 1;
     }
-    if ( !Abc_NtkIsStrash(pNtk) && !Abc_NtkHasMapping(pNtk) )
+    if ( !Pa_NtkIsPlaceable(pNtk) )
     {
-        Abc_Print( -1, "pa_place: the current network must be a strashed AIG or a mapped network.\n" );
+        Abc_Print( -1, "pa_place: the current network must be a strashed AIG, a LUT logic network or a mapped network.\n" );
         return 1;
     }
     // a network without internal nodes has nothing to place
