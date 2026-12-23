@@ -1561,10 +1561,8 @@ struct ModuleImporter
         // Selecting from a procedural-local packed struct or union is a bit select that must stay
         // coherent with whole-variable reads, unlike element-wise drivers of module-level variables.
         const Type& selected_type = select->value().type->getCanonicalType();
-        if ((selected_type.isPackedUnion() || selected_type.kind == SymbolKind::PackedStructType) &&
-            value->getParentScope() &&
-            (value->getParentScope()->asSymbol().kind == SymbolKind::StatementBlock ||
-             value->getParentScope()->asSymbol().kind == SymbolKind::Subroutine))
+        if (is_automatic_value(*value) &&
+            (selected_type.isPackedUnion() || selected_type.kind == SymbolKind::PackedStructType))
             return std::nullopt;
         auto index = constant_integer(select->selector());
         if (!index)
@@ -2230,15 +2228,9 @@ struct ModuleImporter
             if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
                 continue;
             if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
-                uint64_t(driver_offset) < uint64_t(offset) + bits)
-            {
-                // Sibling members of an unpacked structure share one root symbol, so a member read while its
-                // sibling's assignment is being lowered is not a true cycle.
-                if (lowering_structured.contains(assignment))
-                    continue;
-                if (!lower_structured_assignment(*assignment))
-                    return false;
-            }
+                uint64_t(driver_offset) < uint64_t(offset) + bits &&
+                !lower_structured_assignment(*assignment))
+                return false;
         }
         return true;
     }
@@ -6621,17 +6613,6 @@ struct ModuleImporter
                 return collect_dynamic_lvalue_roots(*select->inner, targets, selected_targets, seen,
                                                     selected_seen, offset + *selected_offset,
                                                     span ? span : lvalue.width);
-            // A dynamic part select directly on a variable is lowered as a read-modify-write of the whole
-            // variable, so the whole variable is the target.
-            if (!select->element)
-                if (const auto* inner_variable = std::get_if<sn_lvalue_t::variable_t>(&select->inner->descriptor))
-                {
-                    if (is_automatic_value(*inner_variable->symbol))
-                        return true;
-                    if (seen.emplace(inner_variable->symbol).second)
-                        targets.push_back(inner_variable->symbol);
-                    return true;
-                }
             if (!select->input_type || !select->input_type->hasFixedRange())
                 return false;
             ConstantRange range = select->input_type->getFixedRange();
@@ -7929,8 +7910,8 @@ struct ModuleImporter
             if (count != target_bits || condition != SN_INVALID_ID)
             {
                 auto current = environment.selected_values.find(target);
-                sn_obj_id_t old = current == environment.selected_values.end() ? lower_selected(target)
-                                                                              : current->second;
+                sn_obj_id_t old = current != environment.selected_values.end() ? current->second :
+                    is_automatic_value(*target.symbol) ? mask_constant(target_bits, false) : lower_selected(target);
                 if (old == SN_INVALID_ID)
                     return false;
                 if (count != target_bits)
@@ -7941,7 +7922,7 @@ struct ModuleImporter
             environment.selected_values[target] = next;
             return condition != SN_INVALID_ID || mark_procedural_assigned(environment, target, dest, count);
         };
-        if (bits == total || has_selected_target(environment, selected))
+        if (bits == total || has_selected_target(environment, selected) || is_automatic_value(*selected.symbol))
             return write(selected, offset, 0, bits);
         if (split_words.contains(selected))
         {
@@ -8317,12 +8298,6 @@ struct ModuleImporter
                 auto current = environment.values.find(variable->symbol);
                 sn_obj_id_t old_value = current == environment.values.end() ? uninitialized_or_lowered(*variable->symbol)
                                                                             : current->second;
-                if (old_value == SN_INVALID_ID && is_automatic_value(*variable->symbol))
-                {
-                    // An automatic variable has no prior value before its first partial write.
-                    std::vector<uint32_t> words(sn_const_word_count(total_width));
-                    old_value = sn_module_add_const(module, total_width, false, words.data(), nullptr);
-                }
                 if (old_value == SN_INVALID_ID || uint64_t(target_offset) + value_width > total_width)
                     return false;
                 environment.values[variable->symbol] =
@@ -8336,8 +8311,7 @@ struct ModuleImporter
             if (!element->constant_index)
                 return false;
             if (environment.values.contains(element->symbol) || sequential_registers.contains(element->symbol) ||
-                combinational_placeholders.contains(element->symbol) ||
-                (is_automatic_value(*element->symbol) && element->symbol->getType().hasFixedRange()))
+                combinational_placeholders.contains(element->symbol))
             {
                 const Type& outer_type = element->symbol->getType();
                 if (!outer_type.hasFixedRange() || *element->constant_index < INT32_MIN ||
@@ -8354,11 +8328,6 @@ struct ModuleImporter
                 auto current = environment.values.find(element->symbol);
                 sn_obj_id_t old_value = current == environment.values.end() ? lower_value(*element->symbol)
                                                                             : current->second;
-                if (old_value == SN_INVALID_ID && is_automatic_value(*element->symbol))
-                {
-                    std::vector<uint32_t> words(sn_const_word_count(total_width));
-                    old_value = sn_module_add_const(module, total_width, false, words.data(), nullptr);
-                }
                 if (old_value == SN_INVALID_ID)
                     return false;
                 environment.values[element->symbol] =
@@ -10245,12 +10214,7 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: procedural targets collected (values=%zu selected=%zu)\n",
                              targets.size(), selected_targets.size());
             if (!lower_statement(procedural->getBody(), environment))
-            {
-                SourceLocation location = source_manager->getFullyOriginalLoc(procedural->location);
-                std::fprintf(stderr, "sn-slang: lowering failed for the procedural block at line %zu\n",
-                             location ? source_manager->getLineNumber(location) : 0);
                 return false;
-            }
             if (std::getenv("SN_PROGRESS"))
                 std::fprintf(stderr,
                              "sn-slang: procedural block lowered (values=%zu selected=%zu objects=%zu)\n",
@@ -10515,6 +10479,8 @@ struct ModuleImporter
                 auto placeholder = combinational_selected_placeholders.find(selected);
                 if (placeholder == combinational_selected_placeholders.end())
                 {
+                    if (is_automatic_value(*selected.symbol))
+                        continue;
                     std::fprintf(stderr, "sn-slang: undeclared combinational selected target '%.*s[%lld][%lld]'\n",
                                  int(selected.symbol->name.size()), selected.symbol->name.data(),
                                  static_cast<long long>(selected.index), static_cast<long long>(selected.bit));
