@@ -3039,17 +3039,25 @@ done:
     return Status;
 }
 
+// The progress stream and the mapper of @map_cell; mapper 1 is nf.
+typedef struct Sn_MapCellContext_t_
+{
+    FILE * pProgress;
+    int    Mapper;
+} Sn_MapCellContext_t;
+
 static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, const char * pName, Mini_Aig_t * pMini )
 {
     extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
     extern void Nf_ManSetDefaultPars( Jf_Par_t * );
     extern Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t *, Jf_Par_t * );
     extern Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t *, int );
+    Sn_MapCellContext_t * pCtx = (Sn_MapCellContext_t *)pContext;
     Gia_Man_t * pGia = Gia_ManFromMiniAig(pMini, NULL, 0), * pMapped;
     Abc_Ntk_t * pNtk = NULL;
     Jf_Par_t Pars;
     char Name[64];
-    FILE * pProgress = (FILE *)pContext;
+    FILE * pProgress = pCtx->pProgress;
     abctime Started = Abc_Clock();
     if ( pProgress )
     {
@@ -3070,8 +3078,32 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
         sn_map_cell_port_name(Name, sizeof(Name), true, i);
         Vec_PtrPush(pGia->vNamesOut, Abc_UtilStrsav(Name));
     }
-    Nf_ManSetDefaultPars(&Pars);
-    pMapped = Nf_ManPerformMapping(pGia, &Pars);
+    if ( pCtx->Mapper == 2 )
+    {
+        // The defaults of &nf2.
+        Nf2_ManSetDefaultPars(&Pars);
+        pMapped = Nf2_ManPerformMapping(pGia, &Pars);
+    }
+    else if ( pCtx->Mapper == 3 )
+    {
+        // The defaults of &nf3: synthesis choices and one cell recovery round.
+        Nf3_ManSetDefaultPars(&Pars);
+        pMapped = Nf3_ManPerformMapping(pGia, &Pars, 1, 1);
+    }
+    else if ( pCtx->Mapper == 4 )
+    {
+        // The defaults of &nf4: two cell recovery rounds and arithmetic matching.
+        Nf3_ManSetDefaultPars(&Pars);
+        Pars.nCutNum = 48;
+        Pars.nRounds = 3;
+        Pars.nRoundsEla = 2;
+        pMapped = Nf4_ManPerformMapping(pGia, &Pars, 2, 1);
+    }
+    else
+    {
+        Nf_ManSetDefaultPars(&Pars);
+        pMapped = Nf_ManPerformMapping(pGia, &Pars);
+    }
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
         pNtk = Abc_NtkFromCellMappedGia(pMapped, 0);
@@ -3111,12 +3143,19 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Sn_Man_t * p, * pWork;
     Sn_MioBindings_t * pBindings;
     sn_map_cell_stats_t Stats;
+    Sn_MapCellContext_t Context;
     const char * pReason = NULL;
-    int c, fVerbose = 0;
+    int c, fVerbose = 0, Mapper = 1;
     abctime Started;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "vh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "Nvh")) != EOF )
         if (c == 'v') fVerbose ^= 1;
+        else if ( c == 'N' )
+        {
+            const char * pArg = globalUtilOptind < argc ? argv[globalUtilOptind++] : "";
+            if ( pArg[0] < '1' || pArg[0] > '4' || pArg[1] ) goto usage;
+            Mapper = pArg[0] - '0';
+        }
         else goto usage;
     if ( argc != globalUtilOptind ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
@@ -3132,9 +3171,11 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Sn_MioBindingsFree(pBindings);
     pWork = Sn_ManDup(p);
     if ( !pWork ) return 1;
+    Context.pProgress = fVerbose ? pAbc->Out : NULL;
+    Context.Mapper = Mapper;
     Started = Abc_Clock();
     if ( !sn_design_map_cell_hierarchy(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
-            Sn_MapCellPartition, fVerbose ? pAbc->Out : NULL, &Stats, &pReason) || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
+            Sn_MapCellPartition, &Context, &Stats, &pReason) || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
     {
         Abc_Print(-1, "@map_cell refused in module %u: %s; SN and ABC workspaces are unchanged.\n",
                   Stats.failed_module, pReason ? pReason : "invalid reconstruction");
@@ -3150,10 +3191,11 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
                 (unsigned long long)Stats.mapping_ands, (unsigned long long)Stats.constant_loop_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_cell [-vh]\n"
+    Abc_Print(-2, "usage: @map_cell [-N <num>] [-vh]\n"
                  "  Maps each reachable module definition with nf, preserving hierarchy and state/macro cuts.\n"
                  "  Proves wiring-constant loop inputs before mapping; retains all boundary slots.\n"
                  "  Serial in-process mapping; requires @read_lib; leaves ABC workspaces unchanged.\n"
+                 "  -N <num> maps with &nf2, &nf3 or &nf4 and its default settings for <num> = 2, 3 or 4 [default = 1, nf].\n"
                  "  -v prints progress and mapper runtime for each definition.\n");
     return 1;
 }
