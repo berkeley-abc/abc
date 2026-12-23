@@ -29,7 +29,7 @@ ABC_NAMESPACE_HEADER_START
 typedef struct sn_ff_map_stats_t
 {
     size_t modules, registers, bits, latches, clock_inversions, inactive_ties;
-    size_t discarded_init_bits, exclusive_bits;
+    size_t discarded_init_bits, exclusive_bits, async_load_bits;
 } sn_ff_map_stats_t;
 
 static inline sn_obj_id_t sn_ff_invert(sn_module_t* module, sn_obj_id_t input,
@@ -158,7 +158,7 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
 // and replaced at stable IDs; repeated instances remain shared. Discarding
 // initialization is an explicit physical-evaluation relaxation, not equivalence preserving.
 static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
-                                             bool discard_init, bool assume_exclusive,
+                                             bool discard_init, bool assume_exclusive, bool allow_async_load,
                                              sn_ff_map_stats_t* stats, FILE* diagnostics)
 {
     sn_library_t* library = design->library;
@@ -266,13 +266,24 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             }
             if (joint)
                 stats->exclusive_bits += width;
-            if (async_reset && reset_value != SN_INVALID_ID &&
+            // A non-constant asynchronous reset value is an asynchronous load. It is mapped to a cell with both clear
+            // and preset, driven by reset & value and reset & !value, which are never active together. Only an
+            // explicit opt-in accepts it, because a change of the value during reset is not a reset event.
+            bool async_load = async_reset && reset_value != SN_INVALID_ID &&
                 sn_obj_type(module, reset_value) != SN_CONST && sn_obj_type(module, reset_value) != SN_CONST0 &&
-                sn_obj_type(module, reset_value) != SN_CONST1)
+                sn_obj_type(module, reset_value) != SN_CONST1;
+            if (async_load && !allow_async_load)
             {
-                reason = "asynchronous reset value is not constant";
+                reason = "asynchronous reset value is not constant (use -l to map it as an asynchronous load)";
                 goto cleanup;
             }
+            if (async_load && async_set)
+            {
+                reason = "asynchronous load together with an asynchronous set is not supported";
+                goto cleanup;
+            }
+            if (async_load)
+                stats->async_load_bits += width;
             if (latch)
             {
                 data = sn_ff_latch_data(module, data, clock);
@@ -299,8 +310,8 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
                 bool phase = false, output_phase = false;
                 double best_area = HUGE_VAL;
                 bool reset_bit = (async_set && !joint) ||
-                    (async_reset && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
-                bool dual = joint && !reset_bit;
+                    (async_reset && !async_load && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
+                bool dual = (joint && !reset_bit) || async_load;
                 if (initial != SN_INVALID_ID && (mask == SN_INVALID_ID || sn_const_bit(module, mask, bit)))
                 {
                     if (!discard_init)
@@ -370,7 +381,22 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
                 bool invert_clock = ((candidate->clock & 1) != 0) != (!latch && (flags & SN_REG_CLOCK_NEGEDGE));
                 pins[(candidate->clock >> 1) - 1] = invert_clock ? sn_ff_invert(module, clock, inverted, object_count) : clock;
                 stats->clock_inversions += invert_clock;
-                if (dual)
+                if (async_load)
+                {
+                    sn_obj_id_t active = flags & SN_REG_RESET_NEGEDGE ? sn_ff_invert(module, reset, inverted, object_count) : reset;
+                    sn_obj_id_t value = sn_ff_bit(module, reset_value, bit);
+                    sn_obj_id_t to_one_inputs[2] = {active, value};
+                    sn_obj_id_t to_zero_inputs[2] = {active, sn_ff_invert(module, value, inverted, object_count)};
+                    sn_obj_id_t to_one = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, to_one_inputs, NULL);
+                    sn_obj_id_t to_zero = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, to_zero_inputs, NULL);
+                    sn_obj_id_t clear_active = phase ? to_one : to_zero;
+                    sn_obj_id_t preset_active = phase ? to_zero : to_one;
+                    pins[(candidate->clear >> 1) - 1] = (candidate->clear & 1) ?
+                        sn_ff_invert(module, clear_active, inverted, object_count) : clear_active;
+                    pins[(candidate->preset >> 1) - 1] = (candidate->preset & 1) ?
+                        sn_ff_invert(module, preset_active, inverted, object_count) : preset_active;
+                }
+                else if (dual)
                 {
                     sn_expr_lit_t reset_pin = phase ? candidate->preset : candidate->clear;
                     sn_expr_lit_t set_pin = phase ? candidate->clear : candidate->preset;
@@ -497,7 +523,7 @@ cleanup:
 static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
                                             bool discard_init, sn_ff_map_stats_t* stats, FILE* diagnostics)
 {
-    return sn_design_map_ff_internal(design, root, target_cells, discard_init, false, stats, diagnostics);
+    return sn_design_map_ff_internal(design, root, target_cells, discard_init, false, false, stats, diagnostics);
 }
 
 /**Function*************************************************************

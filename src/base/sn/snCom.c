@@ -1836,14 +1836,15 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_library_t * pLibrary;
     uint8_t * pTargets;
     sn_ff_map_stats_t Stats;
-    int c, fInfo = 0, fDiscardInit = 0, fExclusive = 0, Success;
+    int c, fInfo = 0, fDiscardInit = 0, fExclusive = 0, fAsyncLoad = 0, Success;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "dimh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "dilmh")) != EOF )
         if ( c == 'i' ) fInfo ^= 1;
         else if ( c == 'd' ) fDiscardInit ^= 1;
         else if ( c == 'm' ) fExclusive ^= 1;
+        else if ( c == 'l' ) fAsyncLoad ^= 1;
         else goto usage;
-    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive)) ) goto usage;
+    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive || fAsyncLoad)) ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
     p = Sn_AbcGetMan(pAbc);
     pLibrary = p->pDesign->library;
@@ -1903,7 +1904,7 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     pWork = Sn_ManDup(p);
     if ( !pWork ) { ABC_FREE(pTargets); return 1; }
     Success = sn_design_map_ff_internal(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0,
-                                        fExclusive != 0, &Stats, pAbc->Err) &&
+                                        fExclusive != 0, fAsyncLoad != 0, &Stats, pAbc->Err) &&
               sn_design_check(pWork->pDesign, pAbc->Err, false);
     ABC_FREE(pTargets);
     if ( !Success )
@@ -1922,12 +1923,17 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( Stats.exclusive_bits )
         Abc_Print(1, "WARNING: assumed mutually exclusive asynchronous set and reset on %zu register bits. "
                     "ABC did not verify this assumption.\n", Stats.exclusive_bits);
+    if ( Stats.async_load_bits )
+        Abc_Print(1, "WARNING: mapped an asynchronous reset to a non-constant value on %zu register bits as a "
+                    "clear/preset load. A change of the value while reset is active is not seen.\n", Stats.async_load_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_ff [-dm | -i] [-h]\n"
+    Abc_Print(-2, "usage: @map_ff [-dlm | -i] [-h]\n"
                  "\t        maps native FF/latch bits or leaves the design unchanged on failure\n"
                  "\t-d    : toggle discarding initialization for physical evaluation only [default = no]\n"
                  "\t        discarding initialization can change behavior\n"
+                 "\t-l    : toggle mapping a non-constant async reset value (async load) to clear/preset [default = no]\n"
+                 "\t        a change of the value while reset is active is not seen\n"
                  "\t-m    : toggle assuming mutually exclusive async set and reset [default = no]\n"
                  "\t        All dual async controls require -m. ABC does not verify non-overlap.\n"
                  "\t-i    : survey selected sequential cells without changing the design\n"
