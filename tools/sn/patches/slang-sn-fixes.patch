@@ -71,6 +71,23 @@ index e057f6fea..a3a2bd75a 100644
 +        }
          if (childIt == node->childNodes.end())
              return nullptr;
+diff --git a/source/parsing/Preprocessor_macros.cpp b/source/parsing/Preprocessor_macros.cpp
+index f9de57855..46db95d35 100644
+--- a/source/parsing/Preprocessor_macros.cpp
++++ b/source/parsing/Preprocessor_macros.cpp
+@@ -173,6 +173,12 @@ private:
+     }
+ 
+     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
++        // Consecutive paste operators (e.g. a``b````c) are treated by other tools as a single paste.
++        if (index + 1 < inputTokens.size() && inputTokens[index + 1].kind == TokenKind::MacroPaste &&
++            index != 0 && token.trivia().empty() && inputTokens[index + 1].trivia().empty()) {
++            return false;
++        }
++
+         // Paste together previous token and next token; a macro paste on either end
+         // of the buffer or one that borders whitespace should be ignored.
+         // This isn't specified in the standard so I'm just guessing.
 diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
 index 104b5046c..ae969309b 100644
 --- a/source/ast/Expression.cpp
