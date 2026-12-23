@@ -1578,6 +1578,12 @@ struct ModuleImporter
         const ValueSymbol* value = select ? selected_base(selected_base, select->value()) : nullptr;
         if (!value)
             return std::nullopt;
+        // Selecting from a procedural-local packed struct or union is a bit select that must stay
+        // coherent with whole-variable reads, unlike element-wise drivers of module-level variables.
+        const Type& selected_type = select->value().type->getCanonicalType();
+        if (is_automatic_value(*value) &&
+            (selected_type.isPackedUnion() || selected_type.kind == SymbolKind::PackedStructType))
+            return std::nullopt;
         auto index = constant_integer(select->selector());
         if (!index)
             return std::nullopt;
@@ -6893,7 +6899,7 @@ struct ModuleImporter
                 }
                 return true;
             }
-            if (seen.emplace(&element_named->symbol).second)
+            if (!is_automatic_value(element_named->symbol) && seen.emplace(&element_named->symbol).second)
                 targets.push_back(&element_named->symbol);
             return true;
         }
@@ -8044,8 +8050,8 @@ struct ModuleImporter
             if (count != target_bits || condition != SN_INVALID_ID)
             {
                 auto current = environment.selected_values.find(target);
-                sn_obj_id_t old = current == environment.selected_values.end() ? lower_selected(target)
-                                                                              : current->second;
+                sn_obj_id_t old = current != environment.selected_values.end() ? current->second :
+                    is_automatic_value(*target.symbol) ? mask_constant(target_bits, false) : lower_selected(target);
                 if (old == SN_INVALID_ID)
                     return false;
                 if (count != target_bits)
@@ -8056,7 +8062,7 @@ struct ModuleImporter
             environment.selected_values[target] = next;
             return condition != SN_INVALID_ID || mark_procedural_assigned(environment, target, dest, count);
         };
-        if (bits == total || has_selected_target(environment, selected))
+        if (bits == total || has_selected_target(environment, selected) || is_automatic_value(*selected.symbol))
             return write(selected, offset, 0, bits);
         if (split_words.contains(selected))
         {
@@ -10631,6 +10637,8 @@ struct ModuleImporter
                 auto placeholder = combinational_selected_placeholders.find(selected);
                 if (placeholder == combinational_selected_placeholders.end())
                 {
+                    if (is_automatic_value(*selected.symbol))
+                        continue;
                     std::fprintf(stderr, "sn-slang: undeclared combinational selected target '%.*s[%lld][%lld]'\n",
                                  int(selected.symbol->name.size()), selected.symbol->name.data(),
                                  static_cast<long long>(selected.index), static_cast<long long>(selected.bit));
