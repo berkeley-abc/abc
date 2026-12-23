@@ -4577,7 +4577,7 @@ int Abc_CommandAbc9Scorr3( Abc_Frame_t * pAbc, int argc, char ** argv )
     int c;
     Cec_ManCorSetDefaultParams( &Pars );
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "FCkvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "FCzkvh")) != EOF )
     {
         switch ( c )
         {
@@ -4594,6 +4594,7 @@ int Abc_CommandAbc9Scorr3( Abc_Frame_t * pAbc, int argc, char ** argv )
             else Pars.nBTLimit = (int)Value;
             break;
         }
+        case 'z': Pars.fZeroFill ^= 1; break;
         case 'k': Pars.fKissatCert ^= 1; break;
         case 'v': Pars.fVerbose ^= 1; break;
         default: goto usage;
@@ -4608,10 +4609,11 @@ int Abc_CommandAbc9Scorr3( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
-    Abc_Print( -2, "usage: &scorr3 [-FC num] [-kvh]\n" );
+    Abc_Print( -2, "usage: &scorr3 [-FC num] [-zkvh]\n" );
     Abc_Print( -2, "\t         performs signal correspondence computation\n" );
     Abc_Print( -2, "\t-C num : the max number of conflicts at a node [default = %d]\n", Pars.nBTLimit );
     Abc_Print( -2, "\t-F num : the number of timeframes in inductive case (at least 1) [default = %d]\n", Pars.nFrames );
+    Abc_Print( -2, "\t-z     : toggle zeroing unspecified register bits during step replay [default = %s]\n", Pars.fZeroFill? "yes": "no" );
     Abc_Print( -2, "\t-k     : toggle auditing final base and step obligations with Kissat [default = %s]\n", Pars.fKissatCert? "yes": "no" );
     Abc_Print( -2, "\t-v     : toggle printing verbose information [default = %s]\n", Pars.fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );
@@ -4639,7 +4641,7 @@ int Abc_CommandAbc9Scorr4( Abc_Frame_t * pAbc, int argc, char ** argv )
     // Match the default proof budget of network-level scorr.
     Pars.nBTLimit = 1000;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "FCSrkvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "FCSrzkvh")) != EOF )
     {
         switch ( c )
         {
@@ -4659,6 +4661,7 @@ int Abc_CommandAbc9Scorr4( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         }
         case 'r': fRewrite ^= 1; break;
+        case 'z': Pars.fZeroFill ^= 1; break;
         case 'k': Pars.fKissatCert ^= 1; break;
         case 'v': Pars.fVerbose ^= 1; break;
         default: goto usage;
@@ -4673,12 +4676,13 @@ int Abc_CommandAbc9Scorr4( Abc_Frame_t * pAbc, int argc, char ** argv )
     Abc_FrameUpdateGia( pAbc, pNew );
     return 0;
 usage:
-    Abc_Print( -2, "usage: &scorr4 [-FCS num] [-rkvh]\n" );
+    Abc_Print( -2, "usage: &scorr4 [-FCS num] [-rzkvh]\n" );
     Abc_Print( -2, "\t         performs signal correspondence computation\n" );
     Abc_Print( -2, "\t-C num : max conflicts at a node (0 = unlimited) [default = %d]\n", Pars.nBTLimit );
     Abc_Print( -2, "\t-F num : the number of timeframes in inductive case (at least 1) [default = %d]\n", Pars.nFrames );
     Abc_Print( -2, "\t-S num : max inductive side constraints per query (0=none, -1=all) [default = %d]\n", nSides );
     Abc_Print( -2, "\t-r     : toggle level-preserving &drw preprocessing [default = %s]\n", fRewrite? "yes": "no" );
+    Abc_Print( -2, "\t-z     : toggle zeroing unspecified register bits during step replay [default = %s]\n", Pars.fZeroFill? "yes": "no" );
     Abc_Print( -2, "\t-k     : toggle Kissat base/step audits and CEC of optional rewriting [default = %s]\n", Pars.fKissatCert? "yes": "no" );
     Abc_Print( -2, "\t-v     : toggle printing verbose information [default = %s]\n", Pars.fVerbose? "yes": "no" );
     Abc_Print( -2, "\t-h     : print the command usage\n" );

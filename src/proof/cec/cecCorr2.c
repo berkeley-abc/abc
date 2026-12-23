@@ -617,13 +617,10 @@ int Cec_Man2LoadCounterExamples2( Vec_Ptr_t * vInfo, Vec_Int_t * vCexStore, int 
 {
     unsigned * pInfo;
     int nBits = 32 * Vec_PtrReadWordsSimInfo(vInfo);
-    int k, iLit, nLits, Out, iBit = 1;
+    int k, iLit, nLits, iBit = 1;
     while ( iStart < Vec_IntSize(vCexStore) )
     {
-        // skip the output number
-//        iStart++;
-        Out = Vec_IntEntry( vCexStore, iStart++ );
-//        Abc_Print( 1, "iBit = %d. Out = %d.\n", iBit, Out );
+        iStart++; // skip the output number
         // get the number of items
         nLits = Vec_IntEntry( vCexStore, iStart++ );
         if ( nLits <= 0 )
