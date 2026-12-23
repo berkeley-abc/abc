@@ -12740,6 +12740,12 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 #else
         std::fprintf(stderr, "sn-slang: warning: -c has limited support without the current SN Slang patch\n");
 #endif
+        // Legacy RTL often redeclares an ANSI port as a body variable ("output logic x; ... logic x;").
+        driver.options.compilationFlags.at(CompilationFlags::AllowMergingAnsiPorts) = true;
+        driver.options.compilationFlags.at(CompilationFlags::AllowHierarchicalConst) = true;
+        // The same package may be listed by several file lists; the first definition is used.
+        driver.options.warningOptions.emplace_back("no-duplicate-definition");
+        driver.options.warningOptions.emplace_back("no-range-select-reversed");
     }
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
