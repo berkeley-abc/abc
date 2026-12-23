@@ -7237,8 +7237,9 @@ struct ModuleImporter
             if (loop->loopVars.size() == 1 && loop->steps.size() == 1 && stop_binary &&
                 (stop_binary->op == BinaryOperator::LessThan || stop_binary->op == BinaryOperator::LessThanEqual) &&
                 loop->loopVars[0]->getInitializer() &&
-                constant_integer(*loop->loopVars[0]->getInitializer()) == 0)
+                constant_integer(*loop->loopVars[0]->getInitializer()).value_or(-1) >= 0)
             {
+                const uint32_t loop_start = uint32_t(*constant_integer(*loop->loopVars[0]->getInitializer()));
                 auto strip_conversions = [](const Expression* expression) {
                     while (const auto* conversion = expression->as_if<ConversionExpression>())
                         expression = &conversion->operand();
@@ -7280,6 +7281,9 @@ struct ModuleImporter
                         if (!stop_right->type->isSigned() && limit_bits && limit_bits < 20)
                             dynamic_iteration_limit = 1u << limit_bits;
                     }
+                    if (dynamic_iteration_limit)
+                        dynamic_iteration_limit = dynamic_iteration_limit > loop_start ?
+                                                      dynamic_iteration_limit - loop_start : 1;
                 }
             }
             if (!dynamic_iteration_limit)
@@ -10088,18 +10092,22 @@ struct ModuleImporter
             {
                 const ValueSymbol* loop_variable = nullptr;
                 bool starts_at_zero = false;
+                std::optional<int64_t> loop_start;
                 if (loop->loopVars.size() == 1)
                 {
                     loop_variable = loop->loopVars[0];
-                    starts_at_zero = loop_variable->getInitializer() &&
-                                     constant_integer(*loop_variable->getInitializer()) == 0;
+                    if (loop_variable->getInitializer())
+                        loop_start = constant_integer(*loop_variable->getInitializer());
+                    starts_at_zero = loop_start && *loop_start >= 0;
                 }
                 else if (loop->initializers.size() == 1)
                 {
                     const auto* initializer = loop->initializers[0]->as_if<AssignmentExpression>();
                     const auto* named = initializer ? initializer->left().as_if<NamedValueExpression>() : nullptr;
                     loop_variable = named ? &named->symbol : nullptr;
-                    starts_at_zero = initializer && constant_integer(initializer->right()) == 0;
+                    if (initializer)
+                        loop_start = constant_integer(initializer->right());
+                    starts_at_zero = loop_start && *loop_start >= 0;
                 }
                 const auto* stop_variable = strip_conversions(&stop_binary->left())->as_if<NamedValueExpression>();
                 const Expression* step_expression = strip_conversions(loop->steps[0]);
@@ -10123,6 +10131,9 @@ struct ModuleImporter
                         if (!stop_right->type->isSigned() && limit_bits && limit_bits < 20)
                             dynamic_iteration_limit = 1u << limit_bits;
                     }
+                    if (dynamic_iteration_limit && *loop_start > 0)
+                        dynamic_iteration_limit = dynamic_iteration_limit > uint64_t(*loop_start) ?
+                                                      dynamic_iteration_limit - uint32_t(*loop_start) : 1;
                 }
             }
             if (!dynamic_iteration_limit)
