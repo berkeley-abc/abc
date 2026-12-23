@@ -2968,6 +2968,53 @@ struct ModuleImporter
                     return operand;
                 return sn_module_add_operator(module, SN_CAST, bits, call->type->isSigned(), 1, &operand, nullptr);
             }
+            if (call->isSystemCall() && call->arguments().size() == 1 &&
+                (name == "$countones" || name == "$onehot" || name == "$onehot0"))
+            {
+                sn_obj_id_t operand = lower_expression(*call->arguments()[0]);
+                uint32_t result_bits = width(*call->type);
+                uint32_t operand_bits = operand == SN_INVALID_ID ? 0 : sn_obj_width(module, operand);
+                if (!operand_bits || !result_bits)
+                    return SN_INVALID_ID;
+                // Sum the bits in a balanced adder tree wide enough for the count, then fit the result type.
+                uint32_t count_bits = 1;
+                while ((uint64_t(1) << count_bits) <= operand_bits)
+                    count_bits++;
+                std::vector<sn_obj_id_t> terms;
+                for (uint32_t bit = 0; bit < operand_bits; bit++)
+                {
+                    sn_obj_id_t slice = sn_module_add_slice(module, operand, int32_t(bit), int32_t(bit), nullptr);
+                    terms.push_back(sn_module_add_operator(module, SN_CAST, count_bits, false, 1, &slice, nullptr));
+                }
+                while (terms.size() > 1)
+                {
+                    std::vector<sn_obj_id_t> next;
+                    for (size_t i = 0; i + 1 < terms.size(); i += 2)
+                    {
+                        sn_obj_id_t fanins[2] = {terms[i], terms[i + 1]};
+                        next.push_back(sn_module_add_operator(module, SN_ADD, count_bits, false, 2, fanins, nullptr));
+                    }
+                    if (terms.size() % 2)
+                        next.push_back(terms.back());
+                    terms = std::move(next);
+                }
+                sn_obj_id_t count = terms[0];
+                if (name != "$countones")
+                {
+                    std::vector<uint32_t> one_words(sn_const_word_count(count_bits));
+                    one_words[0] = 1;
+                    sn_obj_id_t one = sn_module_add_const(module, count_bits, false, one_words.data(), nullptr);
+                    sn_obj_id_t fanins[2] = {count, one};
+                    count = sn_module_add_operator(module, name == "$onehot" ? SN_EQ : SN_LE, 1, false, 2, fanins,
+                                                   nullptr);
+                }
+                // Widen as unsigned first: casting straight to a signed type would sign-extend the count.
+                if (sn_obj_width(module, count) != result_bits)
+                    count = sn_module_add_operator(module, SN_CAST, result_bits, false, 1, &count, nullptr);
+                if (call->type->isSigned())
+                    count = sn_module_add_operator(module, SN_CAST, result_bits, true, 1, &count, nullptr);
+                return count;
+            }
             if (!call->isSystemCall())
             {
                 const SubroutineSymbol* subroutine = std::get<0>(call->subroutine);
