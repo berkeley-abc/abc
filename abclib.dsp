@@ -7554,6 +7554,10 @@ SOURCE=.\src\aig\gia\giaLutCas.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\aig\gia\giaLutMul.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\aig\gia\giaMulFind3.c
 # End Source File
 # End Group

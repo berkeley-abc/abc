@@ -16,6 +16,8 @@
 
 ***********************************************************************/
 
+#include <errno.h>
+#include <limits.h>
 #include "abcc.h"
 #include "bool/lms/lms.h"
 #include "base/main/mainInt.h"
@@ -32,6 +34,7 @@ ABC_NAMESPACE_IMPL_START
 ///                           DECLARATIONS                           ///
 ////////////////////////////////////////////////////////////////////////
 
+static int Abc_CommandLutMul                 ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutAbsorb              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutResyn               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandLutpack                ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -89,6 +92,7 @@ static int Abc_CommandAbc9Trace              ( Abc_Frame_t * pAbc, int argc, cha
 ***********************************************************************/
 void Abc_InitMapLut( Abc_Frame_t * pAbc )
 {
+    Cmd_CommandAdd( pAbc, "Synthesis",    "lutmul",        Abc_CommandLutMul,           0 );
     Cmd_CommandAdd( pAbc, "Synthesis",    "lutabsorb",     Abc_CommandLutAbsorb,        1 );
     Cmd_CommandAdd( pAbc, "Synthesis",    "lutresyn",      Abc_CommandLutResyn,         1 );
     Cmd_CommandAdd( pAbc, "Synthesis",    "lutpack",       Abc_CommandLutpack,          1 );
@@ -135,6 +139,76 @@ void Abc_InitMapLut( Abc_Frame_t * pAbc )
 ////////////////////////////////////////////////////////////////////////
 ///                       FUNCTION DEFINITIONS                       ///
 ////////////////////////////////////////////////////////////////////////
+
+/**Function*************************************************************
+
+  Synopsis    [Generates an exact small LUT multiplier in structural Verilog.]
+
+  Description [Based on work by Aleksandr Andriasyan.]
+
+  SideEffects []
+
+  SeeAlso     []
+
+***********************************************************************/
+static int Abc_CommandLutMul( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    extern int Gia_ManLutMul( const char *, int, int, int, int, int, int, const char * );
+    int c, nBits = 4, nConfLimit = 0, fDelay = 0, fPack = 1, fSat = 0, fVerbose = 0;
+    const char * pMode = "unsigned";
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "NMCdpsvh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'N':
+        case 'C':
+        {
+            char * pEnd;
+            long Value;
+            if ( globalUtilOptind >= argc )
+                goto usage;
+            errno = 0;
+            Value = strtol( argv[globalUtilOptind], &pEnd, 10 );
+            if ( errno || pEnd == argv[globalUtilOptind++] || *pEnd || Value < 0 || Value > INT_MAX )
+                goto usage;
+            if ( c == 'N' )
+                nBits = (int)Value;
+            else
+                nConfLimit = (int)Value;
+            break;
+        }
+        case 'M':
+            if ( globalUtilOptind >= argc )
+                goto usage;
+            pMode = argv[globalUtilOptind++];
+            break;
+        case 'd': fDelay ^= 1; break;
+        case 'p': fPack ^= 1; break;
+        case 's': fSat ^= 1; break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if ( nBits < 4 || nBits > 6 || argc != globalUtilOptind + 1 || (nConfLimit && !fSat) )
+        goto usage;
+    return Gia_ManLutMul( pMode, nBits, fDelay, fPack, fSat, nConfLimit, fVerbose, argv[globalUtilOptind] );
+usage:
+    Abc_Print( -2, "usage: lutmul [-NC <num>] [-M <mode>] [-dpsvh] <file.v>\n" );
+    Abc_Print( -2, "\t            generates a small multiplier using Aleksandr Andriasyan's decompositions\n" );
+    Abc_Print( -2, "\t-N <num>  : operand width (4, 5 or 6) [default = 4]\n" );
+    Abc_Print( -2, "\t-M <mode> : unsigned, signed, signmag, fp4-exact or fp4-fixed [default = unsigned]\n" );
+    Abc_Print( -2, "\t            FP4 uses E2M1 and produces a 9-bit sign-magnitude or signed product scaled by 4\n" );
+    Abc_Print( -2, "\t-C <num>  : SAT conflict limit (0 = unlimited) [default = 0]\n" );
+    Abc_Print( -2, "\t-d        : toggle depth-oriented fp4-fixed decomposition [default = no]\n" );
+    Abc_Print( -2, "\t-p        : toggle packing adjacent compatible LUTs into LUT6_2 [default = yes]\n" );
+    Abc_Print( -2, "\t-s        : toggle SAT synthesis of encoders (4-bit signmag and FP4) [default = no]\n" );
+    Abc_Print( -2, "\t-v        : toggle verbose output [default = no]\n" );
+    Abc_Print( -2, "\t-h        : print the command usage\n" );
+    Abc_Print( -2, "\t<file.v>  : output structural Verilog using LUT6 and LUT6_2\n" );
+    Abc_Print( -2, "\tExample: lutmul -M signmag -s -v mul4.v\n" );
+    return 1;
+}
 
 /**Function*************************************************************
 
