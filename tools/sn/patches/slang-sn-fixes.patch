@@ -71,6 +71,30 @@ index e057f6fea..a3a2bd75a 100644
 +        }
          if (childIt == node->childNodes.end())
              return nullptr;
+diff --git a/source/ast/ElabVisitors.h b/source/ast/ElabVisitors.h
+index 5f2d33a47..01be6eb9b 100644
+--- a/source/ast/ElabVisitors.h
++++ b/source/ast/ElabVisitors.h
+@@ -372,14 +372,17 @@ struct DiagnosticVisitor : public ASTVisitor<DiagnosticVisitor> {
+         if (!visitInstances || !handleDefault(symbol))
+             return;
+ 
+-        symbol.makeDefaultInstance();
++        // Legacy synthesis: an unused declaration's default-argument check (e.g. "clk=null") is irrelevant.
++        if (!symbol.getCompilation().hasFlag(CompilationFlags::SnLegacy))
++            symbol.makeDefaultInstance();
+     }
+ 
+     void handle(const PropertySymbol& symbol) {
+         if (!visitInstances || !handleDefault(symbol))
+             return;
+ 
+-        symbol.makeDefaultInstance();
++        if (!symbol.getCompilation().hasFlag(CompilationFlags::SnLegacy))
++            symbol.makeDefaultInstance();
+     }
+ 
+     void handle(const LetDeclSymbol& symbol) {
 diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
 index 104b5046c..ae969309b 100644
 --- a/source/ast/Expression.cpp
