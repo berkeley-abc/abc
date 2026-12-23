@@ -1823,11 +1823,13 @@ struct ModuleImporter
 
     sn_obj_id_t lower_sparse_indexed_part(sn_obj_id_t value, sn_obj_id_t base, ConstantRange value_range,
                                           uint32_t result_bits, RangeSelectionKind selection_kind,
-                                          bool base_is_signed)
+                                          bool base_is_signed, uint32_t element_bits = 1)
     {
         std::vector<uint32_t> zero_words(sn_const_word_count(result_bits));
         sn_obj_id_t zero = sn_module_add_const(module, result_bits, false, zero_words.data(), nullptr);
-        int64_t padding = int64_t(result_bits) - 1;
+        // The selection counts elements, each of which can be a multi-bit word.
+        uint32_t element_count = result_bits / element_bits;
+        int64_t padding = int64_t(element_count) - 1;
         int64_t first = std::max<int64_t>(INT32_MIN, int64_t(value_range.lower()) - padding);
         int64_t last = std::min<int64_t>(INT32_MAX, int64_t(value_range.upper()) + padding);
         std::vector<std::pair<int64_t, sn_obj_id_t>> alternatives;
@@ -1835,33 +1837,35 @@ struct ModuleImporter
         {
             if (!index_is_representable(base_index, sn_obj_width(module, base), base_is_signed))
                 continue;
-            auto selected = ConstantRange::getIndexedRange(int32_t(base_index), int32_t(result_bits),
+            auto selected = ConstantRange::getIndexedRange(int32_t(base_index), int32_t(element_count),
                                                            value_range.isDescending(),
                                                            selection_kind == RangeSelectionKind::IndexedUp);
             if (!selected)
                 continue;
             bool overlaps = false;
             std::vector<sn_obj_id_t> bits;
-            bits.reserve(result_bits);
-            for (uint32_t offset = 0; offset < result_bits; offset++)
+            bits.reserve(element_count);
+            for (uint32_t offset = 0; offset < element_count; offset++)
             {
                 int64_t index = selected->left >= selected->right ? int64_t(selected->right) + offset
                                                                   : int64_t(selected->right) - offset;
                 if (index >= INT32_MIN && index <= INT32_MAX && value_range.containsPoint(int32_t(index)))
                 {
                     int32_t physical = value_range.translateIndex(int32_t(index));
-                    bits.push_back(sn_module_add_slice(module, value, physical, physical, nullptr));
+                    int32_t low = physical * int32_t(element_bits);
+                    bits.push_back(
+                        sn_module_add_slice(module, value, low + int32_t(element_bits) - 1, low, nullptr));
                     overlaps = true;
                 }
                 else
                 {
-                    const uint32_t zero_word = 0;
-                    bits.push_back(sn_module_add_const(module, 1, false, &zero_word, nullptr));
+                    std::vector<uint32_t> element_zero(sn_const_word_count(element_bits));
+                    bits.push_back(sn_module_add_const(module, element_bits, false, element_zero.data(), nullptr));
                 }
             }
             if (overlaps)
                 alternatives.emplace_back(base_index,
-                                          sn_module_add_concat(module, result_bits, bits.data(), nullptr));
+                                          sn_module_add_concat(module, element_count, bits.data(), nullptr));
         }
         return lower_sparse_selection(base, alternatives, zero);
     }
@@ -3862,7 +3866,12 @@ struct ModuleImporter
                 sn_obj_id_t value = lower_expression(select->value());
                 sn_obj_id_t base = lower_expression(select->left());
                 uint32_t result_bits = width(*select->type);
-                uint32_t selected_bits = uint32_t(*right);
+                // The selection counts elements, each of which can be a multi-bit word.
+                const Type* selected_element_type = select->value().type->getArrayElementType();
+                uint32_t selected_element_bits = selected_element_type ? width(*selected_element_type) : 1;
+                if (!selected_element_bits || uint64_t(*right) * selected_element_bits > UINT32_MAX)
+                    return SN_INVALID_ID;
+                uint32_t selected_bits = uint32_t(*right) * selected_element_bits;
                 if (value == SN_INVALID_ID || base == SN_INVALID_ID || !result_bits)
                 {
                     SourceLocation location = source_manager->getFullyOriginalLoc(select->sourceRange.start());
@@ -3898,13 +3907,19 @@ struct ModuleImporter
                     !index_is_representable(adjustment, sn_obj_width(module, base), false))
                     return extend_result(lower_sparse_indexed_part(value, base, value_range, selected_bits,
                                                                    select->getSelectionKind(),
-                                                                   select->left().type->isSigned()));
+                                                                   select->left().type->isSigned(),
+                                                                   selected_element_bits));
                 if (adjustment < 0 || uint64_t(adjustment) > UINT32_MAX)
                 {
                     std::fprintf(stderr, "sn-slang: dynamic indexed part-select has unsupported array bounds\n");
                     return SN_INVALID_ID;
                 }
 
+                if (selected_element_bits > 1 && sn_obj_width(module, base) < 32)
+                {
+                    uint32_t extended_bits = 32;
+                    base = sn_module_add_operator(module, SN_CAST, extended_bits, false, 1, &base, nullptr);
+                }
                 uint32_t selector_bits = sn_obj_width(module, base);
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
@@ -3919,6 +3934,16 @@ struct ModuleImporter
                 sn_obj_id_t left_fanins[2] = {compare_fanins[1], compare_fanins[0]};
                 sn_obj_id_t left_offset =
                     sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, left_fanins, nullptr);
+                if (selected_element_bits > 1)
+                {
+                    std::vector<uint32_t> scale_words(sn_const_word_count(selector_bits));
+                    scale_words[0] = selected_element_bits;
+                    sn_obj_id_t scale = sn_module_add_const(module, selector_bits, false, scale_words.data(), nullptr);
+                    sn_obj_id_t right_scale[2] = {right_offset, scale};
+                    right_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, right_scale, nullptr);
+                    sn_obj_id_t left_scale[2] = {left_offset, scale};
+                    left_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, left_scale, nullptr);
+                }
                 sn_obj_id_t right_shift_fanins[2] = {value, right_offset};
                 sn_obj_id_t shifted_right = sn_module_add_operator(module, SN_SHR, sn_obj_width(module, value),
                                                                     false, 2, right_shift_fanins, nullptr);
@@ -8281,21 +8306,36 @@ struct ModuleImporter
                 uint32_t element_width = element_type ? width(*element_type) : 0;
                 if (element_width && target.symbol->getType().hasFixedRange())
                 {
-                    uint32_t ordinal = target.offset / element_width;
-                    uint32_t element_offset = target.offset % element_width;
+                    // A write can span several whole array elements, for example data[n * 2 +: 2]. Keep
+                    // it element-wise, like the collected targets, instead of replacing the whole variable.
+                    uint32_t first = target.offset / element_width;
+                    uint32_t last = (uint64_t(target.offset) + value_width - 1) / element_width;
                     ConstantRange range = target.symbol->getType().getFixedRange();
-                    if (ordinal < uint32_t(range.width()) && element_offset + value_width <= element_width)
+                    const Type* child = element_type->getArrayElementType();
+                    auto element_at = [&](uint32_t ordinal) {
+                        return SelectedValue{target.symbol, range.isDescending() ? int64_t(range.right) + ordinal
+                                                                                 : int64_t(range.right) - ordinal};
+                    };
+                    bool element_wise = last < uint32_t(range.width());
+                    for (uint32_t ordinal = first; element_wise && ordinal <= last; ordinal++)
+                        element_wise = has_selected_target(environment, element_at(ordinal)) ||
+                                       (child && width(*child) > 1);
+                    if (element_wise)
                     {
-                        int64_t index = range.isDescending() ? int64_t(range.right) + ordinal
-                                                             : int64_t(range.right) - ordinal;
-                        SelectedValue selected{target.symbol, index};
-                        const Type* child = element_type->getArrayElementType();
-                        if (has_selected_target(environment, selected) || (child && width(*child) > 1))
+                        for (uint32_t ordinal = first; ordinal <= last; ordinal++)
                         {
-                            if (!write_selected_span(environment, selected, element_offset, target.rhs, condition))
+                            uint32_t low = std::max(target.offset, ordinal * element_width);
+                            uint32_t high = std::min(target.offset + value_width, (ordinal + 1) * element_width);
+                            sn_obj_id_t part = high - low == value_width
+                                                   ? target.rhs
+                                                   : sn_module_add_slice(module, target.rhs,
+                                                                         int32_t(high - target.offset - 1),
+                                                                         int32_t(low - target.offset), nullptr);
+                            if (!write_selected_span(environment, element_at(ordinal), low - ordinal * element_width,
+                                                     part, condition))
                                 return false;
-                            continue;
                         }
+                        continue;
                     }
                 }
                 bit_targets.reserve(value_width);
