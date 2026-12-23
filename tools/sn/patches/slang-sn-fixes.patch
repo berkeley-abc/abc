@@ -71,6 +71,59 @@ index e057f6fea..a3a2bd75a 100644
 +        }
          if (childIt == node->childNodes.end())
              return nullptr;
+diff --git a/include/slang/ast/Bitstream.h b/include/slang/ast/Bitstream.h
+index d0cbd79cc..d181eac74 100644
+--- a/include/slang/ast/Bitstream.h
++++ b/include/slang/ast/Bitstream.h
+@@ -45,7 +45,8 @@ public:
+                             SourceRange assignmentRange, const ASTContext& context);
+ 
+     /// Compile-time check that bit-streaming cast on a streaming operator is valid.
+-    static bool isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg);
++    static bool isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg,
++                                bool allowNarrowStream = false);
+ 
+     /// Checks that the given type is accessible for bit-stream casting from the provided
+     /// scope. This is always true unless the type is a class type with private or protected
+diff --git a/source/ast/Bitstream.cpp b/source/ast/Bitstream.cpp
+index 2bb86cb60..12fecc0f3 100644
+--- a/source/ast/Bitstream.cpp
++++ b/source/ast/Bitstream.cpp
+@@ -603,12 +603,17 @@ bool Bitstream::canBeSource(const Type& target, const StreamingConcatenationExpr
+     return true;
+ }
+ 
+-bool Bitstream::isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg) {
++bool Bitstream::isBitstreamCast(const Type& type, const StreamingConcatenationExpression& arg,
++                                bool allowNarrowStream) {
+     if (!type.isBitstreamType(true))
+         return false;
+ 
+-    if (type.isFixedSize() && arg.isFixedSize())
++    if (type.isFixedSize() && arg.isFixedSize()) {
++        // Legacy synthesis extension: allow a narrower stream to be cast to a wider integral type.
++        if (allowNarrowStream && type.isIntegral() && arg.getBitstreamWidth() < type.getBitstreamWidth())
++            return true;
+         return type.getBitstreamWidth() == arg.getBitstreamWidth();
++    }
+ 
+     return dynamicSizesMatch(type, arg);
+ }
+diff --git a/source/ast/expressions/ConversionExpression.cpp b/source/ast/expressions/ConversionExpression.cpp
+index 3e1f4b11a..372242bd7 100644
+--- a/source/ast/expressions/ConversionExpression.cpp
++++ b/source/ast/expressions/ConversionExpression.cpp
+@@ -334,8 +334,8 @@ Expression& ConversionExpression::fromSyntax(Compilation& comp, const CastExpres
+         }
+ 
+         if (operand->kind == ExpressionKind::Streaming) {
+-            if (!Bitstream::isBitstreamCast(*type,
+-                                            operand->as<StreamingConcatenationExpression>())) {
++            if (!Bitstream::isBitstreamCast(*type, operand->as<StreamingConcatenationExpression>(),
++                                            comp.hasFlag(CompilationFlags::SnLegacy))) {
+                 auto& diag = context.addDiag(diag::BadStreamCast, syntax.apostrophe.location());
+                 diag << *type;
+                 diag << targetExpr.sourceRange << operand->sourceRange;
 diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
 index 104b5046c..ae969309b 100644
 --- a/source/ast/Expression.cpp
