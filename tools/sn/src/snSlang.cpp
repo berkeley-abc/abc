@@ -5724,6 +5724,101 @@ struct ModuleImporter
         return decrements ? std::optional<uint32_t>(uint32_t(*initial) + 1) : std::nullopt;
     }
 
+    // `i < N && <dynamic>` (or `i >= N && <dynamic>` when counting down) ends no later than the constant conjunct
+    // does. The limit is the number of iterations the conjunct allows for the constant step of the loop variable.
+    std::optional<uint32_t> conjunct_loop_limit(const ForLoopStatement& loop) const
+    {
+        if (loop.steps.size() != 1 || !loop.stopExpr)
+            return std::nullopt;
+        const ValueSymbol* loop_variable = nullptr;
+        const Expression* initializer = nullptr;
+        if (loop.loopVars.size() == 1)
+        {
+            loop_variable = loop.loopVars[0];
+            initializer = loop_variable->getInitializer();
+        }
+        else if (loop.loopVars.empty() && loop.initializers.size() == 1)
+        {
+            const auto* assignment = loop.initializers[0]->as_if<AssignmentExpression>();
+            const auto* named = assignment ? assignment->left().as_if<NamedValueExpression>() : nullptr;
+            loop_variable = named ? &named->symbol : nullptr;
+            initializer = assignment ? &assignment->right() : nullptr;
+        }
+        auto initial = initializer ? constant_integer(*initializer) : std::nullopt;
+        if (!loop_variable || !initial || *initial < -1000000 || *initial > 1000000)
+            return std::nullopt;
+        auto strip = [](const Expression* expression) {
+            while (const auto* conversion = expression->as_if<ConversionExpression>())
+                expression = &conversion->operand();
+            return expression;
+        };
+        auto is_loop_variable = [&](const Expression* expression) {
+            const auto* named = strip(expression)->as_if<NamedValueExpression>();
+            return named && &named->symbol == loop_variable;
+        };
+        // The constant amount the step adds to the loop variable.
+        std::optional<int64_t> delta;
+        const Expression* step = strip(loop.steps[0]);
+        if (const auto* unary = step->as_if<UnaryExpression>())
+        {
+            if (is_loop_variable(&unary->operand()))
+            {
+                if (unary->op == UnaryOperator::Preincrement || unary->op == UnaryOperator::Postincrement)
+                    delta = 1;
+                else if (unary->op == UnaryOperator::Predecrement || unary->op == UnaryOperator::Postdecrement)
+                    delta = -1;
+            }
+        }
+        else if (const auto* assignment = step->as_if<AssignmentExpression>())
+        {
+            if (is_loop_variable(&assignment->left()))
+            {
+                // A compound assignment is lowered to `lhs = <lvalue> op rhs`, so both forms have a binary right side.
+                const auto* binary = strip(&assignment->right())->as_if<BinaryExpression>();
+                bool from_variable = assignment->isCompound() || (binary && is_loop_variable(&binary->left()));
+                if (binary && from_variable &&
+                    (binary->op == BinaryOperator::Add || binary->op == BinaryOperator::Subtract))
+                {
+                    if (auto amount = constant_integer(binary->right()))
+                        delta = binary->op == BinaryOperator::Add ? *amount : -*amount;
+                }
+            }
+        }
+        if (!delta || *delta == 0 || *delta > 1000000 || *delta < -1000000)
+            return std::nullopt;
+        std::optional<uint32_t> limit;
+        auto visit = [&](auto&& self, const Expression* expression) -> void {
+            const auto* binary = strip(expression)->as_if<BinaryExpression>();
+            if (!binary)
+                return;
+            if (binary->op == BinaryOperator::LogicalAnd)
+            {
+                self(self, &binary->left());
+                self(self, &binary->right());
+                return;
+            }
+            if (!is_loop_variable(&binary->left()))
+                return;
+            auto bound = constant_integer(binary->right());
+            if (!bound || *bound < -1000000 || *bound > 1000000)
+                return;
+            // Distance from the first value to the first value that fails the comparison.
+            int64_t distance;
+            if (*delta > 0 && (binary->op == BinaryOperator::LessThan || binary->op == BinaryOperator::LessThanEqual))
+                distance = *bound - *initial + (binary->op == BinaryOperator::LessThanEqual ? 1 : 0);
+            else if (*delta < 0 &&
+                     (binary->op == BinaryOperator::GreaterThan || binary->op == BinaryOperator::GreaterThanEqual))
+                distance = *initial - *bound + (binary->op == BinaryOperator::GreaterThanEqual ? 1 : 0);
+            else
+                return;
+            int64_t stride = *delta > 0 ? *delta : -*delta;
+            uint32_t count = distance <= 0 ? 0 : uint32_t((distance + stride - 1) / stride);
+            limit = limit ? std::min(*limit, count) : count;
+        };
+        visit(visit, loop.stopExpr);
+        return limit;
+    }
+
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -7284,6 +7379,8 @@ struct ModuleImporter
             }
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop).value_or(0);
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
@@ -10127,6 +10224,8 @@ struct ModuleImporter
             }
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop).value_or(0);
 
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
