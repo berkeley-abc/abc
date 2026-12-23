@@ -631,11 +631,11 @@ Gia_Man_t * Gia_ManSifPerform( Gia_Man_t * p, int nLutSize, int fEvalOnly, int f
         Vec_IntFree( vCuts );
         Vec_IntFree( vTimes );
         printf( "Combinational delay (%d) cannot be improved.\n", CombD );
-        return Gia_ManDup( p );
+        return fEvalOnly ? NULL : Gia_ManDup( p );
     }
     Status = Gia_ManSifCheckPeriod( p, vCuts, vTimes, nLutSize, Upper, &nIters );
     assert( Status );
-    Status = Gia_ManSifDeriveMapping( p, vCuts, vTimes, nLutSize, Upper, fVerbose );
+    // Evaluation needs only the cuts. Leave the input mapping intact.
     if ( fEvalOnly )
     {
         printf( "Optimized level %2d  (%6.2f %% less than comb level %2d).  LUT size = %d.  Area estimate = %d.\n", 
@@ -643,9 +643,14 @@ Gia_Man_t * Gia_ManSifPerform( Gia_Man_t * p, int nLutSize, int fEvalOnly, int f
         printf( "The command is invoked in the evaluation mode. Retiming is not performed.\n" );
     }
     else
+    {
+        Gia_ManSifDeriveMapping( p, vCuts, vTimes, nLutSize, Upper, fVerbose );
         pNew = Gia_ManSifTransform( p, vCuts, vTimes, nLutSize, Upper, fVerbose );
+    }
     Vec_IntFree( vCuts );
     Vec_IntFree( vTimes );
+    if ( !pNew )
+        return NULL;
     //Gia_ManTransferTiming( pNew, p );
     if ( p->vNamesIn ) {
         char * pName; int i;

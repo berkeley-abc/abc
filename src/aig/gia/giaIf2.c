@@ -24,6 +24,7 @@
 #include "misc/tim/tim.h"
 #include "misc/util/utilTruth.h"
 #include <limits.h>
+#include <math.h>
 
 ABC_NAMESPACE_IMPL_START
 
@@ -32,6 +33,7 @@ ABC_NAMESPACE_IMPL_START
 ////////////////////////////////////////////////////////////////////////
 
 #define IF2_LEAF_MAX  6
+#define IF2_BANK_MAX  8
 #define IF2_CUT_MAX  32
 #define IF2_INFINITY ((float)1.0e20)
 #define IF2_EPSILON  ((float)0.005)
@@ -55,6 +57,8 @@ struct If2_Man_t_
     If2_Par_t *     pPars;
     abctime         Deadline;
     int             fStopped;
+    float *         pDelayMin;    // minimum delay requested by the compact mapper
+    int             fOverflow;    // local leaf set did not fit in a word
     Tim_Man_t *     pTim;
     If2_Cut_t *     pCuts;
     If2_Cut_t *     pBest;
@@ -75,6 +79,7 @@ struct If2_Man_t_
     Vec_Int_t *     vAreaNodes;
     word            AreaMasks[128];
     int             AreaCounts[128], AreaEdges[128], AreaHash[256], nAreaGroups;
+    int *           pBankIds;     // scratch bank for each live signal
     int *           pBankLeaves;
     word *          pBankMasks;
     unsigned char * pBankSize;
@@ -424,8 +429,17 @@ static inline void If2_CutScore( If2_Man_t * p, If2_Cut_t * pCut )
         Delay = Abc_MaxFloat( Delay, pLeaf->Delay );
         if ( p->fExact ) continue;
         Div = p->Mode == 2 ? (p->pRefs[Id] ? 0 : 1) : (p->pRefs[Id] ? p->pInvRefs[Id] : 1);
-        Flow += pLeaf->Flow * Div;
-        Edge += pLeaf->Edge * Div;
+        if ( p->pDelayMin )
+        {
+            // Use one rounding in compact mode, including its explicit-list fallback.
+            Flow = fmaf( pLeaf->Flow, Div, Flow );
+            Edge = fmaf( pLeaf->Edge, Div, Edge );
+        }
+        else
+        {
+            Flow += pLeaf->Flow * Div;
+            Edge += pLeaf->Edge * Div;
+        }
     }
     pCut->Delay = Delay + (float)(pCut->nLeaves > 1);
     if ( p->fExact )
@@ -780,6 +794,8 @@ static void If2_ManRequired( If2_Man_t * p )
     Gia_ManForEachCo( p->pGia, pObj, i )
         Delay = Abc_MaxFloat( Delay, If2_ObjBest(p, Gia_ObjFaninId0p(p->pGia, pObj))->Delay );
     p->pPars->Delay = Delay;
+    if ( p->pDelayMin && (!p->Round || Delay < *p->pDelayMin) )
+        *p->pDelayMin = Delay;
     // Area recovery must not spend a depth improvement found during seeding.
     if ( p->Round == 0 )
         p->Target = Abc_MaxFloat( Delay, p->pPars->DelayTarget );
@@ -996,6 +1012,20 @@ IF2_INLINE void If2_BitScore( If2_Man_t * p, If2_BCut_t * Cut, int * Palette, fl
     word Bits;
     int i;
     float Delay = 0, Flow = (float)(Cut->Size > 1), Edge = Cut->Size > 1 ? (float)Cut->Size : 0;
+    // Keep the list mapper's scoring order for wide banks. Precomputing
+    // each product rounds it before the sum on machines with fused MAC.
+    if ( p->pPars->nCutsMax > 4 )
+    {
+        If2_Cut_t Temp;
+        Temp.nLeaves = 0;
+        for ( Bits = Cut->Mask; Bits; Bits &= Bits-1 )
+            Temp.Leaves[Temp.nLeaves++] = Palette[If2_FirstBit(Bits)];
+        If2_CutScore( p, &Temp );
+        Cut->Delay = Temp.Delay;
+        Cut->Flow = Temp.Flow;
+        Cut->Edge = Temp.Edge;
+        return;
+    }
     for ( Bits = Cut->Mask; Bits; Bits &= Bits-1 )
     {
         i = If2_FirstBit(Bits);
@@ -1064,22 +1094,25 @@ IF2_INLINE int If2_BitKeep( If2_Man_t * p, If2_BCut_t * Set, int nCuts, If2_BCut
 ***********************************************************************/
 static void If2_ObjMapBits( If2_Man_t * p, int Id )
 {
-    If2_BCut_t Set[4], Cut, Fast, Winner;
+    If2_BCut_t Set[IF2_BANK_MAX], Cut, Fast, Winner;
     If2_Cut_t * pOld = If2_ObjBest(p, Id);
     Gia_Obj_t * pObj = Gia_ManObj(p->pGia, Id);
     int Id0 = Gia_ObjFaninId0(pObj, Id), Id1 = Gia_ObjFaninId1(pObj, Id);
     int n0 = p->pCounts[Id0], n1 = p->pCounts[Id1], nCuts = 0;
-    word Masks[11], Mask;
+    int Slot0 = p->pBankIds ? p->pBankIds[Id0] : Id0;
+    int Slot1 = p->pBankIds ? p->pBankIds[Id1] : Id1;
+    int Slot  = p->pBankIds ? p->pBankIds[Id] : Id;
+    word Masks[2*IF2_BANK_MAX+3], Mask; // both banks, two units and the old cut
     int Palette[64], nPalette = 0, i, j, k, n, Leaf, fReferenced = p->pRefs[Id] > 0;
     float Costs[64][3], Div, Area, Edge, Required = p->pPars->fArea ? IF2_INFINITY : p->pRequired[Id];
     p->fExact = p->Mode == 2 && fReferenced;
     Fast.Size = -1;
     {
-        int * Pal0 = p->pBankLeaves + (size_t)Id0*p->pPars->nCutsMax*6;
-        int * Pal1 = p->pBankLeaves + (size_t)Id1*p->pPars->nCutsMax*6;
-        word * Bank0 = p->pBankMasks + (size_t)Id0*p->pPars->nCutsMax;
-        word * Bank1 = p->pBankMasks + (size_t)Id1*p->pPars->nCutsMax;
-        word Expand0[25], Expand1[25], Bit, Bits;
+        int * Pal0 = p->pBankLeaves + (size_t)Slot0*p->pPars->nCutsMax*6;
+        int * Pal1 = p->pBankLeaves + (size_t)Slot1*p->pPars->nCutsMax*6;
+        word * Bank0 = p->pBankMasks + (size_t)Slot0*p->pPars->nCutsMax;
+        word * Bank1 = p->pBankMasks + (size_t)Slot1*p->pPars->nCutsMax;
+        word Expand0[IF2_BANK_MAX*IF2_LEAF_MAX+1], Expand1[IF2_BANK_MAX*IF2_LEAF_MAX+1], Bit, Bits;
         int nPal0 = p->pBankSize[Id0], nPal1 = p->pBankSize[Id1];
         int nOld = p->Round ? pOld->nLeaves : 0;
         int a = 0, b = 0, o = 0, A, B, O, Add0 = If2_ObjBest(p, Id0)->nLeaves > 1, Add1 = If2_ObjBest(p, Id1)->nLeaves > 1;
@@ -1090,7 +1123,11 @@ static void If2_ObjMapBits( If2_Man_t * p, int Id )
             B = b < nPal1 ? Pal1[b] : (b == nPal1 && Add1 ? Id1 : INT_MAX);
             O = o < nOld ? pOld->Leaves[o] : INT_MAX;
             Leaf = Abc_MinInt(A, Abc_MinInt(B, O));
-            assert(nPalette < 64);
+            if ( nPalette == 64 )
+            {
+                p->fStopped = p->fOverflow = 1;
+                return;
+            }
             Bit = ((word)1) << nPalette;
             Palette[nPalette++] = Leaf;
             if ( A == Leaf ) Expand0[a++] = Bit;
@@ -1112,15 +1149,18 @@ static void If2_ObjMapBits( If2_Man_t * p, int Id )
     }
 
     if ( p->Round && p->Mode != 3 && fReferenced ) If2_CutDeref(p, pOld);
-    for ( i = 0; i < nPalette; i++ )
+    if ( p->pPars->nCutsMax <= 4 )
     {
-        Leaf = Palette[i];
-        Div = p->Mode == 2 ? (p->pRefs[Leaf] ? 0 : 1) : (p->pRefs[Leaf] ? p->pInvRefs[Leaf] : 1);
-        Costs[i][0] = If2_ObjBest(p, Leaf)->Delay;
-        Costs[i][1] = p->fExact ? 0 : If2_ObjBest(p, Leaf)->Flow * Div;
-        Costs[i][2] = p->fExact ? 0 : If2_ObjBest(p, Leaf)->Edge * Div;
+        for ( i = 0; i < nPalette; i++ )
+        {
+            Leaf = Palette[i];
+            Div = p->Mode == 2 ? (p->pRefs[Leaf] ? 0 : 1) : (p->pRefs[Leaf] ? p->pInvRefs[Leaf] : 1);
+            Costs[i][0] = If2_ObjBest(p, Leaf)->Delay;
+            Costs[i][1] = p->fExact ? 0 : If2_ObjBest(p, Leaf)->Flow * Div;
+            Costs[i][2] = p->fExact ? 0 : If2_ObjBest(p, Leaf)->Edge * Div;
+        }
+        if ( p->fExact ) If2_AreaCache(p, Palette, nPalette);
     }
-    if ( p->fExact ) If2_AreaCache(p, Palette, nPalette);
     if ( p->Round && p->Mode != 3 )
     {
         Cut.Mask = Masks[n0+n1]; Cut.Size = pOld->nLeaves;
@@ -1157,8 +1197,8 @@ static void If2_ObjMapBits( If2_Man_t * p, int Id )
         If2_BitScore(p, &Winner, Palette, Costs);
     }
     {
-        int * SavedLeaves = p->pBankLeaves + (size_t)Id*p->pPars->nCutsMax*6;
-        word * SavedMasks = p->pBankMasks + (size_t)Id*p->pPars->nCutsMax;
+        int * SavedLeaves = p->pBankLeaves + (size_t)Slot*p->pPars->nCutsMax*6;
+        word * SavedMasks = p->pBankMasks + (size_t)Slot*p->pPars->nCutsMax;
         word Used = 0, Bits, Expand[64];
         int Count = 0;
         for ( i = 0; i < nCuts; i++ ) Used |= Set[i].Mask;
@@ -1203,6 +1243,7 @@ static void If2_ObjMapGroup( If2_Man_t * p, int Id )
     word Masks[16], Mask, Pair;
     int Palette[64], nPalette = 0, i, j, k, c, n, Leaf, fReferenced = p->pRefs[Id] > 0;
     float Costs[64][3], Div, Area, Edge, Required = p->pPars->fArea ? IF2_INFINITY : p->pRequired[Id];
+    assert( !p->pBankIds );
     p->fExact = p->Mode == 2 && fReferenced;
     Fast.Size = -1;
     {
@@ -1489,10 +1530,13 @@ static void If2_TryLevelCut( If2_Man_t * p, int Root )
     word Adj[64], Fixed[64], Seen, Queue, Bits, Mask;
     int Parent[64], Nodes[64], Id, Id0, Id1, Id2, i, j, k, nNodes = 0, nVerts = 2, Flow = 0, u, v;
     int nCuts, nPalette, Leaf, nNew;
-    int * Palette = p->pBankLeaves ? p->pBankLeaves + (size_t)Root * p->pPars->nCutsMax * 6 : NULL;
-    word * Masks = p->pBankMasks ? p->pBankMasks + (size_t)Root * p->pPars->nCutsMax : NULL;
+    int * Palette;
+    word * Masks;
     float Bound = Abc_MaxFloat( If2_ObjBest( p, Gia_ObjFaninId0( Obj, Root ) )->Delay,
                                 If2_ObjBest( p, Gia_ObjFaninId1( Obj, Root ) )->Delay );
+    assert( !p->pBankIds );
+    Palette = p->pBankLeaves ? p->pBankLeaves + (size_t)Root * p->pPars->nCutsMax * 6 : NULL;
+    Masks = p->pBankMasks ? p->pBankMasks + (size_t)Root * p->pPars->nCutsMax : NULL;
     if ( Gia_ObjIsMux( p->pGia, Obj ) )
         Bound = Abc_MaxFloat( Bound, If2_ObjBest( p, Gia_ObjFaninId2( p->pGia, Root ) )->Delay );
     if ( Bound < 1 || Best->Delay <= Bound + IF2_EPSILON ) return;
@@ -1716,6 +1760,8 @@ static void If2_ManRound( If2_Man_t * p, int Mode )
     p->Mode = Mode;
     p->Limit =
         ( Mode == 1 || ( Mode == 3 && p->pPars->nLutSize <= 4 ) ) ? p->pPars->nCutsMax : Abc_MinInt( 2, p->pPars->nCutsMax );
+    if ( p->pBankIds )
+        p->Limit = p->pPars->nCutsMax;
     if ( Mode == 3 )
     {
         memcpy( p->pRefs, p->pOrigRefs, sizeof( int ) * Gia_ManObjNum( p->pGia ) );
@@ -1755,6 +1801,7 @@ static void If2_ManRound( If2_Man_t * p, int Mode )
                     *If2_ObjCuts( p, i ) = *If2_ObjBest( p, i );
                 else
                 {
+                    assert( !p->pBankIds );
                     p->pBankSize[i] = (unsigned char)( Id > 0 );
                     p->pBankLeaves[(size_t)i * p->pPars->nCutsMax * 6] = Id;
                     p->pBankMasks[(size_t)i * p->pPars->nCutsMax] = Id > 0;
@@ -1768,8 +1815,12 @@ static void If2_ManRound( If2_Man_t * p, int Mode )
                 If2_ObjMapMux( p, i );
             else if ( p->pGroupOffset[i] )
                 If2_ObjMapGroup( p, i );
-            else if ( !p->fTruth && p->pPars->nCutsMax <= 4 )
+            else if ( p->pBankIds || (!p->fTruth && p->pPars->nCutsMax <= 4) )
+            {
                 If2_ObjMapBits( p, i );
+                if ( p->fStopped )
+                    return;
+            }
             else
                 If2_ObjMap( p, i );
             if ( Mode == 0 && !p->pPars->fArea && !p->pTim && !p->pGia->vInArrs && !p->pGia->vCiArrs && !Gia_ManBufNum( p->pGia ) &&
@@ -2199,6 +2250,47 @@ static void If2_InlineCover( If2_Man_t * p )
 
 /**Function*************************************************************
 
+  Synopsis    [Reuses wide cut banks on disjoint live ranges.]
+
+  Description [Inputs have fixed slots across rounds. For ANDs only
+  the immediate fanouts read the candidate banks. The winning cut
+  stays available separately for all later scoring and export.]
+
+***********************************************************************/
+static int If2_ManBanks( If2_Man_t * p )
+{
+    Gia_Man_t * pGia = p->pGia;
+    Vec_Int_t * vFree = Vec_IntAlloc( 128 );
+    int i, k, Id, nBanks = Gia_ManCiNum(pGia) + 1;
+    int * pRefs = ABC_CALLOC( int, Gia_ManObjNum(pGia) );
+    int * pBank = p->pBankIds = ABC_CALLOC( int, Gia_ManObjNum(pGia) );
+    Gia_Obj_t * pObj;
+    Gia_ManForEachCiId( pGia, Id, i )
+        pBank[Id] = i + 1;
+    Gia_ManForEachAnd( pGia, pObj, i )
+    {
+        pRefs[Gia_ObjFaninId0(pObj,i)]++;
+        pRefs[Gia_ObjFaninId1(pObj,i)]++;
+    }
+    Gia_ManForEachAnd( pGia, pObj, i )
+    {
+        pBank[i] = Vec_IntSize(vFree) ? Vec_IntPop(vFree) : nBanks++;
+        for ( k = 0; k < 2; k++ )
+        {
+            Id = k ? Gia_ObjFaninId1(pObj,i) : Gia_ObjFaninId0(pObj,i);
+            if ( !--pRefs[Id] && Gia_ObjIsAnd(Gia_ManObj(pGia,Id)) )
+                Vec_IntPush( vFree, pBank[Id] );
+        }
+        if ( !pRefs[i] )
+            Vec_IntPush( vFree, pBank[i] );
+    }
+    ABC_FREE( pRefs );
+    Vec_IntFree( vFree );
+    return nBanks;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Maps a topologically ordered GIA.]
 
   Description []
@@ -2208,23 +2300,24 @@ static void If2_InlineCover( If2_Man_t * p )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If2_ManPerformMappingCore( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline )
+static Gia_Man_t * If2_ManPerformMappingCore( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline, int nMaskCuts, float * pDelayMin )
 {
     If2_Man_t Man, *p = &Man;
     Gia_Man_t * pNew = NULL;
     Gia_Obj_t * pObj;
-    int i, k, nObjs = Gia_ManObjNum( pGia );
+    int i, k, nObjs = Gia_ManObjNum( pGia ), nBanks;
     abctime clk = Abc_Clock(), clkExport;
     // Box ordering can create a fresh GIA without the original choice phases.
     if ( Gia_ManHasChoices( pGia ) ) Gia_ManSetPhase( pGia );
     memset( p, 0, sizeof( If2_Man_t ) );
     p->pGia = pGia;
     p->Deadline = Deadline;
+    p->pDelayMin = pDelayMin;
     p->pPars = pPars;
     p->fChoices = Gia_ManHasChoices( pGia );
     p->fTruth = pPars->fCutMin || Gia_ManHasChoices( pGia ) || Gia_ManMuxNum( pGia );
     p->pTim = pGia->pManTime ? Tim_ManDup( (Tim_Man_t *)pGia->pManTime, 0 ) : NULL;
-    p->pCuts = p->fTruth || pPars->nCutsMax > 4 ? ABC_ALLOC( If2_Cut_t, (size_t)nObjs * pPars->nCutsMax ) : NULL;
+    p->pCuts = p->fTruth || pPars->nCutsMax > nMaskCuts ? ABC_ALLOC( If2_Cut_t, (size_t)nObjs * pPars->nCutsMax ) : NULL;
     p->pBest = ABC_ALLOC( If2_Cut_t, nObjs );
     p->pCounts = ABC_CALLOC( unsigned char, nObjs );
     p->pLocalMask = p->pCuts ? NULL : ABC_CALLOC( word, nObjs );
@@ -2234,8 +2327,9 @@ static Gia_Man_t * If2_ManPerformMappingCore( Gia_Man_t * pGia, If2_Par_t * pPar
     p->pSkip = ABC_CALLOC( unsigned char, nObjs );
     p->pGroupOffset = ABC_CALLOC( int, nObjs );
     p->vGroupInputs = Vec_IntStart( 1 );
-    p->pBankLeaves = p->pCuts ? NULL : ABC_ALLOC( int, (size_t)nObjs * pPars->nCutsMax * 6 );
-    p->pBankMasks = p->pCuts ? NULL : ABC_ALLOC( word, (size_t)nObjs * pPars->nCutsMax );
+    nBanks = !p->fTruth && pPars->nCutsMax > 4 && pPars->nCutsMax <= nMaskCuts ? If2_ManBanks(p) : nObjs;
+    p->pBankLeaves = p->pCuts ? NULL : ABC_ALLOC( int, (size_t)nBanks * pPars->nCutsMax * 6 );
+    p->pBankMasks = p->pCuts ? NULL : ABC_ALLOC( word, (size_t)nBanks * pPars->nCutsMax );
     p->pBankSize = p->pCuts ? NULL : ABC_CALLOC( unsigned char, nObjs );
     p->vAreaNodes = Vec_IntAlloc( 128 );
     p->pRefs = ABC_CALLOC( int, nObjs );
@@ -2261,9 +2355,10 @@ static Gia_Man_t * If2_ManPerformMappingCore( Gia_Man_t * pGia, If2_Par_t * pPar
             *If2_ObjCuts( p, k ) = *If2_ObjBest( p, k );
         else
         {
+            int Slot = p->pBankIds ? p->pBankIds[k] : k;
             p->pBankSize[k] = 1;
-            p->pBankLeaves[(size_t)k * pPars->nCutsMax * 6] = k;
-            p->pBankMasks[(size_t)k * pPars->nCutsMax] = 1;
+            p->pBankLeaves[(size_t)Slot * pPars->nCutsMax * 6] = k;
+            p->pBankMasks[(size_t)Slot * pPars->nCutsMax] = 1;
         }
         if ( pGia->vCiArrs )
             If2_ObjBest( p, k )->Delay = (float)Vec_IntEntry( pGia->vCiArrs, i );
@@ -2326,6 +2421,7 @@ cleanup:
     ABC_FREE( p->pSkip );
     ABC_FREE( p->pGroupOffset );
     Vec_IntFree( p->vGroupInputs );
+    ABC_FREE( p->pBankIds );
     ABC_FREE( p->pBankLeaves );
     ABC_FREE( p->pBankMasks );
     ABC_FREE( p->pBankSize );
@@ -2339,6 +2435,10 @@ cleanup:
     ABC_FREE( p->pCoRequired );
     Vec_IntFree( p->vStack );
     Vec_IntFree( p->vUndo );
+    // The union of two wide banks can need more than 64 leaf IDs.
+    // Discard the partial rounds and retry once with explicit lists.
+    if ( p->fOverflow && nMaskCuts > 4 )
+        return If2_ManPerformMappingCore( pGia, pPars, Deadline, 4, pDelayMin );
     return pNew;
 }
 
@@ -2473,13 +2573,13 @@ static Gia_Man_t * If2_ManCoarsen( Gia_Man_t * p, int fMux )
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * If2_ManPerformMappingInt( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline )
+static Gia_Man_t * If2_ManPerformMappingInt( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline, float * pDelayMin )
 {
     Gia_Man_t * pCls, * pNew;
     if ( pGia->fGiaSimple || pGia->pManTime || pGia->vCiArrs || pGia->vInArrs || pGia->vCoReqs || pGia->vOutReqs || Gia_ManBufNum(pGia) )
-        return If2_ManPerformMappingCore(pGia, pPars, Deadline);
+        return If2_ManPerformMappingCore(pGia, pPars, Deadline, 4, pDelayMin);
     pCls = If2_ManCoarsen(pGia, Gia_ManHasChoices(pGia) && pPars->nLutSize >= 3);
-    pNew = If2_ManPerformMappingCore(pCls, pPars, Deadline);
+    pNew = If2_ManPerformMappingCore(pCls, pPars, Deadline, pDelayMin ? IF2_BANK_MAX : 4, pDelayMin);
     Gia_ManStop(pCls);
     return pNew;
 }
@@ -2580,7 +2680,7 @@ static void If2_ManTransferMetadata( Gia_Man_t * pNew, Gia_Man_t * pOld )
   SeeAlso     []
 
 ***********************************************************************/
-Gia_Man_t * If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline )
+static Gia_Man_t * If2_ManPerformMappingLocal( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline, float * pDelayMin )
 {
     Gia_Man_t * pNew, * pTemp, * pOrder;
     Gia_Obj_t * pObj;
@@ -2603,7 +2703,7 @@ Gia_Man_t * If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abc
         }
         pTemp = If2_ManFoldBuffers(pGia);
         If2_ManTransferMetadata(pTemp, pGia);
-        pNew = If2_ManPerformMappingTimed(pTemp, pPars, Deadline);
+        pNew = If2_ManPerformMappingLocal(pTemp, pPars, Deadline, pDelayMin);
         if ( pNew == NULL ) If2_ManTransferMetadata(pGia, pTemp);
         Gia_ManStop(pTemp);
         return pNew;
@@ -2624,7 +2724,7 @@ Gia_Man_t * If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abc
         }
         If2_ManTransferMetadata(pTemp, pOrder);
         if ( pOrder != pGia ) Gia_ManStop(pOrder);
-        pNew = If2_ManPerformMappingInt( pTemp, pPars, Deadline );
+        pNew = If2_ManPerformMappingInt( pTemp, pPars, Deadline, pDelayMin );
         if ( pNew == NULL )
         {
             If2_ManTransferMetadata(pGia, pTemp);
@@ -2641,11 +2741,38 @@ Gia_Man_t * If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abc
     }
     else
     {
-        pNew = If2_ManPerformMappingInt( pGia, pPars, Deadline );
+        pNew = If2_ManPerformMappingInt( pGia, pPars, Deadline, pDelayMin );
         if ( pNew == NULL ) return NULL;
         If2_ManTransferMetadata( pNew, pGia );
     }
     return pNew;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps with compact cut storage and reports the best delay seen.]
+
+  Description [Compact mode uses fused scoring and up to eight mask cuts.
+  Delay is measured before any relaxation for area recovery.]
+
+***********************************************************************/
+Gia_Man_t * If2_ManPerformMappingCompact( Gia_Man_t * pGia, If2_Par_t * pPars, float * pDelayMin )
+{
+    float DelayMin = 0;
+    Gia_Man_t * pNew = If2_ManPerformMappingLocal( pGia, pPars, 0, &DelayMin );
+    if ( pDelayMin )
+        *pDelayMin = DelayMin;
+    return pNew;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs IF2 mapping with an optional deadline.]
+
+***********************************************************************/
+Gia_Man_t * If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline )
+{
+    return If2_ManPerformMappingLocal( pGia, pPars, Deadline, NULL );
 }
 
 /**Function*************************************************************

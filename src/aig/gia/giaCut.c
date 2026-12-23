@@ -54,6 +54,7 @@ struct Gia_Sto_t_
 {
     int             nCutSize;
     int             nCutNum;
+    int *           pArrival;                  // optional leaf arrival times
     int             fCutMin;
     int             fTruthMin;
     int             fVerbose;
@@ -293,6 +294,11 @@ static inline int Gia_CutCompare2( Gia_Cut_t * pCut0, Gia_Cut_t * pCut1 )
 }
 static inline int Gia_CutCompare( Gia_Cut_t * pCut0, Gia_Cut_t * pCut1 )
 {
+    // Both priorities remain zero for the usual sharing-based order.
+    if ( pCut0->CostLev     < pCut1->CostLev )      return -1;
+    if ( pCut0->CostLev     > pCut1->CostLev )      return  1;
+    if ( pCut0->Cost        < pCut1->Cost )         return -1;
+    if ( pCut0->Cost        > pCut1->Cost )         return  1;
     if ( pCut0->CostF       > pCut1->CostF )        return -1;
     if ( pCut0->CostF       < pCut1->CostF )        return  1;
     if ( pCut0->nLeaves     < pCut1->nLeaves )      return -1;
@@ -530,7 +536,16 @@ void Gia_StoMergeCuts( Gia_Sto_t * p, int iObj )
         if ( p->fCutMin && Gia_CutComputeTruth(p, pCut0, pCut1, fComp0, fComp1, pCutsR[nCutsR], fIsXor) )
             pCutsR[nCutsR]->Sign = Gia_CutGetSign(pCutsR[nCutsR]);
         pCutsR[nCutsR]->nTreeLeaves = Gia_CutTreeLeaves( p, pCutsR[nCutsR] );
-        pCutsR[nCutsR]->CostF = Gia_CutGetCost( p, pCutsR[nCutsR] );        
+        pCutsR[nCutsR]->CostF = Gia_CutGetCost( p, pCutsR[nCutsR] );
+        if ( p->pArrival )
+        {
+            Gia_Cut_t * pCut = pCutsR[nCutsR];
+            int j, Time = p->pArrival[pCut->pLeaves[0]];
+            for ( j = 1; j < (int)pCut->nLeaves; j++ )
+                Time = Abc_MaxInt( Time, p->pArrival[pCut->pLeaves[j]] );
+            pCut->CostLev = Time + 1;
+            pCut->Cost = pCut->nLeaves;
+        }
         nCutsR = Gia_CutSetAddCut( pCutsR, nCutsR, nCutNum );
     }
     p->CutCount[3] += nCutsR;
@@ -588,7 +603,7 @@ Gia_Sto_t * Gia_StoAlloc( Gia_Man_t * pGia, int nCutSize, int nCutNum, int fCutM
 void Gia_StoFree( Gia_Sto_t * p )
 {
     Vec_IntFree( p->vRefs );
-    Vec_WecFree( p->vCuts );
+    Vec_WecFreeP( &p->vCuts );
     if ( p->fCutMin )
         Vec_MemHashFree( p->vTtMem );
     if ( p->fCutMin )
@@ -1064,6 +1079,41 @@ Gia_Sto_t * Gia_ManMatchCutsInt( Gia_Man_t * pGia, int nCutSize0, int nCutNum0, 
     }
     return p;
 }
+
+/**Function*************************************************************
+
+  Synopsis    [Collects cut lists with optional arrival times and leaf boundaries.]
+
+  Description [Use the native count and (size, leaves, function) records.
+  If present, pTime gives input arrivals and receives the best arrival
+  at each node. A marked node contributes only its unit cut.]
+
+***********************************************************************/
+Vec_Wec_t * Gia_ManPriorityCuts( Gia_Man_t * pGia, int K, int nCuts, int * pTime, const char * pStop )
+{
+    Gia_Sto_t * p = Gia_StoAlloc( pGia, K, nCuts, 0, 0, 0 );
+    Vec_Wec_t * vCuts = p->vCuts;
+    int i, k;
+    p->pArrival = pTime;
+    for ( i = 0; i < Gia_ManObjNum(pGia); i++ )
+        Gia_StoRefObj( p, i );
+    Gia_CutAddUnit( p, 0 );
+    Gia_ManForEachCiId( pGia, i, k )
+        Gia_CutAddUnit( p, i );
+    Gia_ManForEachAndId( pGia, i )
+    {
+        if ( pStop && pStop[i] )
+            Gia_CutAddUnit( p, i );
+        else
+            Gia_StoMergeCuts( p, i );
+        if ( pTime )
+            pTime[i] = pStop && pStop[i] ? 0 : p->ppCuts[0]->CostLev;
+    }
+    p->vCuts = NULL;
+    Gia_StoFree( p );
+    return vCuts;
+}
+
 int Gia_ManCountSelfCuts( Gia_Man_t * p, Gia_Sto_t * pSto )
 {
     Vec_Int_t * vLevel; int i, k, * pCut, nNodes = 0;

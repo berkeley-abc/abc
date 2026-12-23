@@ -153,6 +153,7 @@ struct Nf2_Man_t_
     Nf2_Ref_t *     pRefs;          // reference and trial state per literal
     Vec_Flt_t       vFlowRefs;      // flow refs      (2x)
     Vec_Int_t       vRequired;      // required times (2x)
+    int *           pTargets;       // optional output deadlines in library ticks
     int             Iter;           // mapping iterations
     int             fUseEla;        // use exact area
     int             nInvs;          // the inverter count
@@ -326,6 +327,7 @@ static void Nf2_StoDelete( Nf2_Man_t * p )
     ABC_FREE(p->pRefs);
     ABC_FREE( p->vFlowRefs.pArray );
     ABC_FREE( p->vRequired.pArray );
+    ABC_FREE( p->pTargets );
     ABC_FREE( p->vCutSets.pArray );
     Nf2_TemplateStop(p);
     Nf2_BankStop(p);
@@ -2852,6 +2854,8 @@ static void Nf2_ManSetOutputRequireds( Nf2_Man_t * p, int fPropCompl )
         if ( p->pPars->fAreaOnly )
             // Reserve SCL_INFINITY for an unassigned match or required time.
             Required = SCL_INFINITY - 1;
+        else if ( p->pTargets )
+            Required = Abc_MaxInt( Nf2_ObjMatchD(p,iObj,fCompl)->D, p->pTargets[i] );
         else if ( fUseConMan )
         {
             if ( Scl_ConGetOutReq(i) > 0 && Required <= Scl_ConGetOutReq(i) )
@@ -3925,7 +3929,8 @@ static void Nf2_ManSweepCovers( Nf2_Man_t * p, Nf2_Sweep_t * sweep, abctime cost
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars, Mio_Library_t * pMio, Amap_Lib_t * pAmap, int fAdaptive, abctime Deadline, Nf2_Sweep_t * pSweep )
+static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars, Mio_Library_t * pMio, Amap_Lib_t * pAmap, int fAdaptive, abctime Deadline, Nf2_Sweep_t * pSweep,
+                                               Nf2_UpdateTimes_t pUpdate, void * pData )
 {
     Gia_Man_t * pNew = NULL;
     Nf2_Man_t * p; int i, Id, Stable = 0;
@@ -3959,6 +3964,27 @@ static Gia_Man_t * Nf2_ManPerformMappingInt( Gia_Man_t * pGia, Jf_Par_t * pPars,
     else
         Nf2_ManComputeCuts( p );
     if ( Deadline && (p->fStopped || Util_StopAt(Deadline)) ) goto cleanup;
+    if ( pUpdate )
+    {
+        Gia_Obj_t * pCo;
+        int * pIns, * pOuts;
+        p->pTargets = ABC_CALLOC( int, Gia_ManCiNum(pGia) + 2*Gia_ManCoNum(pGia) );
+        if ( !p->pTargets )
+            goto cleanup;
+        pIns = p->pTargets + Gia_ManCoNum(pGia);
+        pOuts = pIns + Gia_ManCiNum(pGia);
+        while ( pUpdate(pData, pIns, p->pTargets, pOuts) )
+        {
+            Gia_ManForEachCiId( pGia, Id, i )
+                if ( pIns[i] != Nf2_ObjMatchD(p,Id,0)->D )
+                    Nf2_ObjPrepareCi( p, Id, pIns[i] );
+            // Cached matches are valid for one set of input arrivals.
+            memset( p->pLast, 0, sizeof(Nf2_Last_t) * p->nLastCap );
+            Nf2_ManComputeMapping( p );
+            Gia_ManForEachCo( pGia, pCo, i )
+                pOuts[i] = Nf2_ObjMatchD( p, Gia_ObjFaninId0p(pGia,pCo), Gia_ObjFaninC0(pCo) )->D;
+        }
+    }
     // Child binding programs are needed only while importing the choices.
     ABC_FREE( p->pChoiceOffsets );
     ABC_FREE( p->vChoiceValues.pArray );
@@ -4133,7 +4159,7 @@ static Gia_Man_t * Nf2_ManPerformMappingWithLibInt( Gia_Man_t * p, Jf_Par_t * pP
         if ( p != pOrig ) Gia_ManStop(p);
         p = pNew;
         // mapping
-        pNew = Nf2_ManPerformMappingInt( p, pPars, pMio, pAmap, fAdaptive, Deadline, NULL );
+        pNew = Nf2_ManPerformMappingInt( p, pPars, pMio, pAmap, fAdaptive, Deadline, NULL, NULL, NULL );
         if ( pNew == NULL )
         {
             Gia_ManTransferTiming( pOrig, p );
@@ -4154,7 +4180,7 @@ static Gia_Man_t * Nf2_ManPerformMappingWithLibInt( Gia_Man_t * p, Jf_Par_t * pP
     }
     else
     {
-        pNew = Nf2_ManPerformMappingInt( p, pPars, pMio, pAmap, fAdaptive, Deadline, NULL );
+        pNew = Nf2_ManPerformMappingInt( p, pPars, pMio, pAmap, fAdaptive, Deadline, NULL, NULL, NULL );
         if ( pNew == NULL ) return NULL;
         Gia_ManTransferTiming( pNew, p );
     }
@@ -4247,6 +4273,34 @@ Gia_Man_t * Nf2_ManPerformMappingTimed( Gia_Man_t * p, Jf_Par_t * pPars, abctime
 
 /**Function*************************************************************
 
+  Synopsis    [Reuses the cuts of a plain AIG while updating boundary times.]
+
+  Description [The callback writes input arrivals and output deadlines in
+  library ticks. All arrays start at zero. Return one to match again,
+  or zero to finish with the latest output arrivals.]
+
+***********************************************************************/
+Gia_Man_t * Nf2_ManMapIterate( Gia_Man_t * g, Nf2_UpdateTimes_t pUpdate, void * pData )
+{
+    Mio_Library_t * pMio = (Mio_Library_t *)Abc_FrameReadLibGen();
+    Amap_Lib_t * pAmap = (Amap_Lib_t *)Abc_FrameReadLibGen2();
+    Amap_PatView_t Patterns;
+    Jf_Par_t Pars;
+    if ( !g || !pMio || !pAmap || g->vCellMapping || g->pManTime || Gia_ManHasChoices(g) ||
+         Gia_ManRegNum(g) || Gia_ManMuxNum(g) || Gia_ManBufNum(g) || Gia_ManObjNum(g) > INT_MAX/20 ||
+         !pUpdate || !Gia_ManCoNum(g) || Scl_ConIsRunning() )
+        return NULL;
+    Amap_LibReadPatterns( pAmap, &Patterns );
+    if ( Patterns.nNodes >= 2048 )
+        return NULL;
+    Nf2_ManSetDefaultPars( &Pars );
+    Pars.nRounds = 1;
+    Pars.nRoundsEla = 0;
+    return Nf2_ManPerformMappingInt( g, &Pars, pMio, pAmap, 0, 0, NULL, pUpdate, pData );
+}
+
+/**Function*************************************************************
+
   Synopsis    [Reuses NF2 cuts to recover area over a range of output deadlines.]
 
   Description [Takes a plain combinational subject. The callback owns each
@@ -4268,7 +4322,7 @@ int Nf2_ManSweepDelay( Gia_Man_t * p, int MaxDelay, int nSteps, abctime Deadline
     if ( patterns.nNodes >= 2048 ) return 0;
     Nf2_ManSetDefaultPars(&pars);
     pars.nCutNum = 16; pars.nRounds = 2; pars.nRoundsEla = 1;
-    Nf2_ManPerformMappingInt(p, &pars, pMio, pAmap, 0, Deadline, &sweep);
+    Nf2_ManPerformMappingInt(p, &pars, pMio, pAmap, 0, Deadline, &sweep, NULL, NULL);
     return sweep.Completed;
 }
 

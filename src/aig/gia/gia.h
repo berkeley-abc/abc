@@ -1573,10 +1573,13 @@ extern Gia_Man_t *         Gia_ManPerformFx( Gia_Man_t * p, int nNewNodesMax, in
 extern Gia_Man_t *         Drf_ManRefactor( Gia_Man_t * pGia, int fKeepLevel, int fVerbose );
 extern Gia_Man_t *         Drf_ManRefactorWithStop( Gia_Man_t * pGia, int fKeepLevel, int fVerbose,
                               int (*pFuncStop)(void *), void * pStopData );
+//=== giaCut.c ============================================================
+extern Vec_Wec_t *         Gia_ManPriorityCuts( Gia_Man_t * pGia, int K, int nCuts, int * pTime, const char * pStop );
 //=== giaIf2.c ============================================================
 extern void                If2_ManSetDefaultPars( If2_Par_t * pPars );
 extern Gia_Man_t *         If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline );
 extern Gia_Man_t *         If2_ManPerformMapping( Gia_Man_t * pGia, If2_Par_t * pPars );
+extern Gia_Man_t *         If2_ManPerformMappingCompact( Gia_Man_t * pGia, If2_Par_t * pPars, float * pDelayMin );
 //=== giaIf3.c ============================================================
 extern void                If3_ManSetDefaultPars( If3_Par_t * pPars );
 extern Gia_Man_t *         If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline );
@@ -1602,6 +1605,9 @@ typedef struct Gia_CellPinSwaps_t_
     unsigned char Count, Fast[15], Slow[15];
 } Gia_CellPinSwaps_t;
 
+extern int                 Gia_ManMeasureCellTiming( Gia_Man_t * g, const struct Mio_Cell2_t_ * pLib, int nGates,
+                               const Gia_CellPinSwaps_t * pSwaps, int nPorts, const int * pArrivals, const int * pOutDelays,
+                               double * pArea, int * pDelay, int * pCells );
 extern int                 Gia_ManMeasureCellMapping( Gia_Man_t * p, const struct Mio_Cell2_t_ * pLib, int nGates,
                                const Gia_CellPinSwaps_t * pSwaps, double * pArea, int * pDelay, int * pCells );
 extern void                Gia_ManPrintCellMappingStats( Gia_Man_t * p );
@@ -1611,6 +1617,8 @@ extern void                Nf_ManSetDefaultPars( Jf_Par_t * pPars );
 extern Gia_Man_t *         Nf_ManPerformMappingTimed( Gia_Man_t * p, Jf_Par_t * pPars, abctime Deadline );
 extern Gia_Man_t *         Nf_ManPerformMappingWithLibTimed( Gia_Man_t * p, Jf_Par_t * pPars, struct Mio_LibraryStruct_t_ * pLib, abctime Deadline );
 extern Gia_Man_t *         Nf2_ManPerformMappingTimed( Gia_Man_t * p, Jf_Par_t * pPars, abctime Deadline );
+typedef int (*Nf2_UpdateTimes_t)( void * pData, int * pInArrs, int * pOutReqs, const int * pOutArrs );
+extern Gia_Man_t *         Nf2_ManMapIterate( Gia_Man_t * p, Nf2_UpdateTimes_t pUpdate, void * pData );
 extern int                 Nf2_ManSweepDelay( Gia_Man_t * p, int MaxDelay, int nSteps, abctime Deadline, void (*pVisit)(void *, Gia_Man_t *), void * pData );
 extern Gia_Man_t *         Nf3_ManRecoverTimed( Gia_Man_t * p, Jf_Par_t * pPars, int nRounds, abctime Deadline );
 extern Vec_Ptr_t *         Nf3_ManMapOutputCones( Gia_Man_t * pArea, Gia_Man_t * pFast, int nSteps, abctime Deadline );

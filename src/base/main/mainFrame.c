@@ -729,6 +729,13 @@ void Abc_FrameSetGias( Abc_Frame_t * p, Vec_Ptr_t * vNew, int nLutSize, word Lib
 {
     Gia_Man_t * pGia;
     int i;
+    if ( p->pGiasFree && (p->pGias != vNew || p->nGiasLutSize != nLutSize ||
+         (nLutSize == -1 && p->GiasLibSignature != LibSignature)) )
+    {
+        p->pGiasFree( p->pGiasData );
+        p->pGiasData = NULL;
+        p->pGiasFree = NULL;
+    }
     if ( p->pGias && p->pGias != vNew )
     {
         Vec_PtrUniqify( p->pGias, NULL );

@@ -2980,11 +2980,13 @@ static Vec_Int_t * Gia_ManCellOrderWithBoxes( Gia_Man_t * g, Tim_Man_t * tim, un
 
   Description [Collect the actual output cones. Forward timing uses the same fixed pin
   delays as NF and charges the named library cell once per live instance.
-  Supplying legal pin swaps enables in-place pin optimization.]
+  Supplying legal pin swaps enables in-place pin optimization.
+  Optional offsets apply to the last nPorts inputs and outputs.]
 
 ***********************************************************************/
-int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGates,
-                               const Gia_CellPinSwaps_t * pSwaps, double * pArea, int * pDelay, int * pCells )
+int Gia_ManMeasureCellTiming( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGates,
+                               const Gia_CellPinSwaps_t * pSwaps, int nPorts, const int * pArrivals, const int * pOutDelays,
+                               double * pArea, int * pDelay, int * pCells )
 {
     int * arrival, * counts, n, id, lit, pass, i, k, fan, size, gate, off, pos;
     Vec_Int_t * order = NULL;
@@ -2993,6 +2995,8 @@ int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGat
     Gia_Obj_t * obj;
     int ok = 0;
     if ( !g || !g->vCellMapping || !pLib || nGates < 4 ) return 0;
+    if ( nPorts < 0 || nPorts > Gia_ManCiNum(g) || nPorts > Gia_ManCoNum(g) ||
+         (nPorts && (!pArrivals || !pOutDelays || Gia_ManBoxNum(g))) ) return 0;
     n = Gia_ManObjNum(g);
     if ( Vec_IntSize(g->vCellMapping) < 2*n ) return 0;
     live = ABC_CALLOC(unsigned char, 2*n);
@@ -3000,6 +3004,12 @@ int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGat
     counts = ABC_CALLOC(int, nGates);
     if ( !live || !arrival || !counts ) goto done;
     *pArea = 0; *pDelay = *pCells = 0;
+    for ( i = 0; i < nPorts; i++ )
+    {
+        if ( pArrivals[i] < 0 || pArrivals[i] >= SCL_INFINITY || pOutDelays[i] < 0 || pOutDelays[i] >= SCL_INFINITY )
+            goto done;
+        arrival[Gia_Obj2Lit(g, Gia_ManCi(g, Gia_ManCiNum(g)-nPorts+i))] = pArrivals[i];
+    }
     Gia_ManForEachCo(g, obj, i) live[Gia_ObjFaninLit0p(g, obj)] = 1;
     for ( id = n-1; id > 0; --id )
     {
@@ -3090,12 +3100,32 @@ int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGat
         *pArea += counts[i] * Mio_GateReadArea((Mio_Gate_t *)pLib[i].pMioGate);
     Gia_ManForEachCo(g, obj, i)
         if ( !tim || i >= Gia_ManCoNum(g)-Tim_ManPoNum(tim) )
-            *pDelay = Abc_MaxInt(*pDelay, arrival[Gia_ObjFaninLit0p(g, obj)]);
+        {
+            int iPort = i - (Gia_ManCoNum(g) - nPorts);
+            int Time = arrival[Gia_ObjFaninLit0p(g, obj)];
+            if ( iPort >= 0 )
+            {
+                if ( Time >= SCL_INFINITY - pOutDelays[iPort] ) goto done;
+                Time += pOutDelays[iPort];
+            }
+            *pDelay = Abc_MaxInt(*pDelay, Time);
+        }
     ok = 1;
 done:
     Vec_IntFreeP(&order);
     ABC_FREE(live); ABC_FREE(arrival); ABC_FREE(counts);
     return ok;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Measures a cover without external timing offsets.]
+
+***********************************************************************/
+int Gia_ManMeasureCellMapping( Gia_Man_t * g, const Mio_Cell2_t * pLib, int nGates,
+                               const Gia_CellPinSwaps_t * pSwaps, double * pArea, int * pDelay, int * pCells )
+{
+    return Gia_ManMeasureCellTiming( g, pLib, nGates, pSwaps, 0, NULL, NULL, pArea, pDelay, pCells );
 }
 
 /**Function*************************************************************

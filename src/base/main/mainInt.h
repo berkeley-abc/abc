@@ -187,6 +187,8 @@ struct Abc_Frame_t_
     Abc_Nf2Cache_t  Nf2Cache;      // compiled cell libraries owned by this frame
     word            GiasLibSignature; // library identity for saved standard-cell witnesses
     int             fSolverChild;
+    void *          pGiasData;     // optional data owned by the saved witness set
+    void          (*pGiasFree)(void *);
 };
 
 typedef void (*Abc_Frame_Initialization_Func)( Abc_Frame_t * pAbc );
@@ -228,6 +230,7 @@ extern ABC_DLL void            Abc_FrameAddInitializer( Abc_FrameInitializer_t* 
 /*=== mvFrame.c =====================================================*/
 extern ABC_DLL Abc_Frame_t *   Abc_FrameAllocate();
 extern ABC_DLL void            Abc_FrameDeallocate( Abc_Frame_t * p );
+extern void                    Abc_FrameUpdateGiaInt( Abc_Frame_t * pAbc, Gia_Man_t * pNew, int fKeepGias );
 /*=== mvUtils.c =====================================================*/
 extern ABC_DLL char *          Abc_UtilsGetVersion( Abc_Frame_t * pAbc );
 extern ABC_DLL char *          Abc_UtilsGetUsersInput( Abc_Frame_t * pAbc );

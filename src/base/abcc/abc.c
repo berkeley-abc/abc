@@ -206,6 +206,16 @@ void Abc_FrameClearDesign()
 ***********************************************************************/
 void Abc_FrameUpdateGia( Abc_Frame_t * pAbc, Gia_Man_t * pNew )
 {
+    Abc_FrameUpdateGiaInt( pAbc, pNew, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Preserves the saved witnesses only when installing a copy of one.]
+
+***********************************************************************/
+void Abc_FrameUpdateGiaInt( Abc_Frame_t * pAbc, Gia_Man_t * pNew, int fKeepGias )
+{
     if ( pNew == NULL )
     {
         Abc_Print( -1, "Abc_FrameUpdateGia(): Transformation has failed.\n" );
@@ -217,7 +227,8 @@ void Abc_FrameUpdateGia( Abc_Frame_t * pAbc, Gia_Man_t * pNew )
         Abc_Print( 0, "The current GIA has no primary outputs. Some commands may not work correctly.\n" );
     if ( pNew == pAbc->pGia )
         return;
-    Abc_FrameSetGias( pAbc, NULL, 0, 0 );
+    if ( !fKeepGias )
+        Abc_FrameSetGias( pAbc, NULL, 0, 0 );
     // transfer names
     if (!pNew->vNamesIn && pAbc->pGia && pAbc->pGia->vNamesIn && Gia_ManCiNum(pNew) == Vec_PtrSize(pAbc->pGia->vNamesIn))
     {
