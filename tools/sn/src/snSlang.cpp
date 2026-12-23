@@ -4714,8 +4714,10 @@ struct ModuleImporter
                              static_cast<long long>(selected.index));
                 return false;
             }
-            if (placeholder_only || partial_selected_drivers.contains(selected))
-                selected_values.erase(selected); // Invalidate an aggregate materialized from earlier partials.
+            // Readers of the whole element must keep the buffer that connect_value
+            // will fill with the merged procedural and continuous assignments.
+            if (!placeholder_only && partial_selected_drivers.contains(selected))
+                selected_values.erase(selected);
             auto& drivers = partial_selected_drivers[selected];
             if (!add_partial_driver(drivers, total_width, target_offset, value_width, value))
             {
