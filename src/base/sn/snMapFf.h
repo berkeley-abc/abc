@@ -29,7 +29,7 @@ ABC_NAMESPACE_HEADER_START
 typedef struct sn_ff_map_stats_t
 {
     size_t modules, registers, bits, latches, clock_inversions, inactive_ties;
-    size_t discarded_init_bits;
+    size_t discarded_init_bits, exclusive_bits;
 } sn_ff_map_stats_t;
 
 static inline sn_obj_id_t sn_ff_invert(sn_module_t* module, sn_obj_id_t input,
@@ -150,15 +150,16 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
 
 /**Function*************************************************************
 
-  Synopsis    [Maps registers with an explicit physical-only initialization relaxation.]
+  Synopsis    [Maps registers under explicit initialization and async-control assumptions.]
 
 ***********************************************************************/
 // Mutates only a disposable replacement design. The command owns the outer
 // transaction and must discard it on any failure. Definitions are visited once
 // and replaced at stable IDs; repeated instances remain shared. Discarding
 // initialization is an explicit physical-evaluation relaxation, not equivalence preserving.
-static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
-                                            bool discard_init, sn_ff_map_stats_t* stats, FILE* diagnostics)
+static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                             bool discard_init, bool assume_exclusive,
+                                             sn_ff_map_stats_t* stats, FILE* diagnostics)
 {
     sn_library_t* library = design->library;
     sn_seq_info_t* candidates = NULL;
@@ -248,13 +249,23 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 reason = "reset value is narrower than the register";
                 goto cleanup;
             }
-            // Async set and async reset together map to a cell with both controls; a sync reset does not.
             bool joint = async_set && async_reset;
+            sn_obj_id_t force_one = SN_INVALID_ID;
             if (async_set && reset != SN_INVALID_ID && !async_reset)
             {
                 reason = "async set with higher-priority synchronous reset is not supported";
                 goto cleanup;
             }
+            // Gating preset with !reset creates an edge on reset release
+            // that is absent from the RTL. Require explicit opt-in for the whole register.
+            if (joint && !assume_exclusive)
+            {
+                reason = "async set with higher-priority reset requires mutually exclusive controls "
+                         "(use -m only if non-overlap is guaranteed)";
+                goto cleanup;
+            }
+            if (joint)
+                stats->exclusive_bits += width;
             if (async_reset && reset_value != SN_INVALID_ID &&
                 sn_obj_type(module, reset_value) != SN_CONST && sn_obj_type(module, reset_value) != SN_CONST0 &&
                 sn_obj_type(module, reset_value) != SN_CONST1)
@@ -287,7 +298,9 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 uint32_t chosen = SN_LIB_NONE;
                 bool phase = false, output_phase = false;
                 double best_area = HUGE_VAL;
-                bool reset_bit = (async_set && !joint) || (async_reset && !joint && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
+                bool reset_bit = (async_set && !joint) ||
+                    (async_reset && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
+                bool dual = joint && !reset_bit;
                 if (initial != SN_INVALID_ID && (mask == SN_INVALID_ID || sn_const_bit(module, mask, bit)))
                 {
                     if (!discard_init)
@@ -302,7 +315,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                     const sn_seq_info_t* candidate = &candidates[cell];
                     if (!target_cells[cell] || !candidate->state || candidate->map_reason || candidate->latch != latch ||
                         ((async_reset || async_set) && candidate->clear == 0 && candidate->preset == 0) ||
-                        (joint && (candidate->clear == 0 || candidate->preset == 0)))
+                        (dual && (candidate->clear == 0 || candidate->preset == 0)))
                         continue;
                     const sn_library_cell_t* cell_interface = &library->cells[cell];
                     double area = cell_interface->model->cells[cell_interface->local_id].area;
@@ -319,9 +332,10 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                     chosen = cell;
                     best_area = area;
                     output_phase = (output & 1) != 0;
-                    // Prefer clear when both controls exist; the unused
-                    // control is tied inactive, making collisions unreachable.
-                    phase = joint ? output_phase : async_reset || async_set ? reset_bit != (candidate->clear == 0) : output_phase;
+                    // With a single control prefer clear and tie the unused pin inactive.
+                    phase = output_phase;
+                    if (!dual && (async_reset || async_set))
+                        phase = reset_bit != (candidate->clear == 0);
                 }
                 if (chosen == SN_LIB_NONE)
                 {
@@ -356,36 +370,32 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 bool invert_clock = ((candidate->clock & 1) != 0) != (!latch && (flags & SN_REG_CLOCK_NEGEDGE));
                 pins[(candidate->clock >> 1) - 1] = invert_clock ? sn_ff_invert(module, clock, inverted, object_count) : clock;
                 stats->clock_inversions += invert_clock;
-                if (joint)
+                if (dual)
                 {
-                    // Reset has priority over set: set only forces 1 while reset is inactive, so the two
-                    // cell controls are never active together.
-                    sn_obj_id_t reset_active = flags & SN_REG_RESET_NEGEDGE ?
+                    sn_expr_lit_t reset_pin = phase ? candidate->preset : candidate->clear;
+                    sn_expr_lit_t set_pin = phase ? candidate->clear : candidate->preset;
+                    pins[(reset_pin >> 1) - 1] = !!(flags & SN_REG_RESET_NEGEDGE) != (reset_pin & 1) ?
                         sn_ff_invert(module, reset, inverted, object_count) : reset;
-                    sn_obj_id_t set_active = flags & SN_REG_SET_NEGEDGE ?
+                    pins[(set_pin >> 1) - 1] = !!(flags & SN_REG_SET_NEGEDGE) != (set_pin & 1) ?
                         sn_ff_invert(module, set, inverted, object_count) : set;
-                    uint32_t zero_bit = 0;
-                    sn_obj_id_t value = reset_value == SN_INVALID_ID ?
-                        sn_module_add_const(module, 1, false, &zero_bit, NULL) : sn_ff_bit(module, reset_value, bit);
-                    sn_obj_id_t pair_one[2] = {reset_active, value};
-                    sn_obj_id_t pair_zero[2] = {reset_active, sn_ff_invert(module, value, inverted, object_count)};
-                    sn_obj_id_t set_only[2] = {set_active, sn_ff_invert(module, reset_active, inverted, object_count)};
-                    sn_obj_id_t terms[2] = {
-                        sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, pair_one, NULL),
-                        sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, set_only, NULL)};
-                    sn_obj_id_t to_one = sn_module_add_operator(module, SN_BIT_OR, 1, false, 2, terms, NULL);
-                    sn_obj_id_t to_zero = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, pair_zero, NULL);
-                    sn_obj_id_t clear_active = phase ? to_one : to_zero;
-                    sn_obj_id_t preset_active = phase ? to_zero : to_one;
-                    pins[(candidate->clear >> 1) - 1] = (candidate->clear & 1) ?
-                        sn_ff_invert(module, clear_active, inverted, object_count) : clear_active;
-                    pins[(candidate->preset >> 1) - 1] = (candidate->preset & 1) ?
-                        sn_ff_invert(module, preset_active, inverted, object_count) : preset_active;
                 }
                 else if (async_reset || async_set)
                 {
                     sn_obj_id_t control = async_reset ? reset : set;
                     bool active_low = (flags & (async_reset ? SN_REG_RESET_NEGEDGE : SN_REG_SET_NEGEDGE)) != 0;
+                    if (joint)
+                    {
+                        // Both events force this bit high, even when they overlap.
+                        if (force_one == SN_INVALID_ID)
+                        {
+                            sn_obj_id_t controls[2] = {
+                                active_low ? sn_ff_invert(module, reset, inverted, object_count) : reset,
+                                flags & SN_REG_SET_NEGEDGE ? sn_ff_invert(module, set, inverted, object_count) : set};
+                            force_one = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, controls, NULL);
+                        }
+                        control = force_one;
+                        active_low = false;
+                    }
                     sn_expr_lit_t port = candidate->clear ? candidate->clear : candidate->preset;
                     pins[(port >> 1) - 1] = active_low != ((port & 1) != 0) ?
                         sn_ff_invert(module, control, inverted, object_count) : control;
@@ -393,7 +403,7 @@ static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t 
                 sn_expr_lit_t active_port = async_reset || async_set ?
                     (candidate->clear ? candidate->clear : candidate->preset) : 0;
                 sn_expr_lit_t async_ports[] = {candidate->clear, candidate->preset};
-                for (unsigned port = 0; port < 2 && !joint; ++port)
+                for (unsigned port = 0; port < 2 && !dual; ++port)
                     if (async_ports[port] && async_ports[port] != active_port)
                     {
                         uint32_t inactive = async_ports[port] & 1;
@@ -477,6 +487,17 @@ cleanup:
     free(remove);
     sn_vec_destroy(&pending);
     return !reason;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps registers without assuming exclusive asynchronous controls.]
+
+***********************************************************************/
+static inline bool sn_design_map_ff_options(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                            bool discard_init, sn_ff_map_stats_t* stats, FILE* diagnostics)
+{
+    return sn_design_map_ff_internal(design, root, target_cells, discard_init, false, stats, diagnostics);
 }
 
 /**Function*************************************************************
