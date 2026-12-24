@@ -1,8 +1,9 @@
 diff --git a/include/slang/ast/Compilation.h b/include/slang/ast/Compilation.h
-index 7fb9e8807..91c407618 100644
+index 7fb9e8807..3c3fae0c6 100644
 --- a/include/slang/ast/Compilation.h
 +++ b/include/slang/ast/Compilation.h
-@@ -151,6 +151,10 @@ enum class SLANG_EXPORT CompilationFlags {
+@@ -150,8 +150,12 @@ enum class SLANG_EXPORT CompilationFlags {
+     /// (untaken generate branches and uninstantiated module instances) so that
      /// additional lints, like port and parameter name checks, can run on it.
      CheckUninstantiated = 1 << 21,
 +
@@ -12,8 +13,30 @@ index 7fb9e8807..91c407618 100644
 -SLANG_BITMASK(CompilationFlags, CheckUninstantiated)
 +SLANG_BITMASK(CompilationFlags, SnLegacy)
 +#define SLANG_HAS_SN_LEGACY 4
-
+ 
  /// Contains various options that can control compilation behavior.
+ struct SLANG_EXPORT CompilationOptions {
+@@ -495,6 +499,10 @@ public:
+     /// Gets the package with the give name, or nullptr if there is no such package.
+     const PackageSymbol* getPackage(std::string_view name) const;
+ 
++    /// Gets the package with the given name as seen from the given library: a package of
++    /// that name defined in the library wins over same-named packages of other libraries.
++    const PackageSymbol* getPackage(std::string_view name, const SourceLibrary* library) const;
++
+     /// Gets the built-in 'std' package.
+     const PackageSymbol& getStdPackage() const { return *stdPkg; }
+ 
+@@ -938,6 +946,9 @@ private:
+     // which is why they can't share the definitions name table.
+     flat_hash_map<std::string_view, const PackageSymbol*> packageMap;
+ 
++    // Every package of a name, for libraries that define the same package name.
++    flat_hash_map<std::string_view, std::vector<const PackageSymbol*>> packagesByName;
++
+     // A list of known system subroutines, indexed via KnownSystemName values.
+     std::vector<std::shared_ptr<SystemSubroutine>> systemSubroutines;
+ 
 diff --git a/include/slang/parsing/Lexer.h b/include/slang/parsing/Lexer.h
 index 68dab3145..69e449f91 100644
 --- a/include/slang/parsing/Lexer.h
@@ -89,10 +112,20 @@ index 104b5046c..ae969309b 100644
          void handle(const NameSyntax& nameSyntax) {
              if (nameSyntax.kind != SyntaxKind::IdentifierName)
 diff --git a/source/ast/Lookup.cpp b/source/ast/Lookup.cpp
-index 900620da6..5e1872837 100644
+index 900620da6..b1fcac8e7 100644
 --- a/source/ast/Lookup.cpp
 +++ b/source/ast/Lookup.cpp
-@@ -2017,13 +2017,45 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
+@@ -780,7 +780,7 @@ bool resolveColonNames(SmallVectorBase<NamePlusLoc>& nameParts, int colonParts,
+     }
+ 
+     if (lookForPackage) {
+-        symbol = context.getCompilation().getPackage(name.text);
++        symbol = context.getCompilation().getPackage(name.text, context.scope->asSymbol().getSourceLibrary());
+         if (!symbol) {
+             if (!context.scope->isUninstantiated()) {
+                 result.addDiag(*context.scope, diag::UnknownClassOrPackage, name.range)
+@@ -2016,15 +2016,47 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
+                     break;
                  case SymbolKind::GenerateBlock:
                  case SymbolKind::GenerateBlockArray:
 -                    if (isBadGenblkAccess(*symbol, scope, flags)) {
@@ -144,6 +177,7 @@ index 900620da6..5e1872837 100644
 +                }
                  default:
                      result.found = symbol;
+                     break;
 diff --git a/source/ast/symbols/InstanceSymbols.cpp b/source/ast/symbols/InstanceSymbols.cpp
 index 77f473124..b38919032 100644
 --- a/source/ast/symbols/InstanceSymbols.cpp
@@ -403,3 +437,54 @@ index 4c29b8947..dd919e6ab 100644
 +                                                      !branchStack.back().currentActive);
          return lexerStack.back()->lex(keywordVersionStack.back().version);
      };
+diff --git a/source/ast/Compilation.cpp b/source/ast/Compilation.cpp
+index 76c916a4d..b360a9898 100644
+--- a/source/ast/Compilation.cpp
++++ b/source/ast/Compilation.cpp
+@@ -954,6 +954,20 @@ const PackageSymbol* Compilation::getPackage(std::string_view lookupName) const
+     return it->second;
+ }
+ 
++const PackageSymbol* Compilation::getPackage(std::string_view lookupName,
++                                             const SourceLibrary* library) const {
++    if (library) {
++        auto it = packagesByName.find(lookupName);
++        if (it != packagesByName.end() && it->second.size() > 1) {
++            for (auto candidate : it->second) {
++                if (candidate->getSourceLibrary() == library)
++                    return candidate;
++            }
++        }
++    }
++    return getPackage(lookupName);
++}
++
+ const PackageSymbol& Compilation::createPackage(const Scope& scope,
+                                                 const ModuleDeclarationSyntax& syntax) {
+     SLANG_ASSERT(!isFrozen());
+@@ -966,8 +980,11 @@ const PackageSymbol& Compilation::createPackage(const Scope& scope,
+                                               metadata.timeScale);
+ 
+     auto [it, inserted] = packageMap.emplace(package.name, &package);
++    if (!package.name.empty())
++        packagesByName[package.name].push_back(&package);
+     if (!inserted && !package.name.empty() &&
+-        scope.asSymbol().kind == SymbolKind::CompilationUnit) {
++        scope.asSymbol().kind == SymbolKind::CompilationUnit &&
++        it->second->getSourceLibrary() == scope.asSymbol().getSourceLibrary()) {
+         auto& diag = scope.addDiag(diag::DuplicateDefinition, package.location);
+         diag << package.name;
+         diag.addNote(diag::NotePreviousDefinition, it->second->location);
+diff --git a/source/ast/symbols/MemberSymbols.cpp b/source/ast/symbols/MemberSymbols.cpp
+index 6f5730098..0d725633a 100644
+--- a/source/ast/symbols/MemberSymbols.cpp
++++ b/source/ast/symbols/MemberSymbols.cpp
+@@ -71,7 +71,7 @@ const PackageSymbol* ExplicitImportSymbol::package() const {
+ static const PackageSymbol* findPackage(std::string_view packageName, const Scope& lookupScope,
+                                         SourceLocation errorLoc) {
+     auto& comp = lookupScope.getCompilation();
+-    auto package = comp.getPackage(packageName);
++    auto package = comp.getPackage(packageName, lookupScope.asSymbol().getSourceLibrary());
+     if (!package) {
+         if (!packageName.empty() && !comp.hasFlag(CompilationFlags::LintMode))
+             lookupScope.addDiag(diag::UnknownPackage, errorLoc) << packageName;
