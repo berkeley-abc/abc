@@ -266,15 +266,14 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             }
             if (joint)
                 stats->exclusive_bits += width;
-            // A non-constant asynchronous reset value is an asynchronous load. It is mapped to a cell with both clear
-            // and preset, driven by reset & value and reset & !value, which are never active together. Only an
-            // explicit opt-in accepts it, because a change of the value during reset is not a reset event.
+            // With -l, clear and preset track the data throughout reset. The caller must
+            // guarantee that the data is stable before and during the assertion.
             bool async_load = async_reset && reset_value != SN_INVALID_ID &&
                 sn_obj_type(module, reset_value) != SN_CONST && sn_obj_type(module, reset_value) != SN_CONST0 &&
                 sn_obj_type(module, reset_value) != SN_CONST1;
             if (async_load && !allow_async_load)
             {
-                reason = "asynchronous reset value is not constant (use -l to map it as an asynchronous load)";
+                reason = "asynchronous reset value is not constant (use -l only for stable reset data)";
                 goto cleanup;
             }
             if (async_load && async_set)

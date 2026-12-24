@@ -1924,16 +1924,17 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print(1, "WARNING: assumed mutually exclusive asynchronous set and reset on %zu register bits. "
                     "ABC did not verify this assumption.\n", Stats.exclusive_bits);
     if ( Stats.async_load_bits )
-        Abc_Print(1, "WARNING: mapped an asynchronous reset to a non-constant value on %zu register bits as a "
-                    "clear/preset load. A change of the value while reset is active is not seen.\n", Stats.async_load_bits);
+        Abc_Print(1, "WARNING: asynchronous load on %zu bits assumes stable data before and throughout reset. "
+                    "The mapped outputs follow data changes during reset. ABC did not verify stability.\n",
+                    Stats.async_load_bits);
     return 0;
 usage:
     Abc_Print(-2, "usage: @map_ff [-dlm | -i] [-h]\n"
                  "\t        maps native FF/latch bits or leaves the design unchanged on failure\n"
                  "\t-d    : toggle discarding initialization for physical evaluation only [default = no]\n"
                  "\t        discarding initialization can change behavior\n"
-                 "\t-l    : toggle mapping a non-constant async reset value (async load) to clear/preset [default = no]\n"
-                 "\t        a change of the value while reset is active is not seen\n"
+                 "\t-l    : toggle mapping stable async load data to clear/preset [default = no]\n"
+                 "\t        data must be stable before and throughout reset, even between clock edges\n"
                  "\t-m    : toggle assuming mutually exclusive async set and reset [default = no]\n"
                  "\t        All dual async controls require -m. ABC does not verify non-overlap.\n"
                  "\t-i    : survey selected sequential cells without changing the design\n"
