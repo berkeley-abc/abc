@@ -7396,7 +7396,7 @@ struct ModuleImporter
                 ConstantValue* local = initial ? loop_context.createLocal(variable, std::move(initial)) : nullptr;
                 if (!local)
                 {
-                    std::fprintf(stderr, "sn-slang: procedural for-loop variable requires a constant initializer\n");
+                    report_timing_error(loop->sourceRange.start(), "procedural for-loop variable requires a constant initializer");
                     return false;
                 }
                 loop_constants.bind(variable, local);
@@ -7476,7 +7476,7 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
-                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
+                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
                         return false;
                     }
                 }
@@ -10233,7 +10233,7 @@ struct ModuleImporter
                 ConstantValue* local = initial ? loop_context.createLocal(variable, std::move(initial)) : nullptr;
                 if (!local)
                 {
-                    std::fprintf(stderr, "sn-slang: procedural for-loop variable requires a constant initializer\n");
+                    report_timing_error(loop->sourceRange.start(), "procedural for-loop variable requires a constant initializer");
                     return false;
                 }
                 loop_constants.bind(variable, local);
@@ -10351,7 +10351,7 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
-                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
+                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
                         return false;
                     }
                     EvalContext* previous_constant_context = active_constant_context;
