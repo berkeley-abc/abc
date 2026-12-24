@@ -58,9 +58,10 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
     size_t count = module->obj_types.size;
     sn_obj_id_t* copies = (sn_obj_id_t*)malloc(count * sizeof(*copies));
     sn_obj_id_t* stack = (sn_obj_id_t*)malloc(count * sizeof(*stack));
-    if (!copies || !stack)
+    uint32_t* resume = (uint32_t*)calloc(count, sizeof(*resume));
+    if (!copies || !stack || !resume)
     {
-        free(copies); free(stack);
+        free(copies); free(stack); free(resume);
         return SN_INVALID_ID;
     }
     for (size_t object = 0; object < count; ++object)
@@ -118,20 +119,26 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
             --depth;
             continue;
         }
-        bool changed = false;
-        sn_obj_id_t pending = SN_INVALID_ID;
+        bool changed = false, pending = false;
         uint32_t fanins = sn_obj_fanin_count(module, object);
-        for (uint32_t pin = 0; pin < fanins; ++pin)
+        // resume where the previous visit stopped, so wide operators are scanned once, not once per pending input
+        for (uint32_t pin = resume[object]; pin < fanins; ++pin)
         {
             sn_obj_id_t input = sn_obj_fanin(module, object, pin);
             if (copies[input] == SN_INVALID_ID)
-                pending = input;
-            changed |= copies[input] != input;
+            {
+                resume[object] = pin;
+                stack[depth++] = input;
+                pending = true;
+                break;
+            }
         }
-        if (pending != SN_INVALID_ID)
-        {
-            stack[depth++] = pending;
+        if (pending)
             continue;
+        for (uint32_t pin = 0; pin < fanins; ++pin)
+        {
+            sn_obj_id_t input = sn_obj_fanin(module, object, pin);
+            changed |= copies[input] != input;
         }
         copies[object] = object;
         if (changed)
@@ -144,7 +151,7 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
         --depth;
     }
     sn_obj_id_t result = copies[data];
-    free(copies); free(stack);
+    free(copies); free(stack); free(resume);
     return result;
 }
 
