@@ -7314,8 +7314,23 @@ struct ModuleImporter
         if (named(operand(stop->left())) != variable || named(operand(step->operand())) != variable ||
             constant_integer(*initializer))
             return nullptr;
-        const Expression* first = operand(*initializer);
-        const Expression* last = operand(stop->right());
+        // An unsigned source needs an extra bit when the destination is signed.
+        // A same-width sign change can make the two bounds unequal.
+        auto widening_operand = [&](const Expression* expr) {
+            expr = operand(*expr);
+            while (const auto* conversion = expr->as_if<ConversionExpression>())
+            {
+                const Type& from = conversion->operand().type->getCanonicalType();
+                const Type& to = conversion->type->getCanonicalType();
+                if (!from.isIntegral() || !to.isIntegral() || (from.isSigned() && !to.isSigned()) ||
+                    width(to) < width(from) + (to.isSigned() && !from.isSigned()))
+                    break;
+                expr = operand(conversion->operand());
+            }
+            return expr;
+        };
+        const Expression* first = widening_operand(initializer);
+        const Expression* last = widening_operand(&stop->right());
         const Type& index_type = variable->getType();
         const Type& bound_type = *first->type;
         if (const auto* a = first->as_if<RangeSelectExpression>())
@@ -7331,8 +7346,32 @@ struct ModuleImporter
             first = &a->value();
             last = &b->value();
         }
-        const ValueSymbol* bound = named(first);
-        if (!bound || bound == variable || named(last) != bound)
+        // A field of a named structure is as stable as the structure itself.
+        const ValueSymbol* bound = nullptr;
+        if (first->as_if<MemberAccessExpression>())
+        {
+            const Expression* a = first;
+            const Expression* b = last;
+            while (a && b && a->as_if<MemberAccessExpression>() && b->as_if<MemberAccessExpression>())
+            {
+                const auto* ma = a->as_if<MemberAccessExpression>();
+                const auto* mb = b->as_if<MemberAccessExpression>();
+                if (&ma->member != &mb->member)
+                    return nullptr;
+                a = &ma->value();
+                b = &mb->value();
+            }
+            bound = named(a);
+            if (!bound || named(b) != bound)
+                return nullptr;
+        }
+        else
+        {
+            bound = named(first);
+            if (named(last) != bound)
+                return nullptr;
+        }
+        if (!bound || bound == variable)
             return nullptr;
         if (!index_type.isIntegral() || !bound_type.isIntegral() ||
             (bound_type.isSigned() && !index_type.isSigned()) ||
