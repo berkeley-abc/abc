@@ -2816,6 +2816,60 @@ struct ModuleImporter
         return cacheable;
     }
 
+    // Reads bits [offset, offset + bits) of a symbol from the partial drivers that already cover
+    // them; returns SN_INVALID_ID when the range is not completely covered.
+    sn_obj_id_t lower_partial_driven_range(const ValueSymbol* root, uint32_t offset, uint32_t bits,
+                                           bool is_signed)
+    {
+        const std::vector<PartialDriver>* drivers = nullptr;
+        uint32_t driver_offset = offset;
+        auto it = partial_value_drivers.find(root);
+        if (it != partial_value_drivers.end())
+            drivers = &it->second;
+        else if (root->getType().isUnpackedArray() && root->getType().hasFixedRange())
+        {
+            const Type* element = root->getType().getArrayElementType();
+            uint32_t element_bits = element ? width(*element) : 0;
+            if (element_bits && uint64_t(offset % element_bits) + bits <= element_bits)
+            {
+                ConstantRange range = root->getType().getFixedRange();
+                int64_t ordinal = offset / element_bits;
+                int64_t index = range.isDescending() ? int64_t(range.right) + ordinal
+                                                    : int64_t(range.right) - ordinal;
+                auto selected = partial_selected_drivers.find(SelectedValue{root, index});
+                if (selected != partial_selected_drivers.end())
+                {
+                    drivers = &selected->second;
+                    driver_offset %= element_bits;
+                }
+            }
+        }
+        if (drivers)
+        {
+            std::vector<PartialDriver> pieces;
+            uint32_t covered = 0;
+            for (const auto& driver : *drivers)
+            {
+                uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
+                uint64_t end = std::min(uint64_t(driver_offset) + bits,
+                                        uint64_t(driver.offset) + driver.width);
+                if (first < end)
+                {
+                    uint32_t part = uint32_t(end - first);
+                    uint32_t start = uint32_t(first - driver.offset);
+                    sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
+                        : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
+                                              int32_t(start), nullptr);
+                    pieces.push_back({uint32_t(first - driver_offset), part, value});
+                    covered += part;
+                }
+            }
+            if (bits && covered == bits)
+                return materialize_partial_drivers(bits, is_signed, pieces);
+        }
+        return SN_INVALID_ID;
+    }
+
     sn_obj_id_t lower_expression(const Expression& expression)
     {
         // Keep the assignment's conversions but not the reset mux itself:
@@ -2841,54 +2895,10 @@ struct ModuleImporter
             {
                 if (!lower_structured_range(*root, offset, width(*expression.type)))
                     return SN_INVALID_ID;
-                const std::vector<PartialDriver>* drivers = nullptr;
-                uint32_t driver_offset = offset;
-                auto it = partial_value_drivers.find(root);
-                if (it != partial_value_drivers.end())
-                    drivers = &it->second;
-                else if (root->getType().isUnpackedArray() && root->getType().hasFixedRange())
-                {
-                    const Type* element = root->getType().getArrayElementType();
-                    uint32_t element_bits = element ? width(*element) : 0;
-                    uint32_t bits = width(*expression.type);
-                    if (element_bits && uint64_t(offset % element_bits) + bits <= element_bits)
-                    {
-                        ConstantRange range = root->getType().getFixedRange();
-                        int64_t ordinal = offset / element_bits;
-                        int64_t index = range.isDescending() ? int64_t(range.right) + ordinal
-                                                            : int64_t(range.right) - ordinal;
-                        auto selected = partial_selected_drivers.find(SelectedValue{root, index});
-                        if (selected != partial_selected_drivers.end())
-                        {
-                            drivers = &selected->second;
-                            driver_offset %= element_bits;
-                        }
-                    }
-                }
-                if (drivers)
-                {
-                    uint32_t bits = width(*expression.type);
-                    std::vector<PartialDriver> pieces;
-                    uint32_t covered = 0;
-                    for (const auto& driver : *drivers)
-                    {
-                        uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
-                        uint64_t end = std::min(uint64_t(driver_offset) + bits,
-                                                uint64_t(driver.offset) + driver.width);
-                        if (first < end)
-                        {
-                            uint32_t part = uint32_t(end - first);
-                            uint32_t start = uint32_t(first - driver.offset);
-                            sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
-                                : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
-                                                      int32_t(start), nullptr);
-                            pieces.push_back({uint32_t(first - driver_offset), part, value});
-                            covered += part;
-                        }
-                    }
-                    if (bits && covered == bits)
-                        return materialize_partial_drivers(bits, expression.type->isSigned(), pieces);
-                }
+                sn_obj_id_t partial = lower_partial_driven_range(root, offset, width(*expression.type),
+                                                                 expression.type->isSigned());
+                if (partial != SN_INVALID_ID)
+                    return partial;
             }
         }
         if (const auto* hierarchical = expression.as_if<HierarchicalValueExpression>();
@@ -4077,6 +4087,13 @@ struct ModuleImporter
                         return sn_module_add_slice(module, packed, int32_t(root_offset + bits - 1),
                                                    int32_t(root_offset), nullptr);
                 }
+            }
+            if (lvalue && root && bits && structured_drivers.contains(root) && !assignments.contains(root) &&
+                !primitive_value_drivers.contains(root))
+            {
+                sn_obj_id_t partial = lower_partial_driven_range(root, root_offset, bits, member->type->isSigned());
+                if (partial != SN_INVALID_ID)
+                    return partial;
             }
             sn_obj_id_t value = lower_expression(member->value());
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
