@@ -5754,6 +5754,97 @@ struct ModuleImporter
         return decrements ? std::optional<uint32_t>(uint32_t(*initial) + 1) : std::nullopt;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Bounds a dynamic loop with a signed constant comparison.]
+
+      Description [Accept only value-preserving conversions. The signed
+                   index and the step fit even on the first failing test.]
+
+    ***********************************************************************/
+    uint32_t conjunct_loop_limit(const ForLoopStatement& loop) const
+    {
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        if (!stop || stop->op != BinaryOperator::LogicalAnd || loop.steps.size() != 1 ||
+            loop.loopVars.size() != 1)
+            return 0;
+        const auto* variable = loop.loopVars.front();
+        const Type& type = variable->getType();
+        if (!type.isIntegral() || !type.isSigned() || width(type) < 32 || !variable->getInitializer())
+            return 0;
+        auto initial = constant_integer(*variable->getInitializer());
+        if (!initial || *initial < -1000000 || *initial > 1000000)
+            return 0;
+        auto index = [&](const Expression& expr) {
+            const Expression* value = &expr;
+            while (const auto* cast = value->as_if<ConversionExpression>())
+            {
+                if (!cast->isImplicit() || !cast->type->isSigned() || !cast->type->isIntegral() ||
+                    width(*cast->type) < width(*cast->operand().type))
+                    return false;
+                value = &cast->operand();
+            }
+            const auto* ref = value->as_if<NamedValueExpression>();
+            return ref && &ref->symbol == variable;
+        };
+
+        int64_t delta = 0;
+        const Expression* step = loop.steps.front();
+        if (const auto* unary = step->as_if<UnaryExpression>(); unary && index(unary->operand()))
+        {
+            if (unary->op == UnaryOperator::Preincrement || unary->op == UnaryOperator::Postincrement)
+                delta = 1;
+            if (unary->op == UnaryOperator::Predecrement || unary->op == UnaryOperator::Postdecrement)
+                delta = -1;
+        }
+        else if (const auto* assignment = step->as_if<AssignmentExpression>();
+                 assignment && index(assignment->left()))
+        {
+            const auto* op = assignment->right().as_if<BinaryExpression>();
+            if (!op || (!assignment->isCompound() && !index(op->left())) ||
+                (op->op != BinaryOperator::Add && op->op != BinaryOperator::Subtract))
+                return 0;
+            auto amount = constant_integer(op->right());
+            if (!amount || *amount < -1000000 || *amount > 1000000)
+                return 0;
+            delta = op->op == BinaryOperator::Add ? *amount : -*amount;
+        }
+        if (!delta)
+            return 0;
+
+        uint32_t count = 0;
+        auto visit = [&](auto&& self, const Expression& expr) -> void {
+            const auto* binary = expr.as_if<BinaryExpression>();
+            if (!binary)
+                return;
+            if (binary->op == BinaryOperator::LogicalAnd)
+            {
+                self(self, binary->left());
+                self(self, binary->right());
+                return;
+            }
+            if (!index(binary->left()) || !binary->left().type->isSigned() ||
+                !binary->right().type->isSigned() || !binary->right().type->isIntegral())
+                return;
+            auto bound = constant_integer(binary->right());
+            if (!bound || *bound < -1000000 || *bound > 1000000)
+                return;
+            auto op = binary->op;
+            int64_t distance;
+            if (delta > 0 && (op == BinaryOperator::LessThan || op == BinaryOperator::LessThanEqual))
+                distance = *bound - *initial + (op == BinaryOperator::LessThanEqual);
+            else if (delta < 0 && (op == BinaryOperator::GreaterThan || op == BinaryOperator::GreaterThanEqual))
+                distance = *initial - *bound + (op == BinaryOperator::GreaterThanEqual);
+            else
+                return;
+            int64_t stride = delta > 0 ? delta : -delta;
+            uint32_t limit = distance <= 0 ? 1 : uint32_t((distance + stride - 1) / stride);
+            count = count ? std::min(count, limit) : limit;
+        };
+        visit(visit, *stop);
+        return count;
+    }
+
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -7312,6 +7403,8 @@ struct ModuleImporter
                     }
                 }
             }
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop);
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
@@ -10170,13 +10263,17 @@ struct ModuleImporter
                     }
                 }
             }
+            uint32_t conjunct_limit = dynamic_iteration_limit ? 0 : conjunct_loop_limit(*loop);
+            if (conjunct_limit)
+                dynamic_iteration_limit = conjunct_limit;
+            sn_obj_id_t running = SN_INVALID_ID;
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
 
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
-                if (stop && stop.isInteger() && !stop.integer().hasUnknown())
+                if (running == SN_INVALID_ID && stop && stop.isInteger() && !stop.integer().hasUnknown())
                 {
                     if (!stop.isTrue())
                         return true;
@@ -10206,6 +10303,17 @@ struct ModuleImporter
                         return false;
                     }
                     condition = normalize_condition(condition);
+                    // A false guard ends the entire loop, including when a later
+                    // index would make the guard true again.
+                    if (conjunct_limit)
+                    {
+                        if (running != SN_INVALID_ID)
+                        {
+                            sn_obj_id_t fanins[2] = {running, condition};
+                            condition = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, fanins, nullptr);
+                        }
+                        running = condition;
+                    }
                     ProceduralValues branch = environment;
                     bool body_ok = lower_guarded_statement(loop->body, branch);
                     active_constant_context = previous_constant_context;
