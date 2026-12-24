@@ -7059,15 +7059,16 @@ struct ModuleImporter
         if (named(operand(stop->left())) != variable || named(operand(step->operand())) != variable ||
             constant_integer(*initializer))
             return nullptr;
-        // An explicit cast that only widens (int'(x)) does not change the value of the bound.
+        // An unsigned source needs an extra bit when the destination is signed.
+        // A same-width sign change can make the two bounds unequal.
         auto widening_operand = [&](const Expression* expr) {
             expr = operand(*expr);
             while (const auto* conversion = expr->as_if<ConversionExpression>())
             {
                 const Type& from = conversion->operand().type->getCanonicalType();
                 const Type& to = conversion->type->getCanonicalType();
-                if (!from.isIntegral() || !to.isIntegral() || width(to) < width(from) ||
-                    (from.isSigned() && !to.isSigned()))
+                if (!from.isIntegral() || !to.isIntegral() || (from.isSigned() && !to.isSigned()) ||
+                    width(to) < width(from) + (to.isSigned() && !from.isSigned()))
                     break;
                 expr = operand(conversion->operand());
             }
@@ -7110,8 +7111,12 @@ struct ModuleImporter
                 return nullptr;
         }
         else
+        {
             bound = named(first);
-        if (!bound || bound == variable || (!first->as_if<MemberAccessExpression>() && named(last) != bound))
+            if (named(last) != bound)
+                return nullptr;
+        }
+        if (!bound || bound == variable)
             return nullptr;
         if (!index_type.isIntegral() || !bound_type.isIntegral() ||
             (bound_type.isSigned() && !index_type.isSigned()) ||
