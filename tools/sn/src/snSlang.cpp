@@ -11669,23 +11669,64 @@ struct ModuleImporter
             {
                 // Both halves must use exactly the same physical span. In
                 // particular, do not lower the read through the pad's driver.
-                std::string error;
-                auto lhs = analyze_lvalue(*expression, error, false);
-                uint32_t offset = 0;
-                if (!lhs || !static_lvalue_span(*lhs, root, offset) || !inout_symbols.contains(root) ||
-                    !values.contains(root) || sn_obj_type(module, values.at(root)) != SN_PI ||
-                    target_width != sn_obj_width(module, value) ||
-                    uint64_t(offset) + target_width > sn_obj_width(module, values.at(root)))
+                auto bind_piece = [&](const Expression& piece, sn_obj_id_t piece_value, sn_obj_id_t& input) {
+                    std::string error;
+                    auto lhs = analyze_lvalue(piece, error, false);
+                    const ValueSymbol* piece_root = nullptr;
+                    uint32_t offset = 0;
+                    uint32_t piece_width = width(*piece.type);
+                    if (!lhs || !static_lvalue_span(*lhs, piece_root, offset) || !inout_symbols.contains(piece_root) ||
+                        !values.contains(piece_root) || sn_obj_type(module, values.at(piece_root)) != SN_PI ||
+                        piece_width != sn_obj_width(module, piece_value) ||
+                        uint64_t(offset) + piece_width > sn_obj_width(module, values.at(piece_root)))
+                    {
+                        std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a constant, "
+                                             "in-range selection of matching width\n", name.c_str());
+                        return false;
+                    }
+                    input = values.at(piece_root);
+                    if (piece_width != sn_obj_width(module, input))
+                        input = sn_module_add_slice(module, input, int32_t(offset + piece_width - 1), int32_t(offset),
+                                                    nullptr);
+                    inout_parts[piece_root].push_back({offset, piece_width, piece_value});
+                    return true;
+                };
+                sn_obj_id_t input = SN_INVALID_ID;
+                if (const auto* concat = expression->as_if<ConcatenationExpression>())
                 {
-                    std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a constant, "
-                                         "in-range selection of matching width\n", name.c_str());
-                    return false;
+                    // A pad bus may be split over several parent inout ports.
+                    std::vector<sn_obj_id_t> pieces;
+                    uint32_t low = 0;
+                    bool ok = target_width == sn_obj_width(module, value);
+                    for (auto it = concat->operands().rbegin(); ok && it != concat->operands().rend(); ++it)
+                    {
+                        uint32_t piece_width = width(*(*it)->type);
+                        sn_obj_id_t piece_value = sn_module_add_slice(module, value, int32_t(low + piece_width - 1),
+                                                                      int32_t(low), nullptr);
+                        pieces.push_back(SN_INVALID_ID);
+                        ok = bind_piece(**it, piece_value, pieces.back());
+                        low += piece_width;
+                    }
+                    if (!ok || low != target_width)
+                    {
+                        if (ok)
+                            std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a "
+                                                 "constant, in-range selection of matching width\n", name.c_str());
+                        return false;
+                    }
+                    input = sn_module_add_concat(module, uint32_t(pieces.size()), pieces.data(), nullptr);
                 }
-                sn_obj_id_t input = values.at(root);
-                if (target_width != sn_obj_width(module, input))
-                    input = sn_module_add_slice(module, input, int32_t(offset + target_width - 1), int32_t(offset), nullptr);
+                else
+                {
+                    if (target_width != sn_obj_width(module, value) || !bind_piece(*expression, value, input))
+                    {
+                        if (target_width != sn_obj_width(module, value))
+                            std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a "
+                                                 "constant, in-range selection of matching width\n", name.c_str());
+                        return false;
+                    }
+                }
                 sn_obj_connect(module, object, inout_slot, input);
-                inout_parts[root].push_back({offset, target_width, value});
                 continue;
             }
             if (target_width && target_width != sn_obj_width(module, value))
