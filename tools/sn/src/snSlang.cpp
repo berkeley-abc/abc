@@ -3869,9 +3869,10 @@ struct ModuleImporter
                 // The selection counts elements, each of which can be a multi-bit word.
                 const Type* selected_element_type = select->value().type->getArrayElementType();
                 uint32_t selected_element_bits = selected_element_type ? width(*selected_element_type) : 1;
-                if (!selected_element_bits || uint64_t(*right) * selected_element_bits > UINT32_MAX)
+                if (!selected_element_bits || uint64_t(*right) * selected_element_bits > INT32_MAX)
                     return SN_INVALID_ID;
-                uint32_t selected_bits = uint32_t(*right) * selected_element_bits;
+                uint32_t selected_elements = uint32_t(*right);
+                uint32_t selected_bits = selected_elements * selected_element_bits;
                 if (value == SN_INVALID_ID || base == SN_INVALID_ID || !result_bits)
                 {
                     SourceLocation location = source_manager->getFullyOriginalLoc(select->sourceRange.start());
@@ -3897,13 +3898,14 @@ struct ModuleImporter
                 bool constant_minus_base = !value_range.isDescending();
                 if (value_range.isDescending())
                     adjustment = int64_t(value_range.right) +
-                                 (select->getSelectionKind() == RangeSelectionKind::IndexedDown ? selected_bits - 1
+                                 (select->getSelectionKind() == RangeSelectionKind::IndexedDown ? selected_elements - 1
                                                                                                 : 0);
                 else
                     adjustment = int64_t(value_range.right) -
-                                 (select->getSelectionKind() == RangeSelectionKind::IndexedUp ? selected_bits - 1
+                                 (select->getSelectionKind() == RangeSelectionKind::IndexedUp ? selected_elements - 1
                                                                                               : 0);
                 if (value_range.lower() < 0 || select->left().type->isSigned() ||
+                    selected_bits > sn_obj_width(module, value) ||
                     !index_is_representable(adjustment, sn_obj_width(module, base), false))
                     return extend_result(lower_sparse_indexed_part(value, base, value_range, selected_bits,
                                                                    select->getSelectionKind(),
@@ -3915,12 +3917,15 @@ struct ModuleImporter
                     return SN_INVALID_ID;
                 }
 
-                if (selected_element_bits > 1 && sn_obj_width(module, base) < 32)
-                {
-                    uint32_t extended_bits = 32;
-                    base = sn_module_add_operator(module, SN_CAST, extended_bits, false, 1, &base, nullptr);
-                }
+                // Keep the adjustment in elements. Widen before scaling so a large
+                // out-of-range index cannot wrap back into the selected word.
                 uint32_t selector_bits = sn_obj_width(module, base);
+                if (selected_element_bits > 1)
+                {
+                    for (uint32_t scale = selected_element_bits - 1; scale; scale >>= 1)
+                        ++selector_bits;
+                    base = sn_module_add_operator(module, SN_CAST, selector_bits, false, 1, &base, nullptr);
+                }
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
                 sn_obj_id_t constant_offset =
