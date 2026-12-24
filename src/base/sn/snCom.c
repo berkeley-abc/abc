@@ -2501,6 +2501,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'f':
             Options.opaque_sequential_gates = true;
+            Options.opaque_multistate_gates = true;
             break;
         case 'v':
             fVerbose ^= 1;
@@ -2614,7 +2615,7 @@ usage:
         Abc_Print( -2, "\t-c       : use a combinational boundary [default = sequential]\n" );
         Abc_Print( -2, "\t-t       : derive the sampled transition relation with free state inputs\n" );
         Abc_Print( -2, "\t-p       : expand recognized primitive instances\n" );
-        Abc_Print( -2, "\t-f       : keep Liberty FFs, state tables and cells missing output functions opaque\n" );
+        Abc_Print( -2, "\t-f       : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
         Abc_Print( -2, "\t-s       : toggle GF(256) trials for 8x8 ROMs (may increase depth) [default = no]\n" );
         Abc_Print( -2, "\t-v       : toggle reporting trials, depth and runtime [default = no]\n" );
         Abc_Print( -2, "\t-h       : print the command usage\n" );
@@ -2646,7 +2647,7 @@ usage:
     Abc_Print( -2, "\t-d      : toggle delay-oriented comparator blasting [default = enabled]\n" );
     Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung; profile-driven for multipliers]\n" );
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
-    Abc_Print( -2, "\t-f      : keep Liberty FFs, state tables and cells missing output functions opaque\n" );
+    Abc_Print( -2, "\t-f      : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
     Abc_Print( -2, "\t-v      : print bit-blasting statistics; analysis modes also print per-bit identity/phase\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;

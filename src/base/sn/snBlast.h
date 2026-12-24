@@ -106,13 +106,14 @@ typedef struct sn_blast_options_t
     void* lower_context;
     // @blast2 only. Permit a compact but potentially deeper GF(256) ROM implementation.
     bool field_rom;
+    bool opaque_multistate_gates; // Only explicit @blast -f and @blast2 -f.
 } sn_blast_options_t;
 
 static inline sn_blast_options_t sn_blast_default_options(void)
 {
     sn_blast_options_t options = {SN_BLAST_MUL_BAUGH_WOOLEY, false, true, true, true, true, true, false, true,
                                   SN_BLAST_COMB, false, false, false, false, false, NULL, NULL, NULL, NULL, NULL,
-                                  NULL, NULL, false};
+                                  NULL, NULL, false, false};
     return options;
 }
 
@@ -2245,7 +2246,8 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
             sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], g);
             uint32_t cell = sn_obj_gate_id(module, gate);
             if (hierarchy->options.opaque_sequential_gates &&
-                sn_library_opaque_boundary(module->design->library, cell, true))
+                sn_library_opaque_boundary_mode(module->design->library, cell, true,
+                                                hierarchy->options.opaque_multistate_gates))
                 continue;
             if (sn_expr_check(&module->design->library->transitions[cell])) {
                 sn_blast_hier_add_object(&hierarchy->sequential_gates, frame, gate);
@@ -2364,7 +2366,8 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
         sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], i);
         if (!sn_library_latch_boundary(hierarchy->design->library, sn_obj_gate_id(module, gate)) &&
             !(hierarchy->options.opaque_sequential_gates &&
-              sn_library_opaque_boundary(hierarchy->design->library, sn_obj_gate_id(module, gate), true)))
+              sn_library_opaque_boundary_mode(hierarchy->design->library, sn_obj_gate_id(module, gate),
+                                              true, hierarchy->options.opaque_multistate_gates)))
             continue;
         sn_blast_hier_object_t* entry = sn_blast_hier_add_object(&hierarchy->abstract_insts, frame, gate);
         uint32_t outputs = sn_gate_output_count(module, gate);
@@ -3089,7 +3092,8 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
             sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], gi);
             uint32_t cell = sn_obj_gate_id(module, gate);
             if (sn_library_latch_boundary(design->library, cell) ||
-                (options.opaque_sequential_gates && sn_library_opaque_boundary(design->library, cell, true)))
+                (options.opaque_sequential_gates &&
+                 sn_library_opaque_boundary_mode(design->library, cell, true, options.opaque_multistate_gates)))
                 continue;
             if (design->library && cell < design->library->cell_count)
                 sampled_cells |= sn_expr_check(&design->library->transitions[cell]);
