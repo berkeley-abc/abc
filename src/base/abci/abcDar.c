@@ -1151,14 +1151,9 @@ static inline Abc_Obj_t * Abc_NtkFromCellRead( Abc_Ntk_t * p, Vec_Int_t * vCopyL
     Abc_NtkFromCellWrite( vCopyLits, i, c, Abc_ObjId(pObjNew) );
     return pObjNew;
 }
-
-/**Function*************************************************************
-
-  Synopsis    [Converts a cell-mapped GIA, optionally separating CO drivers.]
-
-***********************************************************************/
-static Abc_Ntk_t * Abc_NtkFromCellMappedGiaInt( Gia_Man_t * p, int fUseBuffs, int fFixDrivers )
+Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t * p, int fUseBuffs )
 {
+    int fFixDrivers = 1;
     int fVerbose = 0;
     Abc_Ntk_t * pNtkNew;
     Vec_Int_t * vCopyLits;
@@ -1294,31 +1289,6 @@ static Abc_Ntk_t * Abc_NtkFromCellMappedGiaInt( Gia_Man_t * p, int fUseBuffs, in
     if ( !Abc_NtkCheck( pNtkNew ) )
         Abc_Print( 1, "Abc_NtkFromMappedGia(): Network check has failed.\n" );
     return pNtkNew;
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Creates a mapped ABC network with separate CO drivers.]
-
-***********************************************************************/
-Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t * p, int fUseBuffs )
-{
-    return Abc_NtkFromCellMappedGiaInt( p, fUseBuffs, 1 );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Keeps shared output drivers for direct SN reconstruction.]
-
-  Description [SN connects each boundary pin by index. A signal may drive
-  several outputs directly, including a primary input passed through to
-  an output. Decoupling these drivers adds cells and repeatedly rewires
-  high-fanout signals such as clocks.]
-
-***********************************************************************/
-Abc_Ntk_t * Abc_NtkFromCellMappedGiaShared( Gia_Man_t * p )
-{
-    return Abc_NtkFromCellMappedGiaInt( p, 0, 0 );
 }
 
 

@@ -38,16 +38,6 @@ index 68dab3145..69e449f91 100644
 +    bool suppressCommentHandlers = false;
 
      // the source text and start and end pointers within it
-diff --git a/include/slang/parsing/Preprocessor.h b/include/slang/parsing/Preprocessor.h
---- a/include/slang/parsing/Preprocessor.h
-+++ b/include/slang/parsing/Preprocessor.h
-@@ -44,4 +44,6 @@
-     /// a file will result in an error.
-     uint32_t maxIncludeDepth = 1024;
-+
-+    bool allowRepeatedPaste = false;
-
-     /// The version of the SystemVerilog language to use.
 diff --git a/scripts/diagnostics.txt b/scripts/diagnostics.txt
 index b2b84e869..e7c40ed0a 100644
 --- a/scripts/diagnostics.txt
@@ -65,28 +55,6 @@ index b2b84e869..e7c40ed0a 100644
 +                  comment-cr unknown-escape-code missing-top warning-task unsized-concat finish-num
                    nonblocking-final constraint-missing missing-format dpi-spec enum-range udp-port-empty
                    lifetime-prototype net-inconsistent port-coercion empty-body reversed-range
-diff --git a/source/ast/expressions/ConversionExpression.cpp b/source/ast/expressions/ConversionExpression.cpp
---- a/source/ast/expressions/ConversionExpression.cpp
-+++ b/source/ast/expressions/ConversionExpression.cpp
-@@ -335,6 +335,16 @@
-
-         if (operand->kind == ExpressionKind::Streaming) {
--            if (!Bitstream::isBitstreamCast(*type,
--                                            operand->as<StreamingConcatenationExpression>())) {
-+            const auto& stream = operand->as<StreamingConcatenationExpression>();
-+            // Pack at the stream's own width, then widen the unsigned value as an integral cast.
-+            if (comp.hasFlag(CompilationFlags::SnLegacy) && type->isIntegral() &&
-+                stream.isFixedSize() && stream.getBitstreamWidth() &&
-+                stream.getBitstreamWidth() < type->getBitWidth()) {
-+                const auto& packed = comp.getType(bitwidth_t(stream.getBitstreamWidth()),
-+                                                  IntegralFlags::FourState);
-+                auto value = comp.emplace<ConversionExpression>(packed, ConversionKind::BitstreamCast,
-+                                                               *operand, syntax.sourceRange());
-+                return *result(*value);
-+            }
-+            if (!Bitstream::isBitstreamCast(*type, stream)) {
-                 auto& diag = context.addDiag(diag::BadStreamCast, syntax.apostrophe.location());
-                 diag << *type;
 diff --git a/source/ast/DefParamResolver.cpp b/source/ast/DefParamResolver.cpp
 index e057f6fea..a3a2bd75a 100644
 --- a/source/ast/DefParamResolver.cpp
@@ -120,18 +88,6 @@ index 104b5046c..ae969309b 100644
 +
          void handle(const NameSyntax& nameSyntax) {
              if (nameSyntax.kind != SyntaxKind::IdentifierName)
-diff --git a/source/ast/expressions/MiscExpressions.cpp b/source/ast/expressions/MiscExpressions.cpp
---- a/source/ast/expressions/MiscExpressions.cpp
-+++ b/source/ast/expressions/MiscExpressions.cpp
-@@ -1095,5 +1095,7 @@
-     SourceLocation outputLocalVarArgLoc;
-     for (auto formal : formalPorts) {
--        if (!formal->defaultValueSyntax) {
-+        // Legacy synthesis defers assertion defaults to actual calls. Still check the body.
-+        if (!formal->defaultValueSyntax ||
-+            (symbol.kind != SymbolKind::LetDecl && comp.hasFlag(CompilationFlags::SnLegacy))) {
-             instance.argumentMap.emplace(formal,
-                                          std::make_tuple((PropertyExprSyntax*)nullptr, context));
 diff --git a/source/ast/Lookup.cpp b/source/ast/Lookup.cpp
 index 900620da6..5e1872837 100644
 --- a/source/ast/Lookup.cpp
@@ -221,14 +177,12 @@ diff --git a/source/driver/Driver.cpp b/source/driver/Driver.cpp
 index 0194cd0a2..f5fe33fcf 100644
 --- a/source/driver/Driver.cpp
 +++ b/source/driver/Driver.cpp
-@@ -1193,4 +1193,9 @@ void Driver::addParseOptions(Bag& bag) const {
+@@ -1193,4 +1193,7 @@ void Driver::addParseOptions(Bag& bag) const {
      loptions.languageVersion = languageVersion;
      loptions.enableLegacyProtect = options.enableLegacyProtect == true;
 +    if (auto it = options.compilationFlags.find(ast::CompilationFlags::SnLegacy);
-+        it != options.compilationFlags.end()) {
++        it != options.compilationFlags.end())
 +        loptions.allowCommentCR = it->second == true;
-+        ppoptions.allowRepeatedPaste = it->second == true;
-+    }
      if (options.maxLexerErrors.has_value())
          loptions.maxErrors = *options.maxLexerErrors;
 diff --git a/source/parsing/Lexer.cpp b/source/parsing/Lexer.cpp
@@ -449,17 +403,3 @@ index 4c29b8947..dd919e6ab 100644
 +                                                      !branchStack.back().currentActive);
          return lexerStack.back()->lex(keywordVersionStack.back().version);
      };
-diff --git a/source/parsing/Preprocessor_macros.cpp b/source/parsing/Preprocessor_macros.cpp
---- a/source/parsing/Preprocessor_macros.cpp
-+++ b/source/parsing/Preprocessor_macros.cpp
-@@ -174,4 +174,10 @@
-
-     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
-+        // In legacy synthesis, collapse adjacent paste operators without intervening trivia.
-+        if (pp.options.allowRepeatedPaste && index && index + 1 < inputTokens.size() &&
-+            inputTokens[index + 1].kind == TokenKind::MacroPaste && token.trivia().empty() &&
-+            inputTokens[index + 1].trivia().empty())
-+            return false;
-+
-         // Paste together previous token and next token; a macro paste on either end
-         // of the buffer or one that borders whitespace should be ignored.

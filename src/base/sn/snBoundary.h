@@ -31,7 +31,6 @@ typedef struct sn_boundary_regs_t
     const sn_blast_boundary_t* boundary;
     sn_module_t* result;
     sn_obj_id_t* top_inputs;
-    bool reuse_scalars;
     sn_obj_pair_t* pairs;
     sn_obj_pair_t* loops;
     sn_obj_pair_t* primitive_pairs;
@@ -388,7 +387,6 @@ static inline void sn_boundary_regs_init(sn_boundary_regs_t* regs, sn_design_t* 
     regs->boundary = boundary;
     regs->result = result;
     regs->top_inputs = top_inputs;
-    regs->reuse_scalars = false;
     regs->external_copies = boundary->occurrences.size
                                 ? (sn_obj_id_t**)calloc(boundary->occurrences.size, sizeof(sn_obj_id_t*))
                                 : NULL;
@@ -510,23 +508,6 @@ static inline void sn_boundary_regs_init(sn_boundary_regs_t* regs, sn_design_t* 
     }
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Extracts one unsigned bit for a reconstructed boundary.]
-
-  Description [Only the cell-mapped GIA path requests direct connections.
-  Other paths retain their named slices and object numbering.]
-
-***********************************************************************/
-static inline sn_obj_id_t sn_boundary_bit(sn_boundary_regs_t* regs, sn_obj_id_t word, uint32_t bit, const char* name)
-{
-    sn_module_t* module = regs->result;
-    assert(bit < sn_obj_width(module, word));
-    if (regs->reuse_scalars && sn_obj_width(module, word) == 1 && !sn_obj_is_signed(module, word))
-        return word;
-    return sn_module_add_slice(module, word, (int32_t)bit, (int32_t)bit, name);
-}
-
 static inline sn_obj_id_t sn_boundary_primitive_output_bit(sn_boundary_regs_t* regs, uint32_t owner,
                                                             uint32_t port, uint32_t bit)
 {
@@ -535,19 +516,22 @@ static inline sn_obj_id_t sn_boundary_primitive_output_bit(sn_boundary_regs_t* r
     assert(port < entry->output_count);
     (void)entry;
     sn_obj_id_t output = regs->primitive_pairs[regs->primitive_offsets[owner] + port].out;
-    return sn_boundary_bit(regs, output, bit, "primitive_output_bit");
+    assert(bit < sn_obj_width(regs->result, output));
+    return sn_module_add_slice(regs->result, output, (int32_t)bit, (int32_t)bit, "primitive_output_bit");
 }
 
 static inline sn_obj_id_t sn_boundary_reg_output_bit(sn_boundary_regs_t* regs, uint32_t owner, uint32_t bit)
 {
     assert(owner < regs->boundary->registers.size);
-    return sn_boundary_bit(regs, regs->pairs[owner].out, bit, "reg_q_bit");
+    assert(bit < sn_obj_width(regs->result, regs->pairs[owner].out));
+    return sn_module_add_slice(regs->result, regs->pairs[owner].out, (int32_t)bit, (int32_t)bit, "reg_q_bit");
 }
 
 static inline sn_obj_id_t sn_boundary_loop_output_bit(sn_boundary_regs_t* regs, uint32_t owner, uint32_t bit)
 {
     assert(owner < regs->boundary->loops.size);
-    return sn_boundary_bit(regs, regs->loops[owner].out, bit, "loop_q_bit");
+    assert(bit < sn_obj_width(regs->result, regs->loops[owner].out));
+    return sn_module_add_slice(regs->result, regs->loops[owner].out, (int32_t)bit, (int32_t)bit, "loop_q_bit");
 }
 
 static inline sn_obj_id_t sn_boundary_co_word(sn_boundary_regs_t* regs, const sn_obj_id_t* co_drivers,
@@ -764,8 +748,6 @@ static inline sn_module_id_t sn_boundary_dup_filtered_topo(sn_design_t* design, 
 
 static inline void sn_boundary_prune_primitive_pairs(sn_boundary_regs_t* regs)
 {
-    if (!regs->boundary->primitives.size)
-        return;
     sn_module_t* source = regs->result;
     size_t object_count = source->obj_types.size;
     uint8_t* remove = (uint8_t*)calloc(object_count, sizeof(uint8_t));
@@ -851,72 +833,8 @@ static inline void sn_boundary_prune_primitive_pairs(sn_boundary_regs_t* regs)
     free(remove);
 }
 
-// A mapped register bank can have millions of state attributes. Index the
-// current source module once instead of scanning all records for every bit.
-// The lists use one-based indices, with source records before attributes.
-typedef struct sn_boundary_annotations_t
-{
-    const sn_module_t* module;
-    size_t* heads;
-    size_t* next;
-} sn_boundary_annotations_t;
-
-/**Function*************************************************************
-
-  Synopsis    [Copies a boundary object's annotations in their original order.]
-
-***********************************************************************/
-static inline void sn_boundary_copy_annotations(sn_boundary_annotations_t* index, sn_module_t* target,
-                                                sn_obj_id_t copy, const sn_module_t* source, sn_obj_id_t object)
-{
-    size_t locations = source->source_records.size;
-    size_t count = locations + source->attribute_records.size;
-    if (count == 0)
-        return;
-    if (count < 32)
-    {
-        sn_module_dup_obj_annotations(target, copy, source, object);
-        return;
-    }
-    if (index->module != source)
-    {
-        free(index->heads);
-        index->module = source;
-        index->heads = (size_t*)calloc(source->obj_types.size + count, sizeof(size_t));
-        assert(index->heads);
-        index->next = index->heads + source->obj_types.size;
-        // Insert in reverse to preserve the original order for each object.
-        for (size_t i = count; i-- > 0;)
-        {
-            sn_obj_id_t owner = i < locations ? sn_vec_at(sn_source_record_t, &source->source_records, i).object
-                : sn_vec_at(sn_attribute_record_t, &source->attribute_records, i - locations).object;
-            if (owner == SN_INVALID_ID)
-                continue;
-            index->next[i] = index->heads[owner];
-            index->heads[owner] = i + 1;
-        }
-    }
-    for (size_t link = index->heads[object]; link; link = index->next[link - 1])
-    {
-        size_t i = link - 1;
-        if (i < locations)
-        {
-            sn_source_record_t record = sn_vec_at(sn_source_record_t, &source->source_records, i);
-            record.object = copy;
-            *sn_vec_push(sn_source_record_t, &target->source_records) = record;
-        }
-        else
-        {
-            sn_attribute_record_t record = sn_vec_at(sn_attribute_record_t, &source->attribute_records, i - locations);
-            record.object = copy;
-            *sn_vec_push(sn_attribute_record_t, &target->attribute_records) = record;
-        }
-    }
-}
-
 static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_obj_id_t* co_drivers)
 {
-    sn_boundary_annotations_t annotations = {NULL, NULL, NULL};
     for (size_t i = 0; i < regs->boundary->primitives.size; i++)
     {
         const sn_blast_primitive_t* entry = &sn_vec_at(sn_blast_primitive_t, &regs->boundary->primitives, i);
@@ -943,7 +861,7 @@ static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_ob
             ? sn_module_add_library_gate(regs->result, sn_obj_gate_id(module, entry->inst), inputs, inst_name, NULL)
             : sn_module_add_inst(regs->result, entry->module, input_count, inputs, inst_name, NULL);
         size_t first_attribute = regs->result->attribute_records.size;
-        sn_boundary_copy_annotations(&annotations, regs->result, inst, module, entry->inst);
+        sn_module_dup_obj_annotations(regs->result, inst, module, entry->inst);
         char* state_prefix = sn_boundary_hier_name(regs->design, regs->boundary, entry->occurrence, "");
         sn_module_prefix_state_names(regs->result, first_attribute, state_prefix);
         free(state_prefix);
@@ -952,13 +870,12 @@ static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_ob
         for (uint32_t output = 0; output < entry->output_count; output++)
         {
             if (!gate || entry->output_count > 1)
-                sn_boundary_copy_annotations(&annotations, regs->result, sn_owner_output(regs->result, inst, output),
-                                              module, sn_owner_output(module, entry->inst, output));
+                sn_module_dup_obj_annotations(regs->result, sn_owner_output(regs->result, inst, output),
+                                               module, sn_owner_output(module, entry->inst, output));
             sn_obj_pair_t pair = regs->primitive_pairs[regs->primitive_offsets[i] + output];
             sn_obj_connect(regs->result, pair.in, 0, sn_owner_output(regs->result, inst, output));
         }
     }
-    free(annotations.heads);
     for (size_t i = 0; i < regs->boundary->loops.size; i++)
     {
         const sn_blast_loop_t* entry = &sn_vec_at(sn_blast_loop_t, &regs->boundary->loops, i);

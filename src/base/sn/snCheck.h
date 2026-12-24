@@ -81,6 +81,20 @@ static inline bool sn_check_const_type(sn_obj_type_t type)
     return type == SN_CONST0 || type == SN_CONST1 || type == SN_CONST;
 }
 
+static inline bool sn_check_name_is_emittable(const char* name)
+{
+    size_t i;
+    if (!name || !name[0])
+        return false;
+    for (i = 0; name[i]; i++)
+    {
+        unsigned char c = (unsigned char)name[i];
+        if (c <= 32 || c >= 127 || c == '\\')
+            return false;
+    }
+    return true;
+}
+
 static inline int sn_check_fixed_fanin_count(sn_obj_type_t type)
 {
     if (type == SN_FA) return 3;
@@ -1469,7 +1483,8 @@ static inline bool sn_design_check_output(const sn_design_t* design, FILE* out, 
         const char* name = sn_vec_at(char*, &design->names.names, i);
         SN_CHECK(&ctx, NULL, SN_INVALID_ID, name != NULL, "name %zu has a null string", i);
         if (name)
-            SN_CHECK(&ctx, NULL, SN_INVALID_ID, name[0], "name %zu is empty", i);
+            SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name),
+                     "name %zu (\"%s\") cannot be emitted losslessly as a Verilog identifier", i, name);
     }
     uint8_t* name_seen = design->names.names.size ? (uint8_t*)calloc(design->names.names.size, 1) : NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design->names.names.size == 0 || name_seen != NULL,

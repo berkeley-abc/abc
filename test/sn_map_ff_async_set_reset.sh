@@ -92,7 +92,7 @@ EOF
 
 for t in low high; do
     "$SN" -c -V -M top -o "$t.sn" "$t.sv" > "$t.sn.log" 2>&1 || { cat "$t.sn.log"; fail "sn failed on $t.sv"; }
-    printf '@read -M top %s.sn\n@read_lib toy.lib\n@map_ff -m\n@write %s_mapped.v\n' "$t" "$t" > "$t.abc"
+    printf '@read -M top %s.sn\n@read_lib toy.lib\n@map_ff\n@write %s_mapped.v\n' "$t" "$t" > "$t.abc"
     "$ABC" -f "$t.abc" > "$t.log" 2>&1 || { cat "$t.log"; fail "$t: @map_ff failed"; }
     grep -q 'DFFRS' "${t}_mapped.v" || fail "$t: no DFFRS instance in the mapped netlist"
     grep -q 'higher-priority' "$t.log" && fail "$t: set/reset combination was rejected"

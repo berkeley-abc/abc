@@ -417,12 +417,13 @@ static inline const sn_lib_state_t* sn_library_ff(const sn_library_t* library, u
 
   Synopsis    [Checks whether a scalar cell can be kept opaque.]
 
-  Description [Cost and verification require a flip-flop model. Only explicit
-               extraction may also cut cells with multiple valid state groups.]
+  Description [Cost and verification require a flip-flop model. Explicit opaque
+               mode also accepts state tables and combinational cells missing any
+               output function. Invalid cells and three-state outputs remain
+               unsupported.]
 
 ***********************************************************************/
-static inline bool sn_library_opaque_boundary_mode(const sn_library_t* library, uint32_t cell,
-                                                    bool allow_unmodeled, bool allow_multistate)
+static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint32_t cell, bool allow_unmodeled)
 {
     if (!sn_library_scalar_cell(library, cell) || !library->cells[cell].output_count)
         return false;
@@ -441,28 +442,10 @@ static inline bool sn_library_opaque_boundary_mode(const sn_library_t* library, 
         if (pin->function == SN_LIB_NONE)
             unmodeled_output = true;
     }
-    if (!sequential)
-        return allow_unmodeled && unmodeled_output;
-    if (sn_library_ff(library, cell) || (allow_unmodeled && model->cells[local].statetable_count))
-        return true;
-    if (!allow_multistate)
-        return false;
-    const sn_lib_cell_t* info = &model->cells[local];
-    uint32_t groups = 0;
-    for (uint32_t i = info->state_first; i < info->state_first + info->state_count; ++i)
-    {
-        if (model->states[i].in_test_cell)
-            continue;
-        if (model->states[i].invalid)
-            return false;
-        ++groups;
-    }
-    return groups > 1;
-}
-
-static inline bool sn_library_opaque_boundary(const sn_library_t* library, uint32_t cell, bool allow_unmodeled)
-{
-    return sn_library_opaque_boundary_mode(library, cell, allow_unmodeled, false);
+    // A state table need not describe a single FF. Keep the FF-only predicate strict.
+    if (sequential)
+        return sn_library_ff(library, cell) != NULL || (allow_unmodeled && model->cells[local].statetable_count);
+    return allow_unmodeled && unmodeled_output;
 }
 
 // Cost and verification require a real flip-flop model.
