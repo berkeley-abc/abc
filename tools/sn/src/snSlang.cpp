@@ -2248,9 +2248,28 @@ struct ModuleImporter
             if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
                 continue;
             if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
-                uint64_t(driver_offset) < uint64_t(offset) + bits &&
-                !lower_structured_assignment(*assignment))
-                return false;
+                uint64_t(driver_offset) < uint64_t(offset) + bits)
+            {
+                if (lowering_structured.contains(assignment))
+                {
+                    // The assignment reads bits it also drives (for example, o[11:0] = o[15:4] ^ x).
+                    // Read them through a temporary LOOP that is closed with the final word.
+                    if (!continuous_loops.contains(&symbol))
+                    {
+                        uint32_t symbol_bits = width(symbol.getType());
+                        if (!symbol_bits)
+                            return false;
+                        std::string name(symbol.name);
+                        sn_obj_pair_t pair = sn_module_add_loop_pair(module, symbol_bits, symbol.getType().isSigned(),
+                                                                      name.c_str(), nullptr);
+                        continuous_loops.emplace(&symbol, pair);
+                        values.emplace(&symbol, pair.out);
+                    }
+                    continue;
+                }
+                if (!lower_structured_assignment(*assignment))
+                    return false;
+            }
         }
         return true;
     }
