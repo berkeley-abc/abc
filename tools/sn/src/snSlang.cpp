@@ -11033,8 +11033,11 @@ struct ModuleImporter
         };
         std::unordered_map<const ValueSymbol*, std::vector<Port>> ports;
         std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
-        for (const SequentialBlock& sequential : sequential_blocks)
+        for (const SequentialBlock& original_sequential : sequential_blocks)
         {
+            // Legacy approximations rewrite the controls on a copy; the memory writers still identify
+            // the process by the address of the original block.
+            SequentialBlock sequential = original_sequential;
             const Statement* normal_statement = sequential.synchronous_body;
             if (!normal_statement)
                 return false;
@@ -11071,24 +11074,60 @@ struct ModuleImporter
                     ProceduralValues set_values;
                     if (!lower_reset_branch(*sequential.set_body, set_values))
                         return false;
-                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
-                        auto it = high.find(key);
-                        if (it == high.end() || !low.contains(key))
+                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
+                        auto it = values.find(key);
+                        if (it == values.end())
                             return false;
                         auto value = materialize_constant_slice(it->second);
                         auto type = sn_obj_type(module, value);
-                        if (type != SN_CONST1 && type != SN_CONST)
+                        if (ones ? (type != SN_CONST1 && type != SN_CONST) : (type != SN_CONST0 && type != SN_CONST))
                             return false;
                         for (uint32_t bit = 0; bit < sn_obj_width(module, value); ++bit)
-                            if (!sn_const_bit(module, value, bit))
+                            if (sn_const_bit(module, value, bit) != ones)
                                 return false;
                         return true;
+                    };
+                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
+                        return low.contains(key) && const_bits(high, key, true);
                     };
                     bool ok = true;
                     for (const auto* target : sequential.targets)
                         ok = ok && reset_set(target, reset_values.values, set_values.values);
                     for (const auto& target : sequential.selected_targets)
                         ok = ok && reset_set(target, reset_values.selected_values, set_values.selected_values);
+                    if (!ok && legacy)
+                    {
+                        auto same_constant = [&](const auto& key, const auto& first, const auto& second) {
+                            return (const_bits(first, key, false) && const_bits(second, key, false)) ||
+                                   (const_bits(first, key, true) && const_bits(second, key, true));
+                        };
+                        bool same_ok = true;
+                        for (const auto* target : sequential.targets)
+                            same_ok = same_ok && same_constant(target, reset_values.values, set_values.values);
+                        for (const auto& target : sequential.selected_targets)
+                            same_ok = same_ok && same_constant(target, reset_values.selected_values,
+                                                               set_values.selected_values);
+                        if (same_ok)
+                        {
+                            // Both controls load the same constant, so one reset asserted by either level is
+                            // equivalent unless the two edges interleave while one control stays asserted.
+                            auto active_high = [&](sn_obj_id_t signal, bool negedge) {
+                                return negedge ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                                               : signal;
+                            };
+                            sn_obj_id_t any[2] = {
+                                active_high(sequential.reset, sequential.flags & SN_REG_RESET_NEGEDGE),
+                                active_high(sequential.set, sequential.flags & SN_REG_SET_NEGEDGE)};
+                            sequential.reset = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, any, nullptr);
+                            sequential.flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
+                            sequential.set = SN_INVALID_ID;
+                            sequential.set_body = nullptr;
+                            ok = true;
+                            std::fprintf(stderr,
+                                         "sn-slang: warning: merging two asynchronous controls that load the same "
+                                         "value into one reset\n");
+                        }
+                    }
                     if (!ok)
                     {
                         report_block_targets(sequential, "asynchronous controls require reset then set for each register");
@@ -11292,7 +11331,7 @@ struct ModuleImporter
                 clock = it->second;
             }
             for (const MemoryWrite& write : writes)
-                ports[write.memory].push_back({write, clock, &sequential});
+                ports[write.memory].push_back({write, clock, &original_sequential});
         }
 
         // Across processes there is no source priority. Only disjoint fields
