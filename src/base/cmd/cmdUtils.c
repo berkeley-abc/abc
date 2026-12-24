@@ -104,7 +104,7 @@ int CmdCommandDispatch( Abc_Frame_t * pAbc, int * pargc, char *** pargv )
     Abc_Command * pCommand;
     char * value;
     int fError;
-    double clk;
+    double clk, Accounted, Elapsed, Nested;
 
     if ( argc == 0 )
         return 0;
@@ -151,10 +151,16 @@ int CmdCommandDispatch( Abc_Frame_t * pAbc, int * pargc, char *** pargv )
     }
 
     // execute the command
+    Accounted = pAbc->TimeTotal + pAbc->TimeCommand;
     clk = Extra_CpuTimeDouble();
     pFunc = (int (*)(Abc_Frame_t *, int, char **))pCommand->pFunc;
     fError = (*pFunc)( pAbc, argc, argv );
-    pAbc->TimeCommand += Extra_CpuTimeDouble() - clk;
+    // Commands such as "source" dispatch timed commands themselves.
+    // "time" may transfer part of this interval to TimeTotal.
+    Elapsed = Extra_CpuTimeDouble() - clk;
+    Nested = pAbc->TimeTotal + pAbc->TimeCommand - Accounted;
+    if ( Elapsed > Nested )
+        pAbc->TimeCommand += Elapsed - Nested;
 
     // automatic execution of arbitrary command after each command 
     // usually this is a passive command ... 

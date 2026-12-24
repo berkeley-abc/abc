@@ -107,6 +107,7 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
 {
     size_t nNames, nSlots;
     char ** pSlots;
+    unsigned * pSuffix = NULL;
     int nNonCanonical = 0, nDuplicates = 0;
     size_t i;
     assert( pGia && (fOmitLoops || (size_t)Gia_ManCiNum(pGia) == pBoundary->cis.size) );
@@ -134,11 +135,17 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
         char ** pSlot = Sn_GiaNameSlot( pSlots, nSlots, pName );
         if ( *pSlot )
         {
-            size_t Length = strlen(pName), nSuffix = 1;
+            size_t Length = strlen(pName), iBase = pSlot - pSlots;
             char * pUnique = ABC_ALLOC( char, Length + 24 );
+            // Slots are never removed. Resume after the last suffix tried for
+            // this name, still checking for literal names such as "clk#2".
+            if ( !pSuffix )
+                pSuffix = ABC_CALLOC( unsigned, nSlots );
+            if ( !pSuffix[iBase] )
+                pSuffix[iBase] = 1;
             do
             {
-                snprintf( pUnique, Length + 24, "%s#%zu", pName, ++nSuffix );
+                snprintf( pUnique, Length + 24, "%s#%u", pName, ++pSuffix[iBase] );
                 pSlot = Sn_GiaNameSlot( pSlots, nSlots, pUnique );
             }
             while ( *pSlot );
@@ -151,6 +158,7 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
         nNonCanonical += !fCanonical;
         Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, *pSlot );
     }
+    ABC_FREE( pSuffix );
     ABC_FREE( pSlots );
     assert( Vec_PtrSize(pGia->vNamesIn) == Gia_ManCiNum(pGia) );
     assert( Vec_PtrSize(pGia->vNamesOut) == Gia_ManCoNum(pGia) );

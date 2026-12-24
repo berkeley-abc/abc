@@ -1836,14 +1836,15 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_library_t * pLibrary;
     uint8_t * pTargets;
     sn_ff_map_stats_t Stats;
-    int c, fInfo = 0, fDiscardInit = 0, fExclusive = 0, Success;
+    int c, fInfo = 0, fDiscardInit = 0, fExclusive = 0, fAsyncLoad = 0, Success;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "dimh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "dilmh")) != EOF )
         if ( c == 'i' ) fInfo ^= 1;
         else if ( c == 'd' ) fDiscardInit ^= 1;
         else if ( c == 'm' ) fExclusive ^= 1;
+        else if ( c == 'l' ) fAsyncLoad ^= 1;
         else goto usage;
-    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive)) ) goto usage;
+    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive || fAsyncLoad)) ) goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
     p = Sn_AbcGetMan(pAbc);
     pLibrary = p->pDesign->library;
@@ -1903,7 +1904,7 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     pWork = Sn_ManDup(p);
     if ( !pWork ) { ABC_FREE(pTargets); return 1; }
     Success = sn_design_map_ff_internal(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0,
-                                        fExclusive != 0, &Stats, pAbc->Err) &&
+                                        fExclusive != 0, fAsyncLoad != 0, &Stats, pAbc->Err) &&
               sn_design_check(pWork->pDesign, pAbc->Err, false);
     ABC_FREE(pTargets);
     if ( !Success )
@@ -1922,12 +1923,18 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( Stats.exclusive_bits )
         Abc_Print(1, "WARNING: assumed mutually exclusive asynchronous set and reset on %zu register bits. "
                     "ABC did not verify this assumption.\n", Stats.exclusive_bits);
+    if ( Stats.async_load_bits )
+        Abc_Print(1, "WARNING: asynchronous load on %zu bits assumes stable data before and throughout reset. "
+                    "The mapped outputs follow data changes during reset. ABC did not verify stability.\n",
+                    Stats.async_load_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_ff [-dm | -i] [-h]\n"
+    Abc_Print(-2, "usage: @map_ff [-dlm | -i] [-h]\n"
                  "\t        maps native FF/latch bits or leaves the design unchanged on failure\n"
                  "\t-d    : toggle discarding initialization for physical evaluation only [default = no]\n"
                  "\t        discarding initialization can change behavior\n"
+                 "\t-l    : toggle mapping stable async load data to clear/preset [default = no]\n"
+                 "\t        data must be stable before and throughout reset, even between clock edges\n"
                  "\t-m    : toggle assuming mutually exclusive async set and reset [default = no]\n"
                  "\t        All dual async controls require -m. ABC does not verify non-overlap.\n"
                  "\t-i    : survey selected sequential cells without changing the design\n"
@@ -2494,6 +2501,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'f':
             Options.opaque_sequential_gates = true;
+            Options.opaque_multistate_gates = true;
             break;
         case 'v':
             fVerbose ^= 1;
@@ -2607,7 +2615,7 @@ usage:
         Abc_Print( -2, "\t-c       : use a combinational boundary [default = sequential]\n" );
         Abc_Print( -2, "\t-t       : derive the sampled transition relation with free state inputs\n" );
         Abc_Print( -2, "\t-p       : expand recognized primitive instances\n" );
-        Abc_Print( -2, "\t-f       : keep Liberty FFs, state tables and cells missing output functions opaque\n" );
+        Abc_Print( -2, "\t-f       : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
         Abc_Print( -2, "\t-s       : toggle GF(256) trials for 8x8 ROMs (may increase depth) [default = no]\n" );
         Abc_Print( -2, "\t-v       : toggle reporting trials, depth and runtime [default = no]\n" );
         Abc_Print( -2, "\t-h       : print the command usage\n" );
@@ -2639,7 +2647,7 @@ usage:
     Abc_Print( -2, "\t-d      : toggle delay-oriented comparator blasting [default = enabled]\n" );
     Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung; profile-driven for multipliers]\n" );
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
-    Abc_Print( -2, "\t-f      : keep Liberty FFs, state tables and cells missing output functions opaque\n" );
+    Abc_Print( -2, "\t-f      : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
     Abc_Print( -2, "\t-v      : print bit-blasting statistics; analysis modes also print per-bit identity/phase\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
@@ -3047,6 +3055,8 @@ done:
     return Status;
 }
 
+extern Abc_Ntk_t * Abc_NtkFromCellMappedGiaShared( Gia_Man_t * pGia );
+
 // The progress stream and the mapper of @map_cell; mapper 1 is nf.
 typedef struct Sn_MapCellContext_t_
 {
@@ -3059,7 +3069,6 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
     extern void Nf_ManSetDefaultPars( Jf_Par_t * );
     extern Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t *, Jf_Par_t * );
-    extern Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t *, int );
     Sn_MapCellContext_t * pCtx = (Sn_MapCellContext_t *)pContext;
     Gia_Man_t * pGia = Gia_ManFromMiniAig(pMini, NULL, 0), * pMapped;
     Abc_Ntk_t * pNtk = NULL;
@@ -3114,7 +3123,7 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     }
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
-        pNtk = Abc_NtkFromCellMappedGia(pMapped, 0);
+        pNtk = Abc_NtkFromCellMappedGiaShared(pMapped);
         // The raw GIA-to-network adapter creates dummy names; &put normally
         // performs this transfer. Check the mapper's retained interface first.
         if ( pNtk && pMapped->vNamesIn && pMapped->vNamesOut &&
@@ -3313,7 +3322,7 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             Abc_Print( -1, "The cell-mapped GIA has no current genlib library.\n" );
             return 1;
         }
-        pNtk = Abc_NtkFromCellMappedGia( pGia, 0 );
+        pNtk = p->pDesign->library ? Abc_NtkFromCellMappedGiaShared(pGia) : Abc_NtkFromCellMappedGia(pGia, 0);
         if ( !pNtk )
             return 1;
         if ( p->pDesign->library )
@@ -3331,8 +3340,8 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             do { snprintf(TemporaryName, sizeof(TemporaryName), "sn_gate_mapped_%u", Suffix++); }
             while ( sn_design_find_module(pWork, TemporaryName) != SN_INVALID_ID );
             const char * pReason = NULL;
-            Top = sn_design_add_mapped_network(pWork, p->BlastModule, pNtk, pLibrary,
-                &p->Boundary, TemporaryName, &pReason);
+            Top = sn_design_add_mapped_network_impl(pWork, p->BlastModule, pNtk, pLibrary,
+                &p->Boundary, TemporaryName, true, &pReason);
             if ( Top == SN_INVALID_ID )
                 Abc_Print(-1, "Cannot reconstruct mapped cells: %s.\n", pReason);
             if ( Top == SN_INVALID_ID || !sn_design_check(pWork, pAbc->Err, false) )
@@ -3820,6 +3829,8 @@ static int Sn_CommandWrite( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     else if ( Sn_FileHasSuffix(pFileName, ".v") || Sn_FileHasSuffix(pFileName, ".sv") )
     {
+        if ( !sn_verilog_check_library_names(p->pDesign, p->Top, Abc_FrameReadErr(pAbc)) )
+            return 1;
         pFile = fopen( pFileName, "w" );
         if ( pFile == NULL )
         {

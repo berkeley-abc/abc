@@ -1823,11 +1823,13 @@ struct ModuleImporter
 
     sn_obj_id_t lower_sparse_indexed_part(sn_obj_id_t value, sn_obj_id_t base, ConstantRange value_range,
                                           uint32_t result_bits, RangeSelectionKind selection_kind,
-                                          bool base_is_signed)
+                                          bool base_is_signed, uint32_t element_bits = 1)
     {
         std::vector<uint32_t> zero_words(sn_const_word_count(result_bits));
         sn_obj_id_t zero = sn_module_add_const(module, result_bits, false, zero_words.data(), nullptr);
-        int64_t padding = int64_t(result_bits) - 1;
+        // The selection counts elements, each of which can be a multi-bit word.
+        uint32_t element_count = result_bits / element_bits;
+        int64_t padding = int64_t(element_count) - 1;
         int64_t first = std::max<int64_t>(INT32_MIN, int64_t(value_range.lower()) - padding);
         int64_t last = std::min<int64_t>(INT32_MAX, int64_t(value_range.upper()) + padding);
         std::vector<std::pair<int64_t, sn_obj_id_t>> alternatives;
@@ -1835,33 +1837,35 @@ struct ModuleImporter
         {
             if (!index_is_representable(base_index, sn_obj_width(module, base), base_is_signed))
                 continue;
-            auto selected = ConstantRange::getIndexedRange(int32_t(base_index), int32_t(result_bits),
+            auto selected = ConstantRange::getIndexedRange(int32_t(base_index), int32_t(element_count),
                                                            value_range.isDescending(),
                                                            selection_kind == RangeSelectionKind::IndexedUp);
             if (!selected)
                 continue;
             bool overlaps = false;
             std::vector<sn_obj_id_t> bits;
-            bits.reserve(result_bits);
-            for (uint32_t offset = 0; offset < result_bits; offset++)
+            bits.reserve(element_count);
+            for (uint32_t offset = 0; offset < element_count; offset++)
             {
                 int64_t index = selected->left >= selected->right ? int64_t(selected->right) + offset
                                                                   : int64_t(selected->right) - offset;
                 if (index >= INT32_MIN && index <= INT32_MAX && value_range.containsPoint(int32_t(index)))
                 {
                     int32_t physical = value_range.translateIndex(int32_t(index));
-                    bits.push_back(sn_module_add_slice(module, value, physical, physical, nullptr));
+                    int32_t low = physical * int32_t(element_bits);
+                    bits.push_back(
+                        sn_module_add_slice(module, value, low + int32_t(element_bits) - 1, low, nullptr));
                     overlaps = true;
                 }
                 else
                 {
-                    const uint32_t zero_word = 0;
-                    bits.push_back(sn_module_add_const(module, 1, false, &zero_word, nullptr));
+                    std::vector<uint32_t> element_zero(sn_const_word_count(element_bits));
+                    bits.push_back(sn_module_add_const(module, element_bits, false, element_zero.data(), nullptr));
                 }
             }
             if (overlaps)
                 alternatives.emplace_back(base_index,
-                                          sn_module_add_concat(module, result_bits, bits.data(), nullptr));
+                                          sn_module_add_concat(module, element_count, bits.data(), nullptr));
         }
         return lower_sparse_selection(base, alternatives, zero);
     }
@@ -2234,6 +2238,44 @@ struct ModuleImporter
         return false;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Recognizes a shifted slice in direct or bitwise assignments.]
+
+    ***********************************************************************/
+    bool shifted_slice_driver(const AssignmentExpression& assignment, const ValueSymbol& symbol,
+                              uint32_t offset, uint32_t bits)
+    {
+        const Expression* value = &assignment.right();
+        if (const auto* binary = value->as_if<BinaryExpression>())
+        {
+            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
+                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
+                return false;
+            auto reads_symbol = [&](const Expression& expr) {
+                bool found = false;
+                expr.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
+                    if (&ref == &symbol)
+                        found = true;
+                });
+                return found;
+            };
+            bool left = reads_symbol(binary->left());
+            if (left == reads_symbol(binary->right()))
+                return false;
+            value = left ? &binary->left() : &binary->right();
+        }
+        const auto* range = value->as_if<RangeSelectExpression>();
+        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
+            return false;
+        std::string error;
+        auto source = analyze_lvalue(*range, error);
+        const ValueSymbol* root = nullptr;
+        uint32_t start = 0;
+        return source && source->width == bits && static_lvalue_span(*source, root, start) &&
+               root == &symbol && start == offset;
+    }
+
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -2248,9 +2290,16 @@ struct ModuleImporter
             if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
                 continue;
             if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
-                uint64_t(driver_offset) < uint64_t(offset) + bits &&
-                !lower_structured_assignment(*assignment))
-                return false;
+                uint64_t(driver_offset) < uint64_t(offset) + bits)
+            {
+                // Only a shifted, same-width slice under bitwise logic is
+                // feed-forward. Let lower_value close its existing LOOP pair.
+                if (lowering_structured.contains(assignment) && driver_offset != offset &&
+                    bits == lvalue->width && shifted_slice_driver(*assignment, symbol, offset, bits))
+                    continue;
+                if (!lower_structured_assignment(*assignment))
+                    return false;
+            }
         }
         return true;
     }
@@ -2816,6 +2865,60 @@ struct ModuleImporter
         return cacheable;
     }
 
+    // Reads bits [offset, offset + bits) of a symbol from the partial drivers that already cover
+    // them; returns SN_INVALID_ID when the range is not completely covered.
+    sn_obj_id_t lower_partial_driven_range(const ValueSymbol* root, uint32_t offset, uint32_t bits,
+                                           bool is_signed)
+    {
+        const std::vector<PartialDriver>* drivers = nullptr;
+        uint32_t driver_offset = offset;
+        auto it = partial_value_drivers.find(root);
+        if (it != partial_value_drivers.end())
+            drivers = &it->second;
+        else if (root->getType().isUnpackedArray() && root->getType().hasFixedRange())
+        {
+            const Type* element = root->getType().getArrayElementType();
+            uint32_t element_bits = element ? width(*element) : 0;
+            if (element_bits && uint64_t(offset % element_bits) + bits <= element_bits)
+            {
+                ConstantRange range = root->getType().getFixedRange();
+                int64_t ordinal = offset / element_bits;
+                int64_t index = range.isDescending() ? int64_t(range.right) + ordinal
+                                                    : int64_t(range.right) - ordinal;
+                auto selected = partial_selected_drivers.find(SelectedValue{root, index});
+                if (selected != partial_selected_drivers.end())
+                {
+                    drivers = &selected->second;
+                    driver_offset %= element_bits;
+                }
+            }
+        }
+        if (drivers)
+        {
+            std::vector<PartialDriver> pieces;
+            uint32_t covered = 0;
+            for (const auto& driver : *drivers)
+            {
+                uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
+                uint64_t end = std::min(uint64_t(driver_offset) + bits,
+                                        uint64_t(driver.offset) + driver.width);
+                if (first < end)
+                {
+                    uint32_t part = uint32_t(end - first);
+                    uint32_t start = uint32_t(first - driver.offset);
+                    sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
+                        : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
+                                              int32_t(start), nullptr);
+                    pieces.push_back({uint32_t(first - driver_offset), part, value});
+                    covered += part;
+                }
+            }
+            if (bits && covered == bits)
+                return materialize_partial_drivers(bits, is_signed, pieces);
+        }
+        return SN_INVALID_ID;
+    }
+
     sn_obj_id_t lower_expression(const Expression& expression)
     {
         // Keep the assignment's conversions but not the reset mux itself:
@@ -2841,54 +2944,10 @@ struct ModuleImporter
             {
                 if (!lower_structured_range(*root, offset, width(*expression.type)))
                     return SN_INVALID_ID;
-                const std::vector<PartialDriver>* drivers = nullptr;
-                uint32_t driver_offset = offset;
-                auto it = partial_value_drivers.find(root);
-                if (it != partial_value_drivers.end())
-                    drivers = &it->second;
-                else if (root->getType().isUnpackedArray() && root->getType().hasFixedRange())
-                {
-                    const Type* element = root->getType().getArrayElementType();
-                    uint32_t element_bits = element ? width(*element) : 0;
-                    uint32_t bits = width(*expression.type);
-                    if (element_bits && uint64_t(offset % element_bits) + bits <= element_bits)
-                    {
-                        ConstantRange range = root->getType().getFixedRange();
-                        int64_t ordinal = offset / element_bits;
-                        int64_t index = range.isDescending() ? int64_t(range.right) + ordinal
-                                                            : int64_t(range.right) - ordinal;
-                        auto selected = partial_selected_drivers.find(SelectedValue{root, index});
-                        if (selected != partial_selected_drivers.end())
-                        {
-                            drivers = &selected->second;
-                            driver_offset %= element_bits;
-                        }
-                    }
-                }
-                if (drivers)
-                {
-                    uint32_t bits = width(*expression.type);
-                    std::vector<PartialDriver> pieces;
-                    uint32_t covered = 0;
-                    for (const auto& driver : *drivers)
-                    {
-                        uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
-                        uint64_t end = std::min(uint64_t(driver_offset) + bits,
-                                                uint64_t(driver.offset) + driver.width);
-                        if (first < end)
-                        {
-                            uint32_t part = uint32_t(end - first);
-                            uint32_t start = uint32_t(first - driver.offset);
-                            sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
-                                : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
-                                                      int32_t(start), nullptr);
-                            pieces.push_back({uint32_t(first - driver_offset), part, value});
-                            covered += part;
-                        }
-                    }
-                    if (bits && covered == bits)
-                        return materialize_partial_drivers(bits, expression.type->isSigned(), pieces);
-                }
+                sn_obj_id_t partial = lower_partial_driven_range(root, offset, width(*expression.type),
+                                                                 expression.type->isSigned());
+                if (partial != SN_INVALID_ID)
+                    return partial;
             }
         }
         if (const auto* hierarchical = expression.as_if<HierarchicalValueExpression>();
@@ -3862,7 +3921,13 @@ struct ModuleImporter
                 sn_obj_id_t value = lower_expression(select->value());
                 sn_obj_id_t base = lower_expression(select->left());
                 uint32_t result_bits = width(*select->type);
-                uint32_t selected_bits = uint32_t(*right);
+                // The selection counts elements, each of which can be a multi-bit word.
+                const Type* selected_element_type = select->value().type->getArrayElementType();
+                uint32_t selected_element_bits = selected_element_type ? width(*selected_element_type) : 1;
+                if (!selected_element_bits || uint64_t(*right) * selected_element_bits > INT32_MAX)
+                    return SN_INVALID_ID;
+                uint32_t selected_elements = uint32_t(*right);
+                uint32_t selected_bits = selected_elements * selected_element_bits;
                 if (value == SN_INVALID_ID || base == SN_INVALID_ID || !result_bits)
                 {
                     SourceLocation location = source_manager->getFullyOriginalLoc(select->sourceRange.start());
@@ -3888,24 +3953,34 @@ struct ModuleImporter
                 bool constant_minus_base = !value_range.isDescending();
                 if (value_range.isDescending())
                     adjustment = int64_t(value_range.right) +
-                                 (select->getSelectionKind() == RangeSelectionKind::IndexedDown ? selected_bits - 1
+                                 (select->getSelectionKind() == RangeSelectionKind::IndexedDown ? selected_elements - 1
                                                                                                 : 0);
                 else
                     adjustment = int64_t(value_range.right) -
-                                 (select->getSelectionKind() == RangeSelectionKind::IndexedUp ? selected_bits - 1
+                                 (select->getSelectionKind() == RangeSelectionKind::IndexedUp ? selected_elements - 1
                                                                                               : 0);
                 if (value_range.lower() < 0 || select->left().type->isSigned() ||
+                    selected_bits > sn_obj_width(module, value) ||
                     !index_is_representable(adjustment, sn_obj_width(module, base), false))
                     return extend_result(lower_sparse_indexed_part(value, base, value_range, selected_bits,
                                                                    select->getSelectionKind(),
-                                                                   select->left().type->isSigned()));
+                                                                   select->left().type->isSigned(),
+                                                                   selected_element_bits));
                 if (adjustment < 0 || uint64_t(adjustment) > UINT32_MAX)
                 {
                     std::fprintf(stderr, "sn-slang: dynamic indexed part-select has unsupported array bounds\n");
                     return SN_INVALID_ID;
                 }
 
+                // Keep the adjustment in elements. Widen before scaling so a large
+                // out-of-range index cannot wrap back into the selected word.
                 uint32_t selector_bits = sn_obj_width(module, base);
+                if (selected_element_bits > 1)
+                {
+                    for (uint32_t scale = selected_element_bits - 1; scale; scale >>= 1)
+                        ++selector_bits;
+                    base = sn_module_add_operator(module, SN_CAST, selector_bits, false, 1, &base, nullptr);
+                }
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
                 sn_obj_id_t constant_offset =
@@ -3919,6 +3994,16 @@ struct ModuleImporter
                 sn_obj_id_t left_fanins[2] = {compare_fanins[1], compare_fanins[0]};
                 sn_obj_id_t left_offset =
                     sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, left_fanins, nullptr);
+                if (selected_element_bits > 1)
+                {
+                    std::vector<uint32_t> scale_words(sn_const_word_count(selector_bits));
+                    scale_words[0] = selected_element_bits;
+                    sn_obj_id_t scale = sn_module_add_const(module, selector_bits, false, scale_words.data(), nullptr);
+                    sn_obj_id_t right_scale[2] = {right_offset, scale};
+                    right_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, right_scale, nullptr);
+                    sn_obj_id_t left_scale[2] = {left_offset, scale};
+                    left_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, left_scale, nullptr);
+                }
                 sn_obj_id_t right_shift_fanins[2] = {value, right_offset};
                 sn_obj_id_t shifted_right = sn_module_add_operator(module, SN_SHR, sn_obj_width(module, value),
                                                                     false, 2, right_shift_fanins, nullptr);
@@ -4077,6 +4162,13 @@ struct ModuleImporter
                         return sn_module_add_slice(module, packed, int32_t(root_offset + bits - 1),
                                                    int32_t(root_offset), nullptr);
                 }
+            }
+            if (lvalue && root && bits && structured_drivers.contains(root) && !assignments.contains(root) &&
+                !primitive_value_drivers.contains(root))
+            {
+                sn_obj_id_t partial = lower_partial_driven_range(root, root_offset, bits, member->type->isSigned());
+                if (partial != SN_INVALID_ID)
+                    return partial;
             }
             sn_obj_id_t value = lower_expression(member->value());
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
@@ -5408,55 +5500,105 @@ struct ModuleImporter
         std::unordered_map<const ValueSymbol*, std::unordered_set<int64_t>> fixed_words;
         std::unordered_set<const ValueSymbol*> keep_memory;
         std::unordered_map<SelectedValue, const ProceduralBlockSymbol*, SelectedValueHash> whole_writers;
-        // Words whose fields are written by independent clocked processes. One memory port cannot model them.
-        std::unordered_set<const ValueSymbol*> split_word_writers;
-        std::unordered_set<const ValueSymbol*> partial_words;
-        std::unordered_map<const ValueSymbol*, std::unordered_set<int64_t>> read_words;
-        std::unordered_set<const ValueSymbol*> dynamic_reads;
-
-        // True when a word that no process writes can be read.
-        bool unwritten_word_observable(const ValueSymbol* symbol, const std::unordered_set<int64_t>& written,
-                                       ConstantRange range) const
+        // Track sparse banks separately so a partial access cannot change
+        // the existing rules for a bank with a writer for every word.
+        struct FieldWrites
         {
-            if (written.size() == range.width())
-                return false;
-            if (dynamic_reads.contains(symbol))
-                return true;
-            auto it = read_words.find(symbol);
-            if (it == read_words.end())
-                return false;
-            for (int64_t word : it->second)
-                if (!written.contains(word))
-                    return true;
-            return false;
-        }
-
-        using ClockKey = std::pair<const Symbol*, std::vector<int64_t>>;
-
-        // The first edge event of a clocked process as a signal plus its constant element indices, or a null
-        // symbol when it is not such a reference.
-        ClockKey process_clock(const ProceduralBlockSymbol& procedural) const
+            std::unordered_set<const Symbol*> fields;
+            uint64_t bits = 0;
+        };
+        using ClockKey = std::pair<const ValueSymbol*, std::vector<int64_t>>;
+        struct SparseAccess
         {
-            const auto* timed = ModuleImporter::timed_body(procedural);
-            std::vector<const SignalEventControl*> events;
-            if (!timed || !ModuleImporter::collect_event_controls(timed->timing, events) || events.empty() ||
-                events.front()->edge == EdgeKind::None)
-                return {nullptr, {}};
-            const Expression* expression = &events.front()->expr;
+            ClockKey first_clock;
+            bool split_clocks = false;
+            bool unsupported = false;
+            std::unordered_set<int64_t> reads;
+            std::unordered_map<int64_t, FieldWrites> members;
+        };
+        ClockKey clock;
+        std::unordered_map<const ValueSymbol*, SparseAccess> sparse;
+
+        /**Function*************************************************************
+
+          Synopsis    [Identifies a scalar clock by its signal and fixed element indices.]
+
+        ***********************************************************************/
+        ClockKey clock_key(const Expression& expression) const
+        {
+            if (expression.type->getBitWidth() != 1)
+                return {};
+            const Expression* signal = &expression;
             std::vector<int64_t> indices;
-            while (const auto* element = expression->as_if<ElementSelectExpression>())
+            while (const auto* element = signal->as_if<ElementSelectExpression>())
             {
                 auto index = importer.constant_integer(element->selector());
-                if (!index)
-                    return {nullptr, {}};
+                signal = &element->value();
+                if (!index || *index < INT32_MIN || *index > INT32_MAX || !signal->type->hasFixedRange() ||
+                    !signal->type->getFixedRange().containsPoint(int32_t(*index)))
+                    return {};
                 indices.push_back(*index);
-                expression = &element->value();
             }
-            if (!ValueExpressionBase::isKind(expression->kind))
-                return {nullptr, {}};
-            return {&expression->as<ValueExpressionBase>().symbol, std::move(indices)};
+            if (const auto* named = signal->as_if<NamedValueExpression>())
+                return {&named->symbol, std::move(indices)};
+            return {};
         }
-        std::unordered_map<const ValueSymbol*, const ProceduralBlockSymbol*> array_writers;
+
+        /**Function*************************************************************
+
+          Synopsis    [Records whole words and disjoint top-level struct fields.]
+
+        ***********************************************************************/
+        void record_sparse_write(const ValueSymbol* symbol, int64_t index,
+                                 const ElementSelectExpression& element, const Expression& lhs)
+        {
+            auto& access = sparse[symbol];
+            if (!clock.first)
+            {
+                access.unsupported = true;
+                return;
+            }
+            if (!access.first_clock.first)
+                access.first_clock = clock;
+            else if (access.first_clock != clock)
+                access.split_clocks = true;
+            if (&lhs == &element)
+                return;
+            const auto* member = lhs.as_if<MemberAccessExpression>();
+            if (!member || &member->value() != &element || !element.type->isStruct() ||
+                member->member.kind != SymbolKind::Field)
+            {
+                access.unsupported = true;
+                return;
+            }
+            auto& word = access.members[index];
+            if (!word.fields.insert(&member->member).second)
+                access.unsupported = true;
+            word.bits += width(*member->type);
+        }
+
+        /**Function*************************************************************
+
+          Synopsis    [Checks that no read can see unwritten state in a split-clock bank.]
+
+        ***********************************************************************/
+        bool split_sparse(const ValueSymbol* symbol, const Type& element) const
+        {
+            auto it = sparse.find(symbol);
+            if (it == sparse.end() || importer.preserve_state)
+                return false;
+            const auto& access = it->second;
+            if (access.unsupported || !access.split_clocks || access.reads.empty())
+                return false;
+            for (const auto& [index, word] : access.members)
+                if (word.bits != width(element) || whole_writers.contains(SelectedValue{symbol, index}))
+                    return false;
+            for (int64_t index : access.reads)
+                if (!access.members.contains(index) && !whole_writers.contains(SelectedValue{symbol, index}))
+                    return false;
+            return true;
+        }
+
         // Keep initial images and explicit RAM declarations on the memory path.
         struct InitialReferences : ASTVisitor<InitialReferences, VisitFlags::Statements | VisitFlags::Expressions>
         {
@@ -5513,9 +5655,9 @@ struct ModuleImporter
                      candidates.contains(symbol))
             {
                 if (auto index = importer.constant_integer(expression.selector()))
-                    read_words[symbol].insert(*index);
+                    sparse[symbol].reads.insert(*index);
                 else
-                    dynamic_reads.insert(symbol);
+                    sparse[symbol].unsupported = true;
             }
             expression.selector().visit(*this);
         }
@@ -5539,12 +5681,10 @@ struct ModuleImporter
             assignment->right().visit(*this);
             const Expression* lvalue = &assignment->left();
             LhsVisitor fallback(*this);
-            bool partial_write = false;
             while (true)
             {
                 if (const auto* range = lvalue->as_if<RangeSelectExpression>())
                 {
-                    partial_write = true;
                     range->left().visit(*this);
                     range->right().visit(*this);
                     lvalue = &range->value();
@@ -5565,19 +5705,10 @@ struct ModuleImporter
                                     symbol->getType().getFixedRange().containsPoint(int32_t(*index)))
                                 {
                                     fixed_words[symbol].insert(*index);
-                                    auto [first_writer, new_array] = array_writers.emplace(symbol, writer);
-                                    if (!new_array && first_writer->second != writer)
-                                    {
-                                        ClockKey first_clock = process_clock(*first_writer->second);
-                                        ClockKey clock = process_clock(*writer);
-                                        // Writers that share a clock, or whose clock is not a plain signal,
-                                        // keep the array as a memory.
-                                        if (first_clock.first && clock.first && first_clock != clock)
-                                            split_word_writers.insert(symbol);
-                                    }
-                                    if (partial_write)
-                                        partial_words.insert(symbol);
+                                    record_sparse_write(symbol, *index, *element, assignment->left());
                                 }
+                                else
+                                    sparse[symbol].unsupported = true;
                                 // Independent whole-word writers must remain
                                 // visible to the memory collision checker.
                                 if (element == &assignment->left())
@@ -5612,16 +5743,22 @@ struct ModuleImporter
                 return;
             }
             const auto* saved = writer;
+            ClockKey saved_clock = std::move(clock);
             writer = nullptr;
+            clock = {};
             if (const TimedStatement* timed = timed_body(procedural))
             {
                 std::vector<const SignalEventControl*> events;
                 if (collect_event_controls(timed->timing, events) && events.size() == 1 &&
                     (events[0]->edge == EdgeKind::PosEdge || events[0]->edge == EdgeKind::NegEdge))
+                {
                     writer = &procedural;
+                    clock = clock_key(events[0]->expr);
+                }
             }
             procedural.getBody().visit(*this);
             writer = saved;
+            clock = std::move(saved_clock);
         }
     };
 
@@ -5797,6 +5934,97 @@ struct ModuleImporter
         return decrements ? std::optional<uint32_t>(uint32_t(*initial) + 1) : std::nullopt;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Bounds a dynamic loop with a signed constant comparison.]
+
+      Description [Accept only value-preserving conversions. The signed
+                   index and the step fit even on the first failing test.]
+
+    ***********************************************************************/
+    uint32_t conjunct_loop_limit(const ForLoopStatement& loop) const
+    {
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        if (!stop || stop->op != BinaryOperator::LogicalAnd || loop.steps.size() != 1 ||
+            loop.loopVars.size() != 1)
+            return 0;
+        const auto* variable = loop.loopVars.front();
+        const Type& type = variable->getType();
+        if (!type.isIntegral() || !type.isSigned() || width(type) < 32 || !variable->getInitializer())
+            return 0;
+        auto initial = constant_integer(*variable->getInitializer());
+        if (!initial || *initial < -1000000 || *initial > 1000000)
+            return 0;
+        auto index = [&](const Expression& expr) {
+            const Expression* value = &expr;
+            while (const auto* cast = value->as_if<ConversionExpression>())
+            {
+                if (!cast->isImplicit() || !cast->type->isSigned() || !cast->type->isIntegral() ||
+                    width(*cast->type) < width(*cast->operand().type))
+                    return false;
+                value = &cast->operand();
+            }
+            const auto* ref = value->as_if<NamedValueExpression>();
+            return ref && &ref->symbol == variable;
+        };
+
+        int64_t delta = 0;
+        const Expression* step = loop.steps.front();
+        if (const auto* unary = step->as_if<UnaryExpression>(); unary && index(unary->operand()))
+        {
+            if (unary->op == UnaryOperator::Preincrement || unary->op == UnaryOperator::Postincrement)
+                delta = 1;
+            if (unary->op == UnaryOperator::Predecrement || unary->op == UnaryOperator::Postdecrement)
+                delta = -1;
+        }
+        else if (const auto* assignment = step->as_if<AssignmentExpression>();
+                 assignment && index(assignment->left()))
+        {
+            const auto* op = assignment->right().as_if<BinaryExpression>();
+            if (!op || (!assignment->isCompound() && !index(op->left())) ||
+                (op->op != BinaryOperator::Add && op->op != BinaryOperator::Subtract))
+                return 0;
+            auto amount = constant_integer(op->right());
+            if (!amount || *amount < -1000000 || *amount > 1000000)
+                return 0;
+            delta = op->op == BinaryOperator::Add ? *amount : -*amount;
+        }
+        if (!delta)
+            return 0;
+
+        uint32_t count = 0;
+        auto visit = [&](auto&& self, const Expression& expr) -> void {
+            const auto* binary = expr.as_if<BinaryExpression>();
+            if (!binary)
+                return;
+            if (binary->op == BinaryOperator::LogicalAnd)
+            {
+                self(self, binary->left());
+                self(self, binary->right());
+                return;
+            }
+            if (!index(binary->left()) || !binary->left().type->isSigned() ||
+                !binary->right().type->isSigned() || !binary->right().type->isIntegral())
+                return;
+            auto bound = constant_integer(binary->right());
+            if (!bound || *bound < -1000000 || *bound > 1000000)
+                return;
+            auto op = binary->op;
+            int64_t distance;
+            if (delta > 0 && (op == BinaryOperator::LessThan || op == BinaryOperator::LessThanEqual))
+                distance = *bound - *initial + (op == BinaryOperator::LessThanEqual);
+            else if (delta < 0 && (op == BinaryOperator::GreaterThan || op == BinaryOperator::GreaterThanEqual))
+                distance = *initial - *bound + (op == BinaryOperator::GreaterThanEqual);
+            else
+                return;
+            int64_t stride = delta > 0 ? delta : -delta;
+            uint32_t limit = distance <= 0 ? 1 : uint32_t((distance + stride - 1) / stride);
+            count = count ? std::min(count, limit) : limit;
+        };
+        visit(visit, *stop);
+        return count;
+    }
+
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -5815,16 +6043,11 @@ struct ModuleImporter
             const Type* element_type = array_type.getArrayElementType();
             ConstantRange range = array_type.getFixedRange();
             // Give fixed banks independent register drivers for their fields.
-            // Keep sparse memories so unwritten words retain their initial state.
+            // Preserve unwritten state unless no read can observe it.
             auto fixed = eligibility.fixed_words.find(symbol);
             if (element_type && !element_type->isUnpackedArray() && !memory_hints.contains(symbol) &&
                 fixed != eligibility.fixed_words.end() &&
-                (fixed->second.size() == range.width() ||
-                 // Words written from different clocks become registers only when no unwritten word can be
-                 // read, no word is written partially and no state preservation is requested.
-                 (eligibility.split_word_writers.contains(symbol) && !preserve_state &&
-                  !eligibility.partial_words.contains(symbol) &&
-                  !eligibility.unwritten_word_observable(symbol, fixed->second, range))) &&
+                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type)) &&
                 !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
@@ -7108,6 +7331,78 @@ struct ModuleImporter
         return visit(visit, 0);
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Bounds a fixed-index write starting above zero.]
+
+      Description [Use the highest writable index, including the declared
+                   lower bound. No other side effects may be truncated.]
+
+    ***********************************************************************/
+    uint32_t nonzero_loop_limit(const ForLoopStatement& loop) const
+    {
+        if (loop.loopVars.size() != 1 || loop.steps.size() != 1)
+            return 0;
+        const auto* index = loop.loopVars.front();
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        const auto* step = loop.steps.front()->as_if<UnaryExpression>();
+        if (!stop || (stop->op != BinaryOperator::LessThan && stop->op != BinaryOperator::LessThanEqual) ||
+            !step || (step->op != UnaryOperator::Preincrement && step->op != UnaryOperator::Postincrement) ||
+            !index->getInitializer() || !index->getType().isIntegral() || width(index->getType()) < 32)
+            return 0;
+        auto start = constant_integer(*index->getInitializer());
+        if (!start || *start <= 0 || *start > INT32_MAX)
+            return 0;
+        auto is_index = [&](const Expression& expression) {
+            const Expression* expr = &expression;
+            while (const auto* cast = expr->as_if<ConversionExpression>())
+            {
+                if (!cast->isImplicit() || !cast->type->isIntegral() ||
+                    width(*cast->type) < width(*cast->operand().type))
+                    return false;
+                expr = &cast->operand();
+            }
+            const auto* name = expr->as_if<NamedValueExpression>();
+            return name && &name->symbol == index;
+        };
+        if (!is_index(stop->left()) || !is_index(step->operand()))
+            return 0;
+        const auto* statement = loop.body.as_if<ExpressionStatement>();
+        const auto* assign = statement ? statement->expr.as_if<AssignmentExpression>() : nullptr;
+        const auto* select = assign ? assign->left().as_if<ElementSelectExpression>() : nullptr;
+        if (!select || !is_index(select->selector()) || !select->value().as_if<NamedValueExpression>() ||
+            !select->value().type->hasFixedRange() || assign->isCompound())
+            return 0;
+        const auto& target = select->value().as<NamedValueExpression>().symbol;
+        AssignedSymbols effects;
+        assign->right().visit(effects);
+        stop->right().visit(effects);
+        if (effects.has_call || !effects.assigned.empty())
+            return 0;
+        const Expression* bound = &stop->right();
+        while (const auto* cast = bound->as_if<ConversionExpression>())
+        {
+            if (!cast->isImplicit() || !cast->type->isIntegral() ||
+                width(*cast->type) < width(*cast->operand().type))
+                return 0;
+            bound = &cast->operand();
+        }
+        const auto* name = bound->as_if<NamedValueExpression>();
+        if (!name || &name->symbol == &target || &name->symbol == index || !bound->type->isIntegral())
+            return 0;
+        // Exclude a stop value that could wrap the index on the last increment.
+        uint32_t magnitude = width(index->getType()) - index->getType().isSigned();
+        uint32_t bound_bits = width(*bound->type) - bound->type->isSigned();
+        if (bound_bits > magnitude || (bound_bits == magnitude && stop->op == BinaryOperator::LessThanEqual) ||
+            (bound->type->isSigned() && !stop->left().type->isSigned()))
+            return 0;
+        ConstantRange range = select->value().type->getFixedRange();
+        if (*start < range.lower() || *start > range.upper())
+            return 0;
+        int64_t count = int64_t(range.upper()) + 1 - *start;
+        return count <= 1000000 ? uint32_t(count) : 0;
+    }
+
     // For (int i = n; i <= n; ++i), require a stable name or constant slice
     // and an induction variable wide enough to hold both n and n + 1.
     const VariableSymbol* single_pass_loop_variable(const ForLoopStatement& loop) const
@@ -7138,8 +7433,23 @@ struct ModuleImporter
         if (named(operand(stop->left())) != variable || named(operand(step->operand())) != variable ||
             constant_integer(*initializer))
             return nullptr;
-        const Expression* first = operand(*initializer);
-        const Expression* last = operand(stop->right());
+        // An unsigned source needs an extra bit when the destination is signed.
+        // A same-width sign change can make the two bounds unequal.
+        auto widening_operand = [&](const Expression* expr) {
+            expr = operand(*expr);
+            while (const auto* conversion = expr->as_if<ConversionExpression>())
+            {
+                const Type& from = conversion->operand().type->getCanonicalType();
+                const Type& to = conversion->type->getCanonicalType();
+                if (!from.isIntegral() || !to.isIntegral() || (from.isSigned() && !to.isSigned()) ||
+                    width(to) < width(from) + (to.isSigned() && !from.isSigned()))
+                    break;
+                expr = operand(conversion->operand());
+            }
+            return expr;
+        };
+        const Expression* first = widening_operand(initializer);
+        const Expression* last = widening_operand(&stop->right());
         const Type& index_type = variable->getType();
         const Type& bound_type = *first->type;
         if (const auto* a = first->as_if<RangeSelectExpression>())
@@ -7155,8 +7465,32 @@ struct ModuleImporter
             first = &a->value();
             last = &b->value();
         }
-        const ValueSymbol* bound = named(first);
-        if (!bound || bound == variable || named(last) != bound)
+        // A field of a named structure is as stable as the structure itself.
+        const ValueSymbol* bound = nullptr;
+        if (first->as_if<MemberAccessExpression>())
+        {
+            const Expression* a = first;
+            const Expression* b = last;
+            while (a && b && a->as_if<MemberAccessExpression>() && b->as_if<MemberAccessExpression>())
+            {
+                const auto* ma = a->as_if<MemberAccessExpression>();
+                const auto* mb = b->as_if<MemberAccessExpression>();
+                if (&ma->member != &mb->member)
+                    return nullptr;
+                a = &ma->value();
+                b = &mb->value();
+            }
+            bound = named(a);
+            if (!bound || named(b) != bound)
+                return nullptr;
+        }
+        else
+        {
+            bound = named(first);
+            if (named(last) != bound)
+                return nullptr;
+        }
+        if (!bound || bound == variable)
             return nullptr;
         if (!index_type.isIntegral() || !bound_type.isIntegral() ||
             (bound_type.isSigned() && !index_type.isSigned()) ||
@@ -7292,7 +7626,7 @@ struct ModuleImporter
                 ConstantValue* local = initial ? loop_context.createLocal(variable, std::move(initial)) : nullptr;
                 if (!local)
                 {
-                    std::fprintf(stderr, "sn-slang: procedural for-loop variable requires a constant initializer\n");
+                    report_timing_error(loop->sourceRange.start(), "procedural for-loop variable requires a constant initializer");
                     return false;
                 }
                 loop_constants.bind(variable, local);
@@ -7362,15 +7696,19 @@ struct ModuleImporter
                 }
             }
             if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop);
+            if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
                 if (!stop || !stop.isInteger() || stop.integer().hasUnknown())
                 {
+                    if (!dynamic_iteration_limit && iteration == 0)
+                        dynamic_iteration_limit = nonzero_loop_limit(*loop);
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
-                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
+                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
                         return false;
                     }
                 }
@@ -8360,21 +8698,36 @@ struct ModuleImporter
                 uint32_t element_width = element_type ? width(*element_type) : 0;
                 if (element_width && target.symbol->getType().hasFixedRange())
                 {
-                    uint32_t ordinal = target.offset / element_width;
-                    uint32_t element_offset = target.offset % element_width;
+                    // A write can span several whole array elements, for example data[n * 2 +: 2]. Keep
+                    // it element-wise, like the collected targets, instead of replacing the whole variable.
+                    uint32_t first = target.offset / element_width;
+                    uint32_t last = (uint64_t(target.offset) + value_width - 1) / element_width;
                     ConstantRange range = target.symbol->getType().getFixedRange();
-                    if (ordinal < uint32_t(range.width()) && element_offset + value_width <= element_width)
+                    const Type* child = element_type->getArrayElementType();
+                    auto element_at = [&](uint32_t ordinal) {
+                        return SelectedValue{target.symbol, range.isDescending() ? int64_t(range.right) + ordinal
+                                                                                 : int64_t(range.right) - ordinal};
+                    };
+                    bool element_wise = last < uint32_t(range.width());
+                    for (uint32_t ordinal = first; element_wise && ordinal <= last; ordinal++)
+                        element_wise = has_selected_target(environment, element_at(ordinal)) ||
+                                       (child && width(*child) > 1);
+                    if (element_wise)
                     {
-                        int64_t index = range.isDescending() ? int64_t(range.right) + ordinal
-                                                             : int64_t(range.right) - ordinal;
-                        SelectedValue selected{target.symbol, index};
-                        const Type* child = element_type->getArrayElementType();
-                        if (has_selected_target(environment, selected) || (child && width(*child) > 1))
+                        for (uint32_t ordinal = first; ordinal <= last; ordinal++)
                         {
-                            if (!write_selected_span(environment, selected, element_offset, target.rhs, condition))
+                            uint32_t low = std::max(target.offset, ordinal * element_width);
+                            uint32_t high = std::min(target.offset + value_width, (ordinal + 1) * element_width);
+                            sn_obj_id_t part = high - low == value_width
+                                                   ? target.rhs
+                                                   : sn_module_add_slice(module, target.rhs,
+                                                                         int32_t(high - target.offset - 1),
+                                                                         int32_t(low - target.offset), nullptr);
+                            if (!write_selected_span(environment, element_at(ordinal), low - ordinal * element_width,
+                                                     part, condition))
                                 return false;
-                            continue;
                         }
+                        continue;
                     }
                 }
                 bit_targets.reserve(value_width);
@@ -10112,7 +10465,7 @@ struct ModuleImporter
                 ConstantValue* local = initial ? loop_context.createLocal(variable, std::move(initial)) : nullptr;
                 if (!local)
                 {
-                    std::fprintf(stderr, "sn-slang: procedural for-loop variable requires a constant initializer\n");
+                    report_timing_error(loop->sourceRange.start(), "procedural for-loop variable requires a constant initializer");
                     return false;
                 }
                 loop_constants.bind(variable, local);
@@ -10204,13 +10557,17 @@ struct ModuleImporter
                     }
                 }
             }
+            uint32_t conjunct_limit = dynamic_iteration_limit ? 0 : conjunct_loop_limit(*loop);
+            if (conjunct_limit)
+                dynamic_iteration_limit = conjunct_limit;
+            sn_obj_id_t running = SN_INVALID_ID;
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
 
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
-                if (stop && stop.isInteger() && !stop.integer().hasUnknown())
+                if (running == SN_INVALID_ID && stop && stop.isInteger() && !stop.integer().hasUnknown())
                 {
                     if (!stop.isTrue())
                         return true;
@@ -10224,9 +10581,11 @@ struct ModuleImporter
                 }
                 else
                 {
+                    if (!dynamic_iteration_limit && iteration == 0)
+                        dynamic_iteration_limit = nonzero_loop_limit(*loop);
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
-                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
+                        report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
                         return false;
                     }
                     EvalContext* previous_constant_context = active_constant_context;
@@ -10240,6 +10599,17 @@ struct ModuleImporter
                         return false;
                     }
                     condition = normalize_condition(condition);
+                    // A false guard ends the entire loop, including when a later
+                    // index would make the guard true again.
+                    if (conjunct_limit)
+                    {
+                        if (running != SN_INVALID_ID)
+                        {
+                            sn_obj_id_t fanins[2] = {running, condition};
+                            condition = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, fanins, nullptr);
+                        }
+                        running = condition;
+                    }
                     ProceduralValues branch = environment;
                     bool body_ok = lower_guarded_statement(loop->body, branch);
                     active_constant_context = previous_constant_context;
@@ -11748,23 +12118,64 @@ struct ModuleImporter
             {
                 // Both halves must use exactly the same physical span. In
                 // particular, do not lower the read through the pad's driver.
-                std::string error;
-                auto lhs = analyze_lvalue(*expression, error, false);
-                uint32_t offset = 0;
-                if (!lhs || !static_lvalue_span(*lhs, root, offset) || !inout_symbols.contains(root) ||
-                    !values.contains(root) || sn_obj_type(module, values.at(root)) != SN_PI ||
-                    target_width != sn_obj_width(module, value) ||
-                    uint64_t(offset) + target_width > sn_obj_width(module, values.at(root)))
+                auto bind_piece = [&](const Expression& piece, sn_obj_id_t piece_value, sn_obj_id_t& input) {
+                    std::string error;
+                    auto lhs = analyze_lvalue(piece, error, false);
+                    const ValueSymbol* piece_root = nullptr;
+                    uint32_t offset = 0;
+                    uint32_t piece_width = width(*piece.type);
+                    if (!lhs || !static_lvalue_span(*lhs, piece_root, offset) || !inout_symbols.contains(piece_root) ||
+                        !values.contains(piece_root) || sn_obj_type(module, values.at(piece_root)) != SN_PI ||
+                        piece_width != sn_obj_width(module, piece_value) ||
+                        uint64_t(offset) + piece_width > sn_obj_width(module, values.at(piece_root)))
+                    {
+                        std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a constant, "
+                                             "in-range selection of matching width\n", name.c_str());
+                        return false;
+                    }
+                    input = values.at(piece_root);
+                    if (piece_width != sn_obj_width(module, input))
+                        input = sn_module_add_slice(module, input, int32_t(offset + piece_width - 1), int32_t(offset),
+                                                    nullptr);
+                    inout_parts[piece_root].push_back({offset, piece_width, piece_value});
+                    return true;
+                };
+                sn_obj_id_t input = SN_INVALID_ID;
+                if (const auto* concat = expression->as_if<ConcatenationExpression>())
                 {
-                    std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a constant, "
-                                         "in-range selection of matching width\n", name.c_str());
-                    return false;
+                    // A pad bus may be split over several parent inout ports.
+                    std::vector<sn_obj_id_t> pieces;
+                    uint32_t low = 0;
+                    bool ok = target_width == sn_obj_width(module, value);
+                    for (auto it = concat->operands().rbegin(); ok && it != concat->operands().rend(); ++it)
+                    {
+                        uint32_t piece_width = width(*(*it)->type);
+                        sn_obj_id_t piece_value = sn_module_add_slice(module, value, int32_t(low + piece_width - 1),
+                                                                      int32_t(low), nullptr);
+                        pieces.push_back(SN_INVALID_ID);
+                        ok = bind_piece(**it, piece_value, pieces.back());
+                        low += piece_width;
+                    }
+                    if (!ok || low != target_width)
+                    {
+                        if (ok)
+                            std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a "
+                                                 "constant, in-range selection of matching width\n", name.c_str());
+                        return false;
+                    }
+                    input = sn_module_add_concat(module, uint32_t(pieces.size()), pieces.data(), nullptr);
                 }
-                sn_obj_id_t input = values.at(root);
-                if (target_width != sn_obj_width(module, input))
-                    input = sn_module_add_slice(module, input, int32_t(offset + target_width - 1), int32_t(offset), nullptr);
+                else
+                {
+                    if (target_width != sn_obj_width(module, value) || !bind_piece(*expression, value, input))
+                    {
+                        if (target_width != sn_obj_width(module, value))
+                            std::fprintf(stderr, "sn-slang: inout pin of '%s' requires a parent inout port or a "
+                                                 "constant, in-range selection of matching width\n", name.c_str());
+                        return false;
+                    }
+                }
                 sn_obj_connect(module, object, inout_slot, input);
-                inout_parts[root].push_back({offset, target_width, value});
                 continue;
             }
             if (target_width && target_width != sn_obj_width(module, value))
