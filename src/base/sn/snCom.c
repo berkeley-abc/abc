@@ -3828,6 +3828,8 @@ static int Sn_CommandWrite( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     else if ( Sn_FileHasSuffix(pFileName, ".v") || Sn_FileHasSuffix(pFileName, ".sv") )
     {
+        if ( !sn_verilog_check_library_names(p->pDesign, p->Top, Abc_FrameReadErr(pAbc)) )
+            return 1;
         pFile = fopen( pFileName, "w" );
         if ( pFile == NULL )
         {
