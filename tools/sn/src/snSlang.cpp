@@ -9243,6 +9243,10 @@ struct ModuleImporter
         sn_obj_id_t escape = procedural_escape(environment);
         if (escape == SN_INVALID_ID)
             return lower_statement(statement, environment);
+        // Code after a constant-taken return, break or continue is dead. Lowering it from the stale
+        // environment can feed loop bounds with values the skipped assignments would have set.
+        if (auto folded = fold_small_constant(escape); folded && *folded)
+            return true;
         ProceduralValues branch = environment;
         branch.return_flag = SN_INVALID_ID;
         branch.break_flag = SN_INVALID_ID;
