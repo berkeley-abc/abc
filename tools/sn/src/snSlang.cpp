@@ -450,6 +450,59 @@ static const InstanceBodySymbol* canonical_body(const InstanceBodySymbol& body)
     return canonical ? canonical : &body;
 }
 
+// A downward hierarchical read through retained modules is exported as a hidden output of every module on the
+// path, named by its path below that module.
+struct XmrExport
+{
+    std::vector<std::string> names;
+    std::string key;
+};
+using XmrExports = std::unordered_map<const InstanceBodySymbol*, std::vector<XmrExport>>;
+
+static std::string xmr_key(const std::vector<std::string>& names, size_t first)
+{
+    std::string key;
+    for (size_t i = first; i < names.size(); ++i)
+        key += (key.empty() ? "" : ".") + names[i];
+    return key;
+}
+
+static bool xmr_path_names(const HierarchicalValueExpression& expression, std::vector<std::string>& names)
+{
+    const auto& ref = expression.ref;
+    if (ref.upwardCount || ref.isViaIfacePort() || !ref.target)
+        return false;
+    for (const auto& element : ref.path)
+    {
+        if (!std::holds_alternative<std::string_view>(element.selector))
+            return false;
+        names.emplace_back(element.symbol->name);
+    }
+    if (names.empty() || names.back() != ref.target->name)
+        names.emplace_back(ref.target->name);
+    return true;
+}
+
+// Follows names from a scope until the first module instance or the last name.
+static const Symbol* xmr_walk(const Scope& root, const std::vector<std::string>& names, size_t first,
+                              size_t& stop)
+{
+    const Scope* scope = &root;
+    for (size_t i = first; i < names.size(); ++i)
+    {
+        const Symbol* symbol = scope->find(names[i]);
+        if (!symbol)
+            return nullptr;
+        stop = i;
+        if (i + 1 == names.size() || (symbol->kind == SymbolKind::Instance && symbol->as<InstanceSymbol>().isModule()))
+            return symbol;
+        scope = symbol->as_if<Scope>();
+        if (!scope)
+            return nullptr;
+    }
+    return nullptr;
+}
+
 static bool is_ignored_system_task(const CallExpression* call)
 {
     if (!call || !call->isSystemCall())
@@ -832,6 +885,7 @@ struct ModuleImporter
     bool legacy = false;
     bool preserve_metadata = false;
     sn_slang_assertion_policy_t assertion_policy = SN_SLANG_ASSERT_WARN;
+    const XmrExports* xmr_exports = nullptr;
 
     ModuleImporter(sn_module_t* module, const InstanceBodySymbol* body,
                    const std::unordered_map<const InstanceBodySymbol*, sn_module_id_t>* body_modules,
@@ -1200,6 +1254,57 @@ struct ModuleImporter
             if (const auto* inst = element.symbol->as_if<InstanceSymbol>(); inst && inst->isModule())
                 return true;
         return false;
+    }
+
+    const std::vector<XmrExport>* hidden_exports(const InstanceBodySymbol& module_body) const
+    {
+        if (!xmr_exports)
+            return nullptr;
+        auto it = xmr_exports->find(canonical_body(module_body));
+        return it == xmr_exports->end() ? nullptr : &it->second;
+    }
+
+    sn_obj_id_t instance_object(const InstanceSymbol* inst) const
+    {
+        for (const PendingInstance& pending : pending_insts)
+            if (pending.symbol == inst)
+                return pending.object;
+        return SN_INVALID_ID;
+    }
+
+    // The hidden output of a child instance carrying a downward hierarchical value.
+    sn_obj_id_t child_hidden_output(const InstanceSymbol& inst, const std::vector<std::string>& names, size_t first)
+    {
+        const InstanceBodySymbol* child_body = canonical_body(inst.body);
+        const auto* exports = hidden_exports(*child_body);
+        auto module_it = body_modules->find(child_body);
+        sn_obj_id_t object = instance_object(&inst);
+        if (!exports || module_it == body_modules->end() || object == SN_INVALID_ID)
+            return SN_INVALID_ID;
+        std::string key = xmr_key(names, first);
+        for (uint32_t slot = 0; slot < exports->size(); ++slot)
+        {
+            if ((*exports)[slot].key != key)
+                continue;
+            uint32_t total = sn_design_module_output_count(module->design, module_it->second);
+            if (total < exports->size())
+                return SN_INVALID_ID;
+            return sn_owner_output(module, object, total - uint32_t(exports->size()) + slot);
+        }
+        return SN_INVALID_ID;
+    }
+
+    sn_obj_id_t lower_hierarchical_read(const HierarchicalValueExpression& expression)
+    {
+        std::vector<std::string> names;
+        size_t stop = 0;
+        if (!xmr_exports || !xmr_path_names(expression, names))
+            return SN_INVALID_ID;
+        const Symbol* via = xmr_walk(*body, names, 0, stop);
+        const auto* inst = via ? via->as_if<InstanceSymbol>() : nullptr;
+        if (!inst || stop + 1 >= names.size())
+            return SN_INVALID_ID;
+        return child_hidden_output(*inst, names, stop + 1);
     }
 
     static const Expression* retained_boundary_port_connection(const HierarchicalValueExpression& expression)
@@ -2896,6 +3001,8 @@ struct ModuleImporter
         {
             if (const Expression* connection = retained_boundary_port_connection(*hierarchical))
                 return lower_expression(*connection);
+            if (sn_obj_id_t hidden = lower_hierarchical_read(*hierarchical); hidden != SN_INVALID_ID)
+                return hidden;
             report_timing_error(expression.sourceRange.start(),
                                 "hierarchical reference crosses a retained module boundary");
             return SN_INVALID_ID;
@@ -11722,7 +11829,8 @@ struct ModuleImporter
             if (!bind_value_symbol(*output.value, fan))
                 return false;
         }
-        if (output_index != child_output_count)
+        const auto* child_hidden = cell == SN_LIB_NONE ? hidden_exports(inst.body) : nullptr;
+        if (output_index + (child_hidden ? child_hidden->size() : 0) != child_output_count)
         {
             std::fprintf(stderr, "sn-slang: child output count does not match elaborated port list\n");
             return false;
@@ -12257,6 +12365,49 @@ struct ModuleImporter
             sn_obj_id_t output = sn_module_add_po(module, bits, port->getType().isSigned(), name.c_str(), driver);
             add_metadata(output, *value);
         }
+        return add_hidden_outputs(body);
+    }
+
+    bool add_hidden_outputs(const InstanceBodySymbol& module_body)
+    {
+        const auto* exports = hidden_exports(module_body);
+        if (!exports)
+            return true;
+        for (uint32_t slot = 0; slot < exports->size(); ++slot)
+        {
+            const XmrExport& entry = (*exports)[slot];
+            size_t stop = 0;
+            const Symbol* found = xmr_walk(module_body, entry.names, 0, stop);
+            sn_obj_id_t driver = SN_INVALID_ID;
+            uint32_t bits = 0;
+            bool is_signed = false;
+            if (const auto* inst = found ? found->as_if<InstanceSymbol>() : nullptr;
+                inst && stop + 1 < entry.names.size())
+            {
+                driver = child_hidden_output(*inst, entry.names, stop + 1);
+                if (driver != SN_INVALID_ID)
+                {
+                    bits = sn_obj_width(module, driver);
+                    is_signed = sn_obj_is_signed(module, driver);
+                }
+            }
+            else if (const auto* value = found ? found->as_if<ValueSymbol>() : nullptr)
+            {
+                bits = width(value->getType());
+                is_signed = value->getType().isSigned();
+                driver = bits ? lower_value(*value) : SN_INVALID_ID;
+            }
+            if (driver == SN_INVALID_ID || !bits)
+            {
+                std::fprintf(stderr, "sn-slang: module '%s': hierarchical reference '%s' does not have a supported "
+                                     "driver\n", sn_name_get(&module->design->names, module->name), entry.key.c_str());
+                return false;
+            }
+            std::string name = "__xmr" + std::to_string(slot) + "_";
+            for (char c : entry.key)
+                name += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+            sn_module_add_po(module, bits, is_signed, name.c_str(), driver);
+        }
         return true;
     }
 
@@ -12460,6 +12611,52 @@ static bool discover_body(const Compilation& compilation, const InstanceBodySymb
                           std::unordered_set<const InstanceBodySymbol*>& complete,
                           const std::unordered_set<std::string>& named_blackboxes,
                           bool blackbox_empty_modules);
+
+struct XmrCollector : ASTVisitor<XmrCollector, VisitFlags::Statements | VisitFlags::Expressions>
+{
+    XmrExports& exports;
+    const InstanceBodySymbol& owner;
+    XmrCollector(XmrExports& exports, const InstanceBodySymbol& owner) : exports(exports), owner(owner) {}
+
+    // Registers names below a child module and every module further down the path.
+    static void descend(XmrExports& exports, const Scope& root, const std::vector<std::string>& names, size_t first)
+    {
+        size_t stop = 0;
+        const Symbol* found = xmr_walk(root, names, first, stop);
+        const auto* inst = found ? found->as_if<InstanceSymbol>() : nullptr;
+        if (!inst || stop + 1 >= names.size())
+            return;
+        const InstanceBodySymbol* child = canonical_body(inst->body);
+        auto& list = exports[child];
+        std::string key = xmr_key(names, stop + 1);
+        bool known = std::any_of(list.begin(), list.end(), [&](const XmrExport& e) { return e.key == key; });
+        if (!known)
+        {
+            XmrExport entry;
+            entry.names.assign(names.begin() + std::ptrdiff_t(stop + 1), names.end());
+            entry.key = key;
+            list.push_back(std::move(entry));
+        }
+        descend(exports, *child, names, stop + 1);
+    }
+
+    void handle(const InstanceSymbol&) {}
+
+    void handle(const GenerateBlockSymbol& block)
+    {
+        if (!block.isUninstantiated)
+            visitDefault(block);
+    }
+
+    void handle(const HierarchicalValueExpression& expression)
+    {
+        std::vector<std::string> names;
+        if (!ModuleImporter::crosses_retained_module_boundary(expression) ||
+            ModuleImporter::retained_boundary_port_connection(expression) || !xmr_path_names(expression, names))
+            return;
+        descend(exports, owner, names, 0);
+    }
+};
 
 static bool discover_scope(const Compilation& compilation, const Scope& scope,
                            std::vector<const InstanceBodySymbol*>& postorder,
@@ -12932,6 +13129,11 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         body_modules.emplace(body, sn_design_add_module(design, name.c_str()));
     }
 
+    XmrExports xmr_exports;
+    for (const InstanceBodySymbol* body : bodies)
+        if (blackbox_reason(*compilation, *body, named_blackboxes, blackbox_empty_modules).empty() &&
+            !stubs.contains(body))
+            body->visit(XmrCollector(xmr_exports, *body));
     for (const InstanceBodySymbol* body : bodies)
     {
         sn_module_t* module = sn_design_get_module(design, body_modules.at(body));
@@ -12943,6 +13145,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                 memories_from_attributes_only, preserve_metadata, assertion_policy);
         importer.preserve_state = preserve_state;
         importer.legacy = legacy;
+        importer.xmr_exports = &xmr_exports;
         importer.add_module_metadata(*body);
         auto stage_start = clock::now();
         auto report_stage = [&](const char* stage) {
