@@ -120,6 +120,18 @@ index 104b5046c..ae969309b 100644
 +
          void handle(const NameSyntax& nameSyntax) {
              if (nameSyntax.kind != SyntaxKind::IdentifierName)
+diff --git a/source/ast/expressions/MiscExpressions.cpp b/source/ast/expressions/MiscExpressions.cpp
+--- a/source/ast/expressions/MiscExpressions.cpp
++++ b/source/ast/expressions/MiscExpressions.cpp
+@@ -1095,5 +1095,7 @@
+     SourceLocation outputLocalVarArgLoc;
+     for (auto formal : formalPorts) {
+-        if (!formal->defaultValueSyntax) {
++        // Legacy synthesis defers assertion defaults to actual calls. Still check the body.
++        if (!formal->defaultValueSyntax ||
++            (symbol.kind != SymbolKind::LetDecl && comp.hasFlag(CompilationFlags::SnLegacy))) {
+             instance.argumentMap.emplace(formal,
+                                          std::make_tuple((PropertyExprSyntax*)nullptr, context));
 diff --git a/source/ast/Lookup.cpp b/source/ast/Lookup.cpp
 index 900620da6..5e1872837 100644
 --- a/source/ast/Lookup.cpp
