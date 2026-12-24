@@ -7029,6 +7029,78 @@ struct ModuleImporter
         return visit(visit, 0);
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Bounds a fixed-index write starting above zero.]
+
+      Description [Use the highest writable index, including the declared
+                   lower bound. No other side effects may be truncated.]
+
+    ***********************************************************************/
+    uint32_t nonzero_loop_limit(const ForLoopStatement& loop) const
+    {
+        if (loop.loopVars.size() != 1 || loop.steps.size() != 1)
+            return 0;
+        const auto* index = loop.loopVars.front();
+        const auto* stop = loop.stopExpr->as_if<BinaryExpression>();
+        const auto* step = loop.steps.front()->as_if<UnaryExpression>();
+        if (!stop || (stop->op != BinaryOperator::LessThan && stop->op != BinaryOperator::LessThanEqual) ||
+            !step || (step->op != UnaryOperator::Preincrement && step->op != UnaryOperator::Postincrement) ||
+            !index->getInitializer() || !index->getType().isIntegral() || width(index->getType()) < 32)
+            return 0;
+        auto start = constant_integer(*index->getInitializer());
+        if (!start || *start <= 0 || *start > INT32_MAX)
+            return 0;
+        auto is_index = [&](const Expression& expression) {
+            const Expression* expr = &expression;
+            while (const auto* cast = expr->as_if<ConversionExpression>())
+            {
+                if (!cast->isImplicit() || !cast->type->isIntegral() ||
+                    width(*cast->type) < width(*cast->operand().type))
+                    return false;
+                expr = &cast->operand();
+            }
+            const auto* name = expr->as_if<NamedValueExpression>();
+            return name && &name->symbol == index;
+        };
+        if (!is_index(stop->left()) || !is_index(step->operand()))
+            return 0;
+        const auto* statement = loop.body.as_if<ExpressionStatement>();
+        const auto* assign = statement ? statement->expr.as_if<AssignmentExpression>() : nullptr;
+        const auto* select = assign ? assign->left().as_if<ElementSelectExpression>() : nullptr;
+        if (!select || !is_index(select->selector()) || !select->value().as_if<NamedValueExpression>() ||
+            !select->value().type->hasFixedRange() || assign->isCompound())
+            return 0;
+        const auto& target = select->value().as<NamedValueExpression>().symbol;
+        AssignedSymbols effects;
+        assign->right().visit(effects);
+        stop->right().visit(effects);
+        if (effects.has_call || !effects.assigned.empty())
+            return 0;
+        const Expression* bound = &stop->right();
+        while (const auto* cast = bound->as_if<ConversionExpression>())
+        {
+            if (!cast->isImplicit() || !cast->type->isIntegral() ||
+                width(*cast->type) < width(*cast->operand().type))
+                return 0;
+            bound = &cast->operand();
+        }
+        const auto* name = bound->as_if<NamedValueExpression>();
+        if (!name || &name->symbol == &target || &name->symbol == index || !bound->type->isIntegral())
+            return 0;
+        // Exclude a stop value that could wrap the index on the last increment.
+        uint32_t magnitude = width(index->getType()) - index->getType().isSigned();
+        uint32_t bound_bits = width(*bound->type) - bound->type->isSigned();
+        if (bound_bits > magnitude || (bound_bits == magnitude && stop->op == BinaryOperator::LessThanEqual) ||
+            (bound->type->isSigned() && !stop->left().type->isSigned()))
+            return 0;
+        ConstantRange range = select->value().type->getFixedRange();
+        if (*start < range.lower() || *start > range.upper())
+            return 0;
+        int64_t count = int64_t(range.upper()) + 1 - *start;
+        return count <= 1000000 ? uint32_t(count) : 0;
+    }
+
     // For (int i = n; i <= n; ++i), require a stable name or constant slice
     // and an induction variable wide enough to hold both n and n + 1.
     const VariableSymbol* single_pass_loop_variable(const ForLoopStatement& loop) const
@@ -7237,9 +7309,8 @@ struct ModuleImporter
             if (loop->loopVars.size() == 1 && loop->steps.size() == 1 && stop_binary &&
                 (stop_binary->op == BinaryOperator::LessThan || stop_binary->op == BinaryOperator::LessThanEqual) &&
                 loop->loopVars[0]->getInitializer() &&
-                constant_integer(*loop->loopVars[0]->getInitializer()).value_or(-1) >= 0)
+                constant_integer(*loop->loopVars[0]->getInitializer()) == 0)
             {
-                const uint32_t loop_start = uint32_t(*constant_integer(*loop->loopVars[0]->getInitializer()));
                 auto strip_conversions = [](const Expression* expression) {
                     while (const auto* conversion = expression->as_if<ConversionExpression>())
                         expression = &conversion->operand();
@@ -7281,9 +7352,6 @@ struct ModuleImporter
                         if (!stop_right->type->isSigned() && limit_bits && limit_bits < 20)
                             dynamic_iteration_limit = 1u << limit_bits;
                     }
-                    if (dynamic_iteration_limit)
-                        dynamic_iteration_limit = dynamic_iteration_limit > loop_start ?
-                                                      dynamic_iteration_limit - loop_start : 1;
                 }
             }
             if (!dynamic_iteration_limit)
@@ -7293,6 +7361,8 @@ struct ModuleImporter
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
                 if (!stop || !stop.isInteger() || stop.integer().hasUnknown())
                 {
+                    if (!dynamic_iteration_limit && iteration == 0)
+                        dynamic_iteration_limit = nonzero_loop_limit(*loop);
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
                         std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
@@ -10092,22 +10162,18 @@ struct ModuleImporter
             {
                 const ValueSymbol* loop_variable = nullptr;
                 bool starts_at_zero = false;
-                std::optional<int64_t> loop_start;
                 if (loop->loopVars.size() == 1)
                 {
                     loop_variable = loop->loopVars[0];
-                    if (loop_variable->getInitializer())
-                        loop_start = constant_integer(*loop_variable->getInitializer());
-                    starts_at_zero = loop_start && *loop_start >= 0;
+                    starts_at_zero = loop_variable->getInitializer() &&
+                                     constant_integer(*loop_variable->getInitializer()) == 0;
                 }
                 else if (loop->initializers.size() == 1)
                 {
                     const auto* initializer = loop->initializers[0]->as_if<AssignmentExpression>();
                     const auto* named = initializer ? initializer->left().as_if<NamedValueExpression>() : nullptr;
                     loop_variable = named ? &named->symbol : nullptr;
-                    if (initializer)
-                        loop_start = constant_integer(initializer->right());
-                    starts_at_zero = loop_start && *loop_start >= 0;
+                    starts_at_zero = initializer && constant_integer(initializer->right()) == 0;
                 }
                 const auto* stop_variable = strip_conversions(&stop_binary->left())->as_if<NamedValueExpression>();
                 const Expression* step_expression = strip_conversions(loop->steps[0]);
@@ -10131,9 +10197,6 @@ struct ModuleImporter
                         if (!stop_right->type->isSigned() && limit_bits && limit_bits < 20)
                             dynamic_iteration_limit = 1u << limit_bits;
                     }
-                    if (dynamic_iteration_limit && *loop_start > 0)
-                        dynamic_iteration_limit = dynamic_iteration_limit > uint64_t(*loop_start) ?
-                                                      dynamic_iteration_limit - uint32_t(*loop_start) : 1;
                 }
             }
             if (!dynamic_iteration_limit)
@@ -10156,6 +10219,8 @@ struct ModuleImporter
                 }
                 else
                 {
+                    if (!dynamic_iteration_limit && iteration == 0)
+                        dynamic_iteration_limit = nonzero_loop_limit(*loop);
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
                         std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
