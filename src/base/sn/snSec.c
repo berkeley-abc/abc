@@ -1396,7 +1396,7 @@ int Sn_CommandSec( Abc_Frame_t * frame, int argc, char ** argv )
     }
     if ((extra && !Sn_IsHdlFile(extra)) || !Sn_IsHdlFile(argv[globalUtilOptind]) ||
         (!supplied && !Sn_IsHdlFile(argv[globalUtilOptind+1])))
-    { fprintf(error, "SEC accepts only two Verilog/SystemVerilog inputs (.v/.sv), or one with -m.\n"); goto done; }
+    { fprintf(error, "SEC accepts only two Verilog/SystemVerilog inputs (.v/.sv, optionally .gz), or one with -m.\n"); goto done; }
     if (trace_name && vcd_name && !strcmp(trace_name, vcd_name))
     { fprintf(error, "SEC text and VCD trace paths must differ.\n"); goto done; }
     if (trace_name || vcd_name)
@@ -1515,6 +1515,7 @@ finish_proof:
 usage:
     fprintf(error, "usage: &sec [-M top] [-D define]... [-F extra.v] [-T seconds] [-O trace.txt] [-W trace.vcd] [-R pin=0|1]... [-N edges] [-zpumxvwh] a.v [b.v]\n"
         "  Compare two single-clock HDL designs, or check one HDL miter with -m; preserve known initial bits.\n"
+        "  HDL inputs can be plain or gzip-compressed (.v.gz, .sv.gz).\n"
         "  -z assumes zero only for unspecified initial bits; reset remains a free input.\n"
         "  -R asserts scalar reset pins for -N edges (default 1), then holds them deasserted.\n"
         "     Without -p, unknown initial bits are independent; -R and -z cannot be combined.\n"

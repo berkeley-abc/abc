@@ -52,7 +52,7 @@ static void sn_slang_usage(const char* program)
                  "\t\t\tits own +define+/+incdir+); may be repeated; a config top applies its liblist\n"
                  "    -C directory\tuse this Liberty cache directory\n"
                  "    -P file.json\twrite the top-level port layout as JSON\n"
-                 "    -V\t\t\tparse all sources (including *.v) as SystemVerilog\n"
+                 "    -V\t\t\tparse all sources (including *.v and *.v.gz) as SystemVerilog\n"
                  "    -c\t\t\tlegacy synthesis only: tolerate missing sources in lists and relax diagnostics;\n"
                  "      \t\t\tmay approximate shared or internal pad nets; accepts reset followed by set\n"
                  "    -e\t\t\tblack-box empty modules\n"
@@ -65,6 +65,7 @@ static void sn_slang_usage(const char* program)
                  "    -p\t\t\tpreserve constant and unused state\n"
                  "    -t\t\t\treport frontend timing\n"
                  "    -o file.sn\t\twrite the binary SN design (required)\n"
+                 "    file.sv ...\t\tVerilog or SystemVerilog sources, optionally gzip-compressed (.v.gz, .sv.gz)\n"
                  "    -h\t\t\tprint the command usage\n",
                  program);
 }

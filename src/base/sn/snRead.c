@@ -39,8 +39,11 @@
 ABC_NAMESPACE_IMPL_START
 int Sn_IsHdlFile( const char * pFileName )
 {
-    const char * pExtension = pFileName ? strrchr(pFileName, '.') : NULL;
-    return pExtension && (!strcmp(pExtension, ".v") || !strcmp(pExtension, ".sv"));
+    size_t n = pFileName ? strlen(pFileName) : 0;
+    if ( n >= 3 && !strcmp(pFileName + n - 3, ".gz") )
+        n -= 3;
+    return (n >= 2 && !strncmp(pFileName + n - 2, ".v", 2)) ||
+           (n >= 3 && !strncmp(pFileName + n - 3, ".sv", 3));
 }
 
 sn_design_t * Sn_ReadVerifyHdl( int nFiles, char ** ppFiles, const char * pTop,

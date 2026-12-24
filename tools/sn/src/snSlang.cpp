@@ -39,6 +39,7 @@
 #include "snCheck.h"
 #include "snLiberty.h"
 #include "snPorts.h"
+#include "misc/zlib/zlib.h"
 
 #include <algorithm>
 #include <bit>
@@ -47,6 +48,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -205,6 +207,122 @@ static unsigned normalize_bare_parameter_overrides(std::string_view source, std:
     }
     if (count) normalized.append(source.substr(copied));
     return count;
+}
+
+static bool is_gzip_hdl(std::string_view path)
+{
+    return path.ends_with(".v.gz") || path.ends_with(".sv.gz");
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reads all gzip members and verifies each trailer before parsing.]
+
+***********************************************************************/
+static bool read_gzip_hdl(const std::string& name, SmallVector<char>& text, size_t limit)
+{
+    auto fail = [&](const char* error) {
+        std::fprintf(stderr, "sn-slang: cannot read '%s': %s\n", name.c_str(), error);
+        return false;
+    };
+    std::ifstream input(name, std::ios::binary);
+    if (!input)
+        return fail("cannot open gzip file");
+    z_stream stream{};
+    if (inflateInit2(&stream, MAX_WBITS + 16) != Z_OK)
+        return fail("cannot initialize gzip reader");
+    std::unique_ptr<z_stream, decltype(&inflateEnd)> cleanup(&stream, inflateEnd);
+
+    // The gzip trailer stores only the low 32 bits of the last member's
+    // size. Read in blocks and free each one as we fill Slang's buffer.
+    std::deque<SmallVector<char>> blocks;
+    unsigned char bytes[65536];
+    size_t size = 0;
+    int status = Z_OK;
+    for (;;)
+    {
+        if (!stream.avail_in)
+        {
+            input.read(reinterpret_cast<char*>(bytes), sizeof(bytes));
+            if (input.bad() || (input.fail() && !input.eof()))
+                return fail("gzip read error");
+            if (!input.gcount())
+            {
+                // Even when the last output block was exactly full, require
+                // zlib to have checked the member's CRC and size trailer.
+                if (status != Z_STREAM_END)
+                    return fail("empty or truncated gzip stream");
+                break;
+            }
+            stream.next_in = bytes;
+            stream.avail_in = unsigned(input.gcount());
+        }
+        if (status == Z_STREAM_END && inflateReset(&stream) != Z_OK)
+            return fail("cannot start the next gzip member");
+        if (!stream.avail_out)
+        {
+            auto& block = blocks.emplace_back();
+            block.resize_for_overwrite(size ? 4 * 1024 * 1024 : sizeof(bytes));
+            stream.next_out = reinterpret_cast<Bytef*>(block.data());
+            stream.avail_out = unsigned(block.size());
+        }
+        const unsigned space = stream.avail_out;
+        status = inflate(&stream, Z_NO_FLUSH);
+        if (status != Z_OK && status != Z_STREAM_END)
+            return fail(stream.msg ? stream.msg : "invalid gzip stream");
+        if (space - stream.avail_out > limit - size)
+            return fail("source exceeds Slang's offset limit");
+        size += space - stream.avail_out;
+    }
+    blocks.back().resize_for_overwrite(blocks.back().size() - stream.avail_out);
+    text.reserve(size + 1);
+    while (!blocks.empty())
+    {
+        const auto& block = blocks.front();
+        text.append(block.begin(), block.end());
+        blocks.pop_front();
+    }
+    return true;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Caches text under the canonical path used by Slang's readSource.]
+
+  Description [Keep the loader's file entries so each use retains its own
+               library, include directory and position in the source list.]
+
+***********************************************************************/
+static bool cache_gzip_source(SourceManager& manager, const std::filesystem::path& path, bool primary = false)
+{
+    const auto name = path.string();
+    if ((!primary && !is_gzip_hdl(name)) || manager.isCached(path))
+        return true;
+    SmallVector<char> text;
+    // Slang has 36-bit source offsets. Allow for the final NUL sentinel.
+    const size_t limit = std::min<uint64_t>(text.max_size(), uint64_t(1) << 36) - 1;
+    if (!read_gzip_hdl(name, text, limit))
+        return false;
+    if (primary)
+    {
+        std::string normalized;
+        if (unsigned count = normalize_bare_parameter_overrides({text.data(), text.size()}, normalized))
+        {
+            if (normalized.size() > limit)
+            {
+                std::fprintf(stderr, "sn-slang: '%s' exceeds Slang's offset limit after normalization\n", name.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "sn-slang: normalized %u legacy bare parameter override(s) in %s\n",
+                         count, name.c_str());
+            text.clear();
+            text.reserve(normalized.size() + 1);
+            text.append(normalized.begin(), normalized.end());
+        }
+    }
+    text.push_back('\0');
+    manager.assignBuffer(name, std::move(text));
+    return true;
 }
 
 // All nested lists contribute to one ordered compilation unit.
@@ -409,6 +527,8 @@ static bool add_library_unit(driver::Driver& driver, const char* spec, bool lega
     std::vector<SourceBuffer> buffers;
     for (const auto& path : unit.files)
     {
+        if (!cache_gzip_source(driver.sourceManager, path))
+            return false;
         auto buffer = driver.sourceManager.readSource(path, library);
         if (!buffer)
         {
@@ -424,13 +544,22 @@ static bool add_library_unit(driver::Driver& driver, const char* spec, bool lega
     return true;
 }
 
-static void add_source_with_legacy_parameter_compat(driver::Driver& driver, const char* path)
+static bool add_source_with_legacy_parameter_compat(driver::Driver& driver, const char* path)
 {
+    if (is_gzip_hdl(path))
+    {
+        driver.sourceLoader.addFiles(path);
+        // Only explicit primary files get the legacy rewrite. The loader
+        // resolves patterns and diagnoses missing files in the usual way.
+        std::error_code ec;
+        auto file = std::filesystem::canonical(path, ec);
+        return ec || cache_gzip_source(driver.sourceManager, file, true);
+    }
     std::ifstream input(path, std::ios::binary);
     if (!input)
     {
         driver.sourceLoader.addFiles(path);
-        return;
+        return true;
     }
     std::string source(std::istreambuf_iterator<char>{input}, {});
     std::string normalized;
@@ -438,10 +567,11 @@ static void add_source_with_legacy_parameter_compat(driver::Driver& driver, cons
     if (!count)
     {
         driver.sourceLoader.addFiles(path);
-        return;
+        return true;
     }
     std::fprintf(stderr, "sn-slang: normalized %u legacy bare parameter override(s) in %s\n", count, path);
     driver.sourceLoader.addBuffer(driver.sourceManager.assignText(path, normalized));
+    return true;
 }
 
 static const InstanceBodySymbol* canonical_body(const InstanceBodySymbol& body)
@@ -13121,7 +13251,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     // must happen before parsing and elaboration.
     driver.options.translateOffOptions.emplace_back("pragma,translate_off,translate_on");
     if (!systemverilog_all)
+    {
         driver.options.keywordMapping.emplace_back("...*.v", parsing::KeywordVersion::v1364_2005);
+        driver.options.keywordMapping.emplace_back("...*.v.gz", parsing::KeywordVersion::v1364_2005);
+    }
     // Legacy parameterized functions often contain out-of-range references in case branches that are unreachable
     // for a particular specialization. Commercial Verilog tools traditionally accept this synthesis idiom.
     driver.options.warningOptions.emplace_back("no-index-oob");
@@ -13160,9 +13293,16 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
             std::fprintf(stderr, "sn-slang: source file path cannot be null\n");
             return nullptr;
         }
-        add_source_with_legacy_parameter_compat(driver, file_paths[i]);
+        if (!add_source_with_legacy_parameter_compat(driver, file_paths[i]))
+            return nullptr;
     }
-    if (!driver.processOptions() || !driver.parseAllSources())
+    if (!driver.processOptions())
+        return nullptr;
+    // Also cover sources resolved from patterns, library files and maps.
+    for (const auto& path : driver.sourceLoader.getFilePaths())
+        if (!cache_gzip_source(driver.sourceManager, path))
+            return nullptr;
+    if (!driver.parseAllSources())
         return nullptr;
     for (int i = 0; i < library_unit_count; i++)
         if (!add_library_unit(driver, library_units[i], legacy, unknown_policy == SN_SLANG_UNKNOWN_WARN_DROP))

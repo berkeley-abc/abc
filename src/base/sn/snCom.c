@@ -18,6 +18,13 @@
 
 ***********************************************************************/
 
+// Expose the buffered FILE adapters for gzip output before including stdio.
+#if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(ABC_STDIO_REDIRECT)
+#define _GNU_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE) && !defined(ABC_STDIO_REDIRECT)
+#define _DARWIN_C_SOURCE
+#endif
+
 // Expose POSIX declarations (notably readlink) in strict C99 builds. Feature-test
 // macros must precede every system header; respect an explicitly selected level.
 #if !defined(_MSC_VER) && !defined(__MINGW32__) && !defined(_POSIX_C_SOURCE)
@@ -1287,6 +1294,7 @@ usage:
     Vec_PtrFree( vBlackboxes );
     Abc_Print( -2, "usage: @slang [-M <module>] [-D <definition>] [-B <module>] [-F <file>] [-pvh] <file_name>...\n" );
     Abc_Print( -2, "\t         reads Verilog or SystemVerilog using the external sn frontend\n" );
+    Abc_Print( -2, "\t         accepts plain and gzip-compressed sources (.v.gz, .sv.gz)\n" );
     Abc_Print( -2, "\t         based on Mike Popoloski's slang: https://github.com/MikePopoloski/slang\n" );
     Abc_Print( -2, "\t-M name : select the top module\n" );
     Abc_Print( -2, "\t-D def  : define one macro as NAME or NAME=value; may be repeated\n" );
@@ -3801,11 +3809,49 @@ usage:
     return 1;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Adapts the existing FILE-based Verilog writer to zlib.]
+
+  Description [The stdio buffer batches small writes. The caller closes
+               the gzip stream after checking the final stdio flush.]
+
+***********************************************************************/
+#if defined(__linux__) && defined(_GNU_SOURCE) && !defined(__ANDROID__)
+static ssize_t Sn_GzipWrite( void * pStream, const char * pData, size_t nBytes )
+{
+    return gzfwrite( pData, 1, nBytes, (gzFile)pStream ) == nBytes ? (ssize_t)nBytes : 0;
+}
+static FILE * Sn_GzipFile( gzFile pStream )
+{
+    cookie_io_functions_t Io = { NULL, Sn_GzipWrite, NULL, NULL };
+    return fopencookie( pStream, "w", Io );
+}
+#elif defined(__APPLE__) && defined(_DARWIN_C_SOURCE)
+static int Sn_GzipWrite( void * pStream, const char * pData, int nBytes )
+{
+    return gzwrite( (gzFile)pStream, pData, (unsigned)nBytes ) == nBytes ? nBytes : -1;
+}
+static FILE * Sn_GzipFile( gzFile pStream )
+{
+    return funopen( pStream, NULL, Sn_GzipWrite, NULL, NULL );
+}
+#else
+// Standard C has no callback-backed FILE. Spool only on these platforms.
+#define SN_GZIP_SPOOL
+static FILE * Sn_GzipFile( gzFile pStream )
+{
+    (void)pStream;
+    return tmpfile();
+}
+#endif
+
 static int Sn_CommandWrite( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Sn_Man_t * p;
     char * pFileName;
     FILE * pFile;
+    gzFile pGzip = NULL;
     int c, Status = 0, fNames = 0;
     Extra_UtilGetoptReset();
     while ( (c = Extra_UtilGetopt(argc, argv, "nh")) != EOF )
@@ -3831,13 +3877,24 @@ static int Sn_CommandWrite( Abc_Frame_t * pAbc, int argc, char ** argv )
         }
         Status = sn_design_write_binary( pFile, p->pDesign ) ? 0 : 1;
     }
-    else if ( Sn_FileHasSuffix(pFileName, ".v") || Sn_FileHasSuffix(pFileName, ".sv") )
+    else if ( Sn_IsHdlFile(pFileName) )
     {
         if ( !sn_verilog_check_library_names(p->pDesign, p->Top, Abc_FrameReadErr(pAbc)) )
             return 1;
-        pFile = fopen( pFileName, "w" );
+        if ( Sn_FileHasSuffix(pFileName, ".gz") )
+        {
+            pGzip = gzopen( pFileName, "wb" );
+            pFile = pGzip ? Sn_GzipFile( pGzip ) : NULL;
+        }
+        else
+            pFile = fopen( pFileName, "w" );
         if ( pFile == NULL )
         {
+            if ( pGzip )
+            {
+                gzclose_w( pGzip );
+                remove( pFileName );
+            }
             Abc_Print( -1, "Cannot open output file \"%s\".\n", pFileName );
             return 1;
         }
@@ -3847,10 +3904,23 @@ static int Sn_CommandWrite( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     else
     {
-        Abc_Print( -1, "Output file \"%s\" should have extension .sn, .v, or .sv.\n", pFileName );
+        Abc_Print( -1, "Output file \"%s\" should have extension .sn, .v, .sv, .v.gz, or .sv.gz.\n", pFileName );
         return 1;
     }
+#ifdef SN_GZIP_SPOOL
+    if ( pGzip && !Status )
+    {
+        char Buffer[65536];
+        size_t nBytes;
+        Status = fseek( pFile, 0, SEEK_SET ) != 0;
+        while ( !Status && (nBytes = fread(Buffer, 1, sizeof(Buffer), pFile)) != 0 )
+            Status = gzfwrite( Buffer, 1, nBytes, pGzip ) != nBytes;
+        Status |= ferror( pFile ) != 0;
+    }
+#endif
     if ( fclose(pFile) != 0 )
+        Status = 1;
+    if ( pGzip && gzclose_w(pGzip) != Z_OK )
         Status = 1;
     if ( Status )
     {
@@ -3861,7 +3931,7 @@ static int Sn_CommandWrite( Abc_Frame_t * pAbc, int argc, char ** argv )
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: @write [-nh] <file.sn|file.v|file.sv>\n" );
+    Abc_Print( -2, "usage: @write [-nh] <file.sn|file.v|file.sv|file.v.gz|file.sv.gz>\n" );
     Abc_Print( -2, "\t         writes the current SN design according to the file extension\n" );
     Abc_Print( -2, "\t-n      : preserve unique signal and instance names in Verilog; escape or safely rename collisions\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
