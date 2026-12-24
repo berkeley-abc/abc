@@ -38,7 +38,7 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
                                                         const sn_blast_boundary_t* boundary,
                                                         sn_gate_id_resolver_t resolver, void* resolver_context,
                                                         const char* module_name, sn_gate_validate_t validate,
-                                                        sn_gate_construct_t construct)
+                                                        sn_gate_construct_t construct, bool reuse_scalars)
 {
     assert(design && source_top_id < design->modules.size && mapping && boundary && resolver && module_name);
     // The legacy resolver uses Mio IDs; a bound constructor must explicitly
@@ -140,14 +140,14 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
                                                sn_obj_name(source, old_pi));
     }
     sn_boundary_regs_init(&regs, design, boundary, result, top_inputs);
+    regs.reuse_scalars = reuse_scalars;
     for (uint32_t i = 0; i < ci_count; i++)
     {
         sn_blast_boundary_bit_t bit = sn_vec_at(sn_blast_boundary_bit_t, &boundary->cis, i);
         if (bit.kind == SN_BLAST_BOUNDARY_TOP_PI)
         {
             assert(bit.signal.occurrence == 0 && top_inputs[bit.signal.object] != SN_INVALID_ID);
-            objects[i] = sn_module_add_slice(result, top_inputs[bit.signal.object], (int32_t)bit.signal.bit,
-                                             (int32_t)bit.signal.bit, "gate_pi_bit");
+            objects[i] = sn_boundary_bit(&regs, top_inputs[bit.signal.object], bit.signal.bit, "gate_pi_bit");
         }
         else if (bit.kind == SN_BLAST_BOUNDARY_REG_OUTPUT)
             objects[i] = sn_boundary_reg_output_bit(&regs, bit.owner, bit.signal.bit);
@@ -227,7 +227,7 @@ static inline sn_module_id_t sn_design_add_gate_module(sn_design_t* design, sn_m
                                                         const char* module_name)
 {
     return sn_design_add_gate_module_impl(design, source_top_id, mapping, mapping_count, boundary,
-        resolver, resolver_context, module_name, NULL, NULL);
+        resolver, resolver_context, module_name, NULL, NULL, false);
 }
 
 // Bound resolvers validate every referenced cell before this helper creates a
@@ -241,7 +241,7 @@ static inline sn_module_id_t sn_design_add_bound_gate_module(sn_design_t* design
 {
     assert(design->library && validate && construct);
     return sn_design_add_gate_module_impl(design, source_top_id, mapping, mapping_count, boundary,
-        resolver, resolver_context, module_name, validate, construct);
+        resolver, resolver_context, module_name, validate, construct, false);
 }
 
 ABC_NAMESPACE_HEADER_END

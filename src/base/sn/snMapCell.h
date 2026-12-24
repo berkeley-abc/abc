@@ -251,7 +251,8 @@ static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_i
             unsigned suffix = 0;
             do { snprintf(temporary_name, sizeof(temporary_name), "__sn_cell_partition_%u_%u", id, suffix++); }
             while (sn_design_find_module(design, temporary_name) != SN_INVALID_ID);
-            replacement = sn_design_add_mapped_network(design, id, network, mio, &boundary, temporary_name, reason);
+            replacement = sn_design_add_mapped_network_impl(design, id, network, mio, &boundary, temporary_name,
+                                                            true, reason);
         }
         else *reason = "mapping failed or changed partition port correspondence";
         if (network) Abc_NtkDelete(network);

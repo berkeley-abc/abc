@@ -104,9 +104,9 @@ static inline sn_obj_id_t sn_ntk_construct(void* context, sn_module_t* module, u
 // All cells, pin permutations, twin connections and topology are checked before
 // adding a module. Call on a replacement design and install only after sn_check.
 // Main-network connectivity and Mio IDs are never changed by this adapter.
-static inline sn_module_id_t sn_design_add_mapped_network(sn_design_t* design, sn_module_id_t source,
+static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* design, sn_module_id_t source,
     Abc_Ntk_t* network, Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char* name,
-    const char** reason)
+    bool reuse_scalars, const char** reason)
 {
     sn_module_id_t result = SN_INVALID_ID;
     sn_ntk_context_t state = {NULL, 0, design->names.names.size};
@@ -251,8 +251,8 @@ static inline sn_module_id_t sn_design_add_mapped_network(sn_design_t* design, s
         Vec_IntPush(mapping, value);
     }
     *reason = "checked mini-mapping reconstruction failed";
-    result = sn_design_add_bound_gate_module(design, source, Vec_IntArray(mapping), (size_t)Vec_IntSize(mapping),
-        boundary, sn_ntk_resolve, &state, name, sn_ntk_validate, sn_ntk_construct);
+    result = sn_design_add_gate_module_impl(design, source, Vec_IntArray(mapping), (size_t)Vec_IntSize(mapping),
+        boundary, sn_ntk_resolve, &state, name, sn_ntk_validate, sn_ntk_construct, reuse_scalars);
     if (result != SN_INVALID_ID)
         *reason = NULL;
 cleanup:
@@ -268,6 +268,18 @@ cleanup:
     if (mapping) Vec_IntFree(mapping);
     if (names) Vec_StrFree(names);
     return result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reconstructs a mapped main network with its original boundary slices.]
+
+***********************************************************************/
+static inline sn_module_id_t sn_design_add_mapped_network(sn_design_t* design, sn_module_id_t source,
+    Abc_Ntk_t* network, Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char* name,
+    const char** reason)
+{
+    return sn_design_add_mapped_network_impl(design, source, network, mio, boundary, name, false, reason);
 }
 
 ABC_NAMESPACE_HEADER_END

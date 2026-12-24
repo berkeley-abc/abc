@@ -3047,6 +3047,8 @@ done:
     return Status;
 }
 
+extern Abc_Ntk_t * Abc_NtkFromCellMappedGiaShared( Gia_Man_t * pGia );
+
 // The progress stream and the mapper of @map_cell; mapper 1 is nf.
 typedef struct Sn_MapCellContext_t_
 {
@@ -3059,7 +3061,6 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
     extern void Nf_ManSetDefaultPars( Jf_Par_t * );
     extern Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t *, Jf_Par_t * );
-    extern Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t *, int );
     Sn_MapCellContext_t * pCtx = (Sn_MapCellContext_t *)pContext;
     Gia_Man_t * pGia = Gia_ManFromMiniAig(pMini, NULL, 0), * pMapped;
     Abc_Ntk_t * pNtk = NULL;
@@ -3114,7 +3115,7 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     }
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
-        pNtk = Abc_NtkFromCellMappedGia(pMapped, 0);
+        pNtk = Abc_NtkFromCellMappedGiaShared(pMapped);
         // The raw GIA-to-network adapter creates dummy names; &put normally
         // performs this transfer. Check the mapper's retained interface first.
         if ( pNtk && pMapped->vNamesIn && pMapped->vNamesOut &&
@@ -3313,7 +3314,7 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             Abc_Print( -1, "The cell-mapped GIA has no current genlib library.\n" );
             return 1;
         }
-        pNtk = Abc_NtkFromCellMappedGia( pGia, 0 );
+        pNtk = p->pDesign->library ? Abc_NtkFromCellMappedGiaShared(pGia) : Abc_NtkFromCellMappedGia(pGia, 0);
         if ( !pNtk )
             return 1;
         if ( p->pDesign->library )
@@ -3331,8 +3332,8 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
             do { snprintf(TemporaryName, sizeof(TemporaryName), "sn_gate_mapped_%u", Suffix++); }
             while ( sn_design_find_module(pWork, TemporaryName) != SN_INVALID_ID );
             const char * pReason = NULL;
-            Top = sn_design_add_mapped_network(pWork, p->BlastModule, pNtk, pLibrary,
-                &p->Boundary, TemporaryName, &pReason);
+            Top = sn_design_add_mapped_network_impl(pWork, p->BlastModule, pNtk, pLibrary,
+                &p->Boundary, TemporaryName, true, &pReason);
             if ( Top == SN_INVALID_ID )
                 Abc_Print(-1, "Cannot reconstruct mapped cells: %s.\n", pReason);
             if ( Top == SN_INVALID_ID || !sn_design_check(pWork, pAbc->Err, false) )
