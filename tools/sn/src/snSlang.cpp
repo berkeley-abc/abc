@@ -2234,6 +2234,44 @@ struct ModuleImporter
         return false;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Recognizes a shifted slice in direct or bitwise assignments.]
+
+    ***********************************************************************/
+    bool shifted_slice_driver(const AssignmentExpression& assignment, const ValueSymbol& symbol,
+                              uint32_t offset, uint32_t bits)
+    {
+        const Expression* value = &assignment.right();
+        if (const auto* binary = value->as_if<BinaryExpression>())
+        {
+            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
+                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
+                return false;
+            auto reads_symbol = [&](const Expression& expr) {
+                bool found = false;
+                expr.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
+                    if (&ref == &symbol)
+                        found = true;
+                });
+                return found;
+            };
+            bool left = reads_symbol(binary->left());
+            if (left == reads_symbol(binary->right()))
+                return false;
+            value = left ? &binary->left() : &binary->right();
+        }
+        const auto* range = value->as_if<RangeSelectExpression>();
+        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
+            return false;
+        std::string error;
+        auto source = analyze_lvalue(*range, error);
+        const ValueSymbol* root = nullptr;
+        uint32_t start = 0;
+        return source && source->width == bits && static_lvalue_span(*source, root, start) &&
+               root == &symbol && start == offset;
+    }
+
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -2250,23 +2288,11 @@ struct ModuleImporter
             if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
                 uint64_t(driver_offset) < uint64_t(offset) + bits)
             {
-                if (lowering_structured.contains(assignment))
-                {
-                    // The assignment reads bits it also drives (for example, o[11:0] = o[15:4] ^ x).
-                    // Read them through a temporary LOOP that is closed with the final word.
-                    if (!continuous_loops.contains(&symbol))
-                    {
-                        uint32_t symbol_bits = width(symbol.getType());
-                        if (!symbol_bits)
-                            return false;
-                        std::string name(symbol.name);
-                        sn_obj_pair_t pair = sn_module_add_loop_pair(module, symbol_bits, symbol.getType().isSigned(),
-                                                                      name.c_str(), nullptr);
-                        continuous_loops.emplace(&symbol, pair);
-                        values.emplace(&symbol, pair.out);
-                    }
+                // Only a shifted, same-width slice under bitwise logic is
+                // feed-forward. Let lower_value close its existing LOOP pair.
+                if (lowering_structured.contains(assignment) && driver_offset != offset &&
+                    bits == lvalue->width && shifted_slice_driver(*assignment, symbol, offset, bits))
                     continue;
-                }
                 if (!lower_structured_assignment(*assignment))
                     return false;
             }
