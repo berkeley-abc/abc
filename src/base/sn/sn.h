@@ -4239,6 +4239,8 @@ static inline bool sn_verilog_is_simple_identifier(const char* text)
 // An identifier can be written escaped, "\\name ", when it has only printable ASCII bytes other than a backslash.
 static inline bool sn_verilog_is_printable_identifier(const char* text)
 {
+    if (!text || !text[0])
+        return false;
     for (size_t i = 0; text[i]; i++)
         if ((unsigned char)text[i] <= 32 || (unsigned char)text[i] >= 127 || text[i] == '\\')
             return false;
@@ -4246,7 +4248,7 @@ static inline bool sn_verilog_is_printable_identifier(const char* text)
 }
 
 // Library cell and pin names are written exactly as the library spells them.
-static inline void sn_write_verilog_library_identifier(FILE* out, const char* text)
+static inline void sn_write_verilog_identifier(FILE* out, const char* text)
 {
     assert(out && text && text[0]);
     if (sn_verilog_is_simple_identifier(text))
@@ -4262,10 +4264,15 @@ static inline void sn_write_verilog_library_identifier(FILE* out, const char* te
 
 // Every printable name is written as it is, escaped when it is not a simple identifier. A name with whitespace, a
 // backslash or a non-ASCII byte cannot be written that way, so it gets a spelling in which each such byte and each '~'
-// is "~HH" (two hex digits). That spelling is injective among such names and ends in a complete "~HH", so appending
+// is "~HH" (two hex digits). That spelling is injective and cannot end in a bare tilde, so appending
 // '~' until the result is not a name of the design gives a spelling that no other name can have. It depends only on
 // the name and on the design, and reading the written file back gives printable names that are then kept as they are.
-static inline void sn_write_verilog_identifier(FILE* out, const sn_name_mgr_t* names, const char* text)
+/**Function*************************************************************
+
+  Synopsis    [Escapes a design identifier without colliding with printable names.]
+
+***********************************************************************/
+static inline void sn_write_verilog_design_identifier(FILE* out, const sn_name_mgr_t* names, const char* text)
 {
     assert(out && text && text[0]);
     if (sn_verilog_is_simple_identifier(text))
@@ -4308,9 +4315,9 @@ static inline bool sn_module_is_library_interface(const sn_module_t* module);
 static inline void sn_write_verilog_module_identifier(FILE* out, const sn_module_t* owner, const char* text)
 {
     if (sn_module_is_library_interface(owner))
-        sn_write_verilog_library_identifier(out, text);
+        sn_write_verilog_identifier(out, text);
     else
-        sn_write_verilog_identifier(out, &owner->design->names, text);
+        sn_write_verilog_design_identifier(out, &owner->design->names, text);
 }
 
 // A shared signal/instance namespace is counted once. Ambiguous or unprintable
@@ -4324,10 +4331,7 @@ static inline const char* sn_write_verilog_unique_name(const sn_module_t* module
     const char* name = sn_obj_name(module, object);
     if (!name || !name[0])
         return NULL;
-    for (const unsigned char* p = (const unsigned char*)name; *p; ++p)
-        if (*p <= 32 || *p >= 127 || *p == '\\')
-            return NULL;
-    return name;
+    return sn_verilog_is_printable_identifier(name) ? name : NULL;
 }
 
 typedef struct sn_verilog_writer_t
@@ -4370,13 +4374,13 @@ static inline void sn_write_verilog_generated_name_ctx(FILE* out, const sn_veril
     sn_obj_type_t type = sn_obj_type(module, object);
     if (type == SN_REG_OUT && writer->port_registers && writer->port_registers[object] != SN_INVALID_ID)
     {
-        sn_write_verilog_identifier(out, &module->design->names, sn_obj_name(module, writer->port_registers[object]));
+        sn_write_verilog_design_identifier(out, &module->design->names, sn_obj_name(module, writer->port_registers[object]));
         return;
     }
     if (!strcmp(role, "mem") || (!strcmp(role, "obj") && type != SN_INST && type != SN_GATE))
     {
         const char* original = sn_write_verilog_unique_name(module, object, writer->name_counts);
-        if (original) { sn_write_verilog_identifier(out, &module->design->names, original); return; }
+        if (original) { sn_write_verilog_design_identifier(out, &module->design->names, original); return; }
     }
     char name[160];
     if (strcmp(role, "obj") == 0)
@@ -4824,7 +4828,7 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
     sn_write_verilog_module_identifier(out, child, sn_name_get(&module->design->names, child->name));
     fputc(' ', out);
     if (emitted_name)
-        sn_write_verilog_identifier(out, &module->design->names, emitted_name);
+        sn_write_verilog_design_identifier(out, &module->design->names, emitted_name);
     else
         sn_write_verilog_generated_name_ctx(out, writer, "inst", inst);
     fputs(" (", out);
@@ -4948,10 +4952,10 @@ static inline void sn_write_verilog_gate_named_ctx(FILE* out, const sn_verilog_w
     {
         uint32_t cell = sn_obj_gate_id(module, object);
         fputs("  ", out);
-        sn_write_verilog_library_identifier(out, sn_library_cell_name(lib, cell));
+        sn_write_verilog_identifier(out, sn_library_cell_name(lib, cell));
         fputc(' ', out);
         if (emitted_name)
-            sn_write_verilog_identifier(out, &module->design->names, emitted_name);
+            sn_write_verilog_design_identifier(out, &module->design->names, emitted_name);
         else
             sn_write_verilog_generated_name_ctx(out, writer, "gate", object);
         fputs(" (", out);
@@ -4962,7 +4966,7 @@ static inline void sn_write_verilog_gate_named_ctx(FILE* out, const sn_verilog_w
                 uint32_t pin = sn_library_pin(lib, cell, direction, p);
                 fputs(first ? "." : ", .", out);
                 first = false;
-                sn_write_verilog_library_identifier(out, sn_lib_name(lib->cells[cell].model, lib->cells[cell].model->pins[pin].name));
+                sn_write_verilog_identifier(out, sn_lib_name(lib->cells[cell].model, lib->cells[cell].model->pins[pin].name));
                 fputc('(', out);
                 sn_obj_id_t signal = direction == SN_LIB_INPUT ? sn_obj_fanin(module, object, p) :
                                      sn_owner_output(module, object, p);
@@ -4976,7 +4980,7 @@ static inline void sn_write_verilog_gate_named_ctx(FILE* out, const sn_verilog_w
     const char* gate_name = sn_obj_name(module, object);
     assert(gate_name);
     fputs("  ", out);
-    sn_write_verilog_identifier(out, &module->design->names, gate_name);
+    sn_write_verilog_design_identifier(out, &module->design->names, gate_name);
     fputc(' ', out);
     sn_write_verilog_generated_name_ctx(out, writer, "gate", object);
     fputs(" (", out);
@@ -5490,7 +5494,11 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
         fputc(';', out);
         sn_name_id_t name = sn_obj_name_id(module, object);
         if (name != SN_INVALID_ID)
-            fprintf(out, "  // %s", sn_name_get(&module->design->names, name));
+        {
+            const char* text = sn_name_get(&module->design->names, name);
+            if (sn_verilog_is_printable_identifier(text))
+                fprintf(out, "  // %s", text);
+        }
         fputc(10, out);
     }
     fputc(10, out);
@@ -5803,6 +5811,73 @@ static inline bool sn_module_is_library_interface(const sn_module_t* module)
         }
     }
     return inputs == module->type_objects[SN_PI].size && outputs == module->type_objects[SN_PO].size;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Checks external identifiers before opening the Verilog file.]
+
+  Description [Only reachable interfaces and gates must keep the spelling
+               supplied by the library. Binary SN files need no such check.]
+
+***********************************************************************/
+static inline bool sn_verilog_check_library_names(const sn_design_t* design, sn_module_id_t root, FILE* err)
+{
+    const sn_library_t* lib = design->library;
+    if (!lib)
+        return true;
+    bool* seen = (bool*)calloc(design->modules.size, sizeof(bool));
+    bool* cells = (bool*)calloc(lib->cell_count, sizeof(bool));
+    sn_module_id_t* pending = (sn_module_id_t*)malloc(design->modules.size * sizeof(*pending));
+    bool ok = seen && pending && (cells || !lib->cell_count);
+    size_t count = 0;
+    if (ok)
+    {
+        seen[root] = true;
+        pending[count++] = root;
+    }
+    while (ok && count)
+    {
+        const sn_module_t* module = sn_design_get_module_const(design, pending[--count]);
+        if (sn_module_is_library_interface(module))
+        {
+            ok = sn_verilog_is_printable_identifier(sn_name_get(&design->names, module->name));
+            for (unsigned d = 0; ok && d < 2; ++d)
+            {
+                const sn_vec_t* ports = &module->type_objects[d ? SN_PO : SN_PI];
+                for (size_t i = 0; ok && i < ports->size; ++i)
+                    ok = sn_verilog_is_printable_identifier(sn_obj_name(module, sn_vec_at(sn_obj_id_t, ports, i)));
+            }
+        }
+        for (size_t i = 0; ok && i < module->type_objects[SN_GATE].size; ++i)
+        {
+            sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], i);
+            uint32_t cell = sn_obj_gate_id(module, gate);
+            if (cells[cell])
+                continue;
+            cells[cell] = true;
+            ok = sn_verilog_is_printable_identifier(sn_library_cell_name(lib, cell));
+            for (uint32_t d = SN_LIB_INPUT; ok && d <= SN_LIB_OUTPUT; ++d)
+                for (uint32_t j = 0; ok && j < sn_library_port_count(lib, cell, d); ++j)
+                    ok = sn_verilog_is_printable_identifier(sn_library_pin_name(lib, cell, d, j));
+        }
+        for (size_t i = 0; i < module->type_objects[SN_INST].size; ++i)
+        {
+            sn_module_id_t child = sn_inst_module_id(module, sn_vec_at(sn_obj_id_t, &module->type_objects[SN_INST], i));
+            if (!seen[child])
+            {
+                seen[child] = true;
+                pending[count++] = child;
+            }
+        }
+    }
+    if (!ok && err)
+        fprintf(err, "Cannot write Verilog: %s.\n", !seen || !pending || (!cells && lib->cell_count) ?
+                "out of memory validating library names" : "unprintable cell or pin name in a used library interface");
+    free(cells);
+    free(pending);
+    free(seen);
+    return ok;
 }
 
 static inline void sn_design_write_module_verilog_deps_rec_named(FILE* out, const sn_design_t* design,
