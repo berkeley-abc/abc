@@ -38,6 +38,16 @@ index 68dab3145..69e449f91 100644
 +    bool suppressCommentHandlers = false;
 
      // the source text and start and end pointers within it
+diff --git a/include/slang/parsing/Preprocessor.h b/include/slang/parsing/Preprocessor.h
+--- a/include/slang/parsing/Preprocessor.h
++++ b/include/slang/parsing/Preprocessor.h
+@@ -44,4 +44,6 @@
+     /// a file will result in an error.
+     uint32_t maxIncludeDepth = 1024;
++
++    bool allowRepeatedPaste = false;
+
+     /// The version of the SystemVerilog language to use.
 diff --git a/scripts/diagnostics.txt b/scripts/diagnostics.txt
 index b2b84e869..e7c40ed0a 100644
 --- a/scripts/diagnostics.txt
@@ -71,23 +81,6 @@ index e057f6fea..a3a2bd75a 100644
 +        }
          if (childIt == node->childNodes.end())
              return nullptr;
-diff --git a/source/parsing/Preprocessor_macros.cpp b/source/parsing/Preprocessor_macros.cpp
-index f9de57855..46db95d35 100644
---- a/source/parsing/Preprocessor_macros.cpp
-+++ b/source/parsing/Preprocessor_macros.cpp
-@@ -173,6 +173,12 @@ private:
-     }
- 
-     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
-+        // Consecutive paste operators (e.g. a``b````c) are treated by other tools as a single paste.
-+        if (index + 1 < inputTokens.size() && inputTokens[index + 1].kind == TokenKind::MacroPaste &&
-+            index != 0 && token.trivia().empty() && inputTokens[index + 1].trivia().empty()) {
-+            return false;
-+        }
-+
-         // Paste together previous token and next token; a macro paste on either end
-         // of the buffer or one that borders whitespace should be ignored.
-         // This isn't specified in the standard so I'm just guessing.
 diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
 index 104b5046c..ae969309b 100644
 --- a/source/ast/Expression.cpp
@@ -194,12 +187,14 @@ diff --git a/source/driver/Driver.cpp b/source/driver/Driver.cpp
 index 0194cd0a2..f5fe33fcf 100644
 --- a/source/driver/Driver.cpp
 +++ b/source/driver/Driver.cpp
-@@ -1193,4 +1193,7 @@ void Driver::addParseOptions(Bag& bag) const {
+@@ -1193,4 +1193,9 @@ void Driver::addParseOptions(Bag& bag) const {
      loptions.languageVersion = languageVersion;
      loptions.enableLegacyProtect = options.enableLegacyProtect == true;
 +    if (auto it = options.compilationFlags.find(ast::CompilationFlags::SnLegacy);
-+        it != options.compilationFlags.end())
++        it != options.compilationFlags.end()) {
 +        loptions.allowCommentCR = it->second == true;
++        ppoptions.allowRepeatedPaste = it->second == true;
++    }
      if (options.maxLexerErrors.has_value())
          loptions.maxErrors = *options.maxLexerErrors;
 diff --git a/source/parsing/Lexer.cpp b/source/parsing/Lexer.cpp
@@ -420,3 +415,17 @@ index 4c29b8947..dd919e6ab 100644
 +                                                      !branchStack.back().currentActive);
          return lexerStack.back()->lex(keywordVersionStack.back().version);
      };
+diff --git a/source/parsing/Preprocessor_macros.cpp b/source/parsing/Preprocessor_macros.cpp
+--- a/source/parsing/Preprocessor_macros.cpp
++++ b/source/parsing/Preprocessor_macros.cpp
+@@ -174,4 +174,10 @@
+
+     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
++        // In legacy synthesis, collapse adjacent paste operators without intervening trivia.
++        if (pp.options.allowRepeatedPaste && index && index + 1 < inputTokens.size() &&
++            inputTokens[index + 1].kind == TokenKind::MacroPaste && token.trivia().empty() &&
++            inputTokens[index + 1].trivia().empty())
++            return false;
++
+         // Paste together previous token and next token; a macro paste on either end
+         // of the buffer or one that borders whitespace should be ignored.
