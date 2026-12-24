@@ -26,6 +26,60 @@ extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, in
 
 /**Function*************************************************************
 
+  Synopsis    [Copies the reachable ANDs of the MiniAIG verbatim for @blast -n.]
+
+  Description [The usual importer calls Gia_ManHashAnd, which folds constant
+               and repeated fanins even in simple mode. Mark the output cones
+               first so unused logic needs no GIA storage. Keep all CIs.]
+
+***********************************************************************/
+static Gia_Man_t * Sn_GiaFromSimpleMiniAig( Mini_Aig_t * pMini )
+{
+    Gia_Man_t * pGia;
+    int i, nObjs = Mini_AigNodeNum(pMini);
+    int * pCopies = ABC_CALLOC( int, nObjs );
+    if ( !pCopies )
+        return NULL;
+    for ( i = nObjs - 1; i > 0 && !Mini_AigNodeIsPi(pMini, i); --i )
+    {
+        if ( Mini_AigNodeIsAnd(pMini, i) )
+        {
+            if ( !pCopies[i] )
+            {
+                --nObjs;
+                continue;
+            }
+            pCopies[Mini_AigNodeFanin1(pMini, i) >> 1] = 1;
+        }
+        pCopies[Mini_AigNodeFanin0(pMini, i) >> 1] = 1;
+    }
+    // A 29-bit fanin distance equal to GIA_NONE is reserved for terminals.
+    if ( nObjs > GIA_NONE )
+    {
+        fprintf( stderr, "@blast -n: %d objects exceed the GIA limit of %d. Try @blast without -n.\n", nObjs, GIA_NONE );
+        ABC_FREE( pCopies );
+        return NULL;
+    }
+    pGia = Gia_ManStart( nObjs );
+    pGia->pName = Abc_UtilStrsav( "MiniAig" );
+    pGia->fGiaSimple = 1;
+    pCopies[0] = 0;
+    for ( i = 1; i < Mini_AigNodeNum(pMini); ++i )
+        if ( Mini_AigNodeIsPi(pMini, i) )
+            pCopies[i] = Gia_ManAppendCi( pGia );
+        else if ( Mini_AigNodeIsPo(pMini, i) )
+            Gia_ManAppendCo( pGia, Abc_Lit2LitL(pCopies, Mini_AigNodeFanin0(pMini, i)) );
+        else if ( pCopies[i] )
+            pCopies[i] = Gia_ManAppendAnd( pGia, Abc_Lit2LitL(pCopies, Mini_AigNodeFanin0(pMini, i)),
+                                                 Abc_Lit2LitL(pCopies, Mini_AigNodeFanin1(pMini, i)) );
+    ABC_FREE( pCopies );
+    assert( Gia_ManObjNum(pGia) == nObjs );
+    Gia_ManSetRegNum( pGia, Mini_AigRegNum(pMini) );
+    return pGia;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Blasts a module and imports the resulting MiniAIG into a GIA.]
 
 ***********************************************************************/
@@ -49,7 +103,7 @@ static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id
     if ( !pMini ) return NULL;
     Result.MiniAnds = Mini_AigAndNum(pMini);
     Start = Abc_Clock();
-    pGia = Gia_ManFromMiniAig(pMini, NULL, 0);
+    pGia = pOptions->simple_aig ? Sn_GiaFromSimpleMiniAig(pMini) : Gia_ManFromMiniAig(pMini, NULL, 0);
     Result.ImportTime = Abc_Clock() - Start;
     Mini_AigStop(pMini);
     if ( pResult ) *pResult = Result;

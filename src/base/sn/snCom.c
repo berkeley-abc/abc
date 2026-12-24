@@ -2429,9 +2429,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         fflush( stdout );
     Options.mode = SN_BLAST_SEQ;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfnvh")) != EOF )
     {
-        if ( strchr("cdbrpf", c) ) fOrdinaryOptions = 1;
+        if ( strchr("cdbrpfn", c) ) fOrdinaryOptions = 1;
         switch ( c )
         {
         case 's': Options.field_rom = !Options.field_rom; break;
@@ -2502,6 +2502,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'f':
             Options.opaque_sequential_gates = true;
             Options.opaque_multistate_gates = true;
+            break;
+        case 'n':
+            Options.simple_aig = !Options.simple_aig;
             break;
         case 'v':
             fVerbose ^= 1;
@@ -2621,9 +2624,9 @@ usage:
         Abc_Print( -2, "\t-h       : print the command usage\n" );
         return 1;
     }
-    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
+    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfnaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
     Abc_Print( -2, "\t         derives a flat AIG directly from the hierarchical SN design\n" );
-    Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfv]\n" );
+    Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfnv]\n" );
     Abc_Print( -2, "       positional CEC: @blast [-M module] [-V] [-B module]... [-I top/path]... [-A mem|mul]...\n" );
     Abc_Print( -2, "\t-V      : verification extraction, retaining raw state polarity; implied by -A/-B/-I\n" );
     Abc_Print( -2, "       @blast -a [-M module] [-t | -z] [-uNv] [-R pin=0,pin=1]\n" );
@@ -2648,6 +2651,7 @@ usage:
     Abc_Print( -2, "\t-r      : toggle ripple-carry adders [default = Brent-Kung; profile-driven for multipliers]\n" );
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
     Abc_Print( -2, "\t-f      : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
+    Abc_Print( -2, "\t-n      : toggle building an AIG without structural hashing or constant propagation [default = no]\n" );
     Abc_Print( -2, "\t-v      : print bit-blasting statistics; analysis modes also print per-bit identity/phase\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;

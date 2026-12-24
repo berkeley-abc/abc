@@ -2554,7 +2554,7 @@ static inline int* sn_blast2_candidate(sn_blast2_t* p, sn_blast_ctx_t* ctx, sn_o
         if (choice == 5) return sn_blast2_mul_radix4(p, a, wa, b, wb, width, sign);
         if (choice == 6) return sn_blast2_mul_radix4(p, b, wb, a, wa, width, sign);
         assert(choice == 4);
-        int* product = sn_blast_mul_booth(ctx->aig, a, sign, wa, b, sign, wb, width, false);
+        int* product = sn_blast_mul_booth(ctx, a, sign, wa, b, sign, wb, width, false);
         sn_blast2_import(p, product, width);
         return product;
     }
