@@ -1314,6 +1314,20 @@ struct ModuleImporter
                sn_module_is_blackbox(sn_design_get_module_const(module->design, sn_inst_module_id(module, inst)));
     }
 
+    bool is_instance_output(sn_obj_id_t object) const
+    {
+        while (sn_obj_type(module, object) == SN_SLICE)
+            object = sn_obj_fanin(module, object, 0);
+        sn_obj_id_t inst = sn_obj_type(module, object) == SN_FAN ? sn_fan_owner(module, object) : object;
+        return sn_obj_type(module, inst) == SN_INST;
+    }
+
+    bool is_tri_net(const ValueSymbol& symbol) const
+    {
+        const auto* net = symbol.as_if<NetSymbol>();
+        return net && net->netType.netKind == NetType::Tri;
+    }
+
     sn_obj_id_t resolve_net_driver(const ValueSymbol& symbol, sn_obj_id_t first, sn_obj_id_t second)
     {
         if (sn_obj_same_typed_value(module, first, second))
@@ -1344,7 +1358,8 @@ struct ModuleImporter
         };
         if (legacy && first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end() &&
             ((is_macro_output(first) && is_macro_output(second)) ||
-             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first))))
+             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first)) ||
+             (is_tri_net(symbol) && is_instance_output(first) && is_instance_output(second))))
         {
             // Analog or pad-like nets joined by opaque macros cannot be resolved logically.
             std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' with its first driver\n",
@@ -11662,6 +11677,12 @@ struct ModuleImporter
                     if (lib_cell != SN_LIB_NONE)
                         std::fprintf(stderr, "sn-slang: warning: approximating inout pin of pad '%s' as an output "
                                              "outside a parent inout port\n", name.c_str());
+                    inout_slot = SN_INVALID_ID;
+                }
+                else if (!touches_inout && legacy)
+                {
+                    std::fprintf(stderr, "sn-slang: warning: approximating inout pin of '%s' as an output outside a "
+                                         "parent inout port; the instance reads the pin as zero\n", name.c_str());
                     inout_slot = SN_INVALID_ID;
                 }
             }
