@@ -55,6 +55,28 @@ index b2b84e869..e7c40ed0a 100644
 +                  comment-cr unknown-escape-code missing-top warning-task unsized-concat finish-num
                    nonblocking-final constraint-missing missing-format dpi-spec enum-range udp-port-empty
                    lifetime-prototype net-inconsistent port-coercion empty-body reversed-range
+diff --git a/source/ast/expressions/ConversionExpression.cpp b/source/ast/expressions/ConversionExpression.cpp
+--- a/source/ast/expressions/ConversionExpression.cpp
++++ b/source/ast/expressions/ConversionExpression.cpp
+@@ -335,6 +335,16 @@
+
+         if (operand->kind == ExpressionKind::Streaming) {
+-            if (!Bitstream::isBitstreamCast(*type,
+-                                            operand->as<StreamingConcatenationExpression>())) {
++            const auto& stream = operand->as<StreamingConcatenationExpression>();
++            // Pack at the stream's own width, then widen the unsigned value as an integral cast.
++            if (comp.hasFlag(CompilationFlags::SnLegacy) && type->isIntegral() &&
++                stream.isFixedSize() && stream.getBitstreamWidth() &&
++                stream.getBitstreamWidth() < type->getBitWidth()) {
++                const auto& packed = comp.getType(bitwidth_t(stream.getBitstreamWidth()),
++                                                  IntegralFlags::FourState);
++                auto value = comp.emplace<ConversionExpression>(packed, ConversionKind::BitstreamCast,
++                                                               *operand, syntax.sourceRange());
++                return *result(*value);
++            }
++            if (!Bitstream::isBitstreamCast(*type, stream)) {
+                 auto& diag = context.addDiag(diag::BadStreamCast, syntax.apostrophe.location());
+                 diag << *type;
 diff --git a/source/ast/DefParamResolver.cpp b/source/ast/DefParamResolver.cpp
 index e057f6fea..a3a2bd75a 100644
 --- a/source/ast/DefParamResolver.cpp
