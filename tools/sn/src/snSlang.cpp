@@ -5630,6 +5630,105 @@ struct ModuleImporter
         std::unordered_map<const ValueSymbol*, std::unordered_set<int64_t>> fixed_words;
         std::unordered_set<const ValueSymbol*> keep_memory;
         std::unordered_map<SelectedValue, const ProceduralBlockSymbol*, SelectedValueHash> whole_writers;
+        // Track sparse banks separately so a partial access cannot change
+        // the existing rules for a bank with a writer for every word.
+        struct FieldWrites
+        {
+            std::unordered_set<const Symbol*> fields;
+            uint64_t bits = 0;
+        };
+        using ClockKey = std::pair<const ValueSymbol*, std::vector<int64_t>>;
+        struct SparseAccess
+        {
+            ClockKey first_clock;
+            bool split_clocks = false;
+            bool unsupported = false;
+            std::unordered_set<int64_t> reads;
+            std::unordered_map<int64_t, FieldWrites> members;
+        };
+        ClockKey clock;
+        std::unordered_map<const ValueSymbol*, SparseAccess> sparse;
+
+        /**Function*************************************************************
+
+          Synopsis    [Identifies a scalar clock by its signal and fixed element indices.]
+
+        ***********************************************************************/
+        ClockKey clock_key(const Expression& expression) const
+        {
+            if (expression.type->getBitWidth() != 1)
+                return {};
+            const Expression* signal = &expression;
+            std::vector<int64_t> indices;
+            while (const auto* element = signal->as_if<ElementSelectExpression>())
+            {
+                auto index = importer.constant_integer(element->selector());
+                signal = &element->value();
+                if (!index || *index < INT32_MIN || *index > INT32_MAX || !signal->type->hasFixedRange() ||
+                    !signal->type->getFixedRange().containsPoint(int32_t(*index)))
+                    return {};
+                indices.push_back(*index);
+            }
+            if (const auto* named = signal->as_if<NamedValueExpression>())
+                return {&named->symbol, std::move(indices)};
+            return {};
+        }
+
+        /**Function*************************************************************
+
+          Synopsis    [Records whole words and disjoint top-level struct fields.]
+
+        ***********************************************************************/
+        void record_sparse_write(const ValueSymbol* symbol, int64_t index,
+                                 const ElementSelectExpression& element, const Expression& lhs)
+        {
+            auto& access = sparse[symbol];
+            if (!clock.first)
+            {
+                access.unsupported = true;
+                return;
+            }
+            if (!access.first_clock.first)
+                access.first_clock = clock;
+            else if (access.first_clock != clock)
+                access.split_clocks = true;
+            if (&lhs == &element)
+                return;
+            const auto* member = lhs.as_if<MemberAccessExpression>();
+            if (!member || &member->value() != &element || !element.type->isStruct() ||
+                member->member.kind != SymbolKind::Field)
+            {
+                access.unsupported = true;
+                return;
+            }
+            auto& word = access.members[index];
+            if (!word.fields.insert(&member->member).second)
+                access.unsupported = true;
+            word.bits += width(*member->type);
+        }
+
+        /**Function*************************************************************
+
+          Synopsis    [Checks that no read can see unwritten state in a split-clock bank.]
+
+        ***********************************************************************/
+        bool split_sparse(const ValueSymbol* symbol, const Type& element) const
+        {
+            auto it = sparse.find(symbol);
+            if (it == sparse.end() || importer.preserve_state)
+                return false;
+            const auto& access = it->second;
+            if (access.unsupported || !access.split_clocks || access.reads.empty())
+                return false;
+            for (const auto& [index, word] : access.members)
+                if (word.bits != width(element) || whole_writers.contains(SelectedValue{symbol, index}))
+                    return false;
+            for (int64_t index : access.reads)
+                if (!access.members.contains(index) && !whole_writers.contains(SelectedValue{symbol, index}))
+                    return false;
+            return true;
+        }
+
         // Keep initial images and explicit RAM declarations on the memory path.
         struct InitialReferences : ASTVisitor<InitialReferences, VisitFlags::Statements | VisitFlags::Expressions>
         {
@@ -5682,6 +5781,14 @@ struct ModuleImporter
         {
             if (!ValueExpressionBase::isKind(expression.value().kind))
                 expression.value().visit(*this);
+            else if (const auto* symbol = &expression.value().as<ValueExpressionBase>().symbol;
+                     candidates.contains(symbol))
+            {
+                if (auto index = importer.constant_integer(expression.selector()))
+                    sparse[symbol].reads.insert(*index);
+                else
+                    sparse[symbol].unsupported = true;
+            }
             expression.selector().visit(*this);
         }
 
@@ -5726,7 +5833,12 @@ struct ModuleImporter
                             {
                                 if (*index >= INT32_MIN && *index <= INT32_MAX &&
                                     symbol->getType().getFixedRange().containsPoint(int32_t(*index)))
+                                {
                                     fixed_words[symbol].insert(*index);
+                                    record_sparse_write(symbol, *index, *element, assignment->left());
+                                }
+                                else
+                                    sparse[symbol].unsupported = true;
                                 // Independent whole-word writers must remain
                                 // visible to the memory collision checker.
                                 if (element == &assignment->left())
@@ -5761,16 +5873,22 @@ struct ModuleImporter
                 return;
             }
             const auto* saved = writer;
+            ClockKey saved_clock = std::move(clock);
             writer = nullptr;
+            clock = {};
             if (const TimedStatement* timed = timed_body(procedural))
             {
                 std::vector<const SignalEventControl*> events;
                 if (collect_event_controls(timed->timing, events) && events.size() == 1 &&
                     (events[0]->edge == EdgeKind::PosEdge || events[0]->edge == EdgeKind::NegEdge))
+                {
                     writer = &procedural;
+                    clock = clock_key(events[0]->expr);
+                }
             }
             procedural.getBody().visit(*this);
             writer = saved;
+            clock = std::move(saved_clock);
         }
     };
 
@@ -6055,10 +6173,11 @@ struct ModuleImporter
             const Type* element_type = array_type.getArrayElementType();
             ConstantRange range = array_type.getFixedRange();
             // Give fixed banks independent register drivers for their fields.
-            // Keep sparse memories so unwritten words retain their initial state.
+            // Preserve unwritten state unless no read can observe it.
             auto fixed = eligibility.fixed_words.find(symbol);
             if (element_type && !element_type->isUnpackedArray() && !memory_hints.contains(symbol) &&
-                fixed != eligibility.fixed_words.end() && fixed->second.size() == range.width() &&
+                fixed != eligibility.fixed_words.end() &&
+                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type)) &&
                 !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
