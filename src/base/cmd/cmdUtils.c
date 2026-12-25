@@ -36,6 +36,24 @@ static int CmdCommandPrintCompare( Abc_Command ** ppC1, Abc_Command ** ppC2 );
 ///                     FUNCTION DEFINITIONS                         ///
 ////////////////////////////////////////////////////////////////////////
 
+// Log the command name without arguments. Flush the start record so that
+// a partial transcript identifies a command still running or interrupted.
+static int CmdTimeBegin( Abc_Frame_t * pAbc, const char * pName )
+{
+    char * pValue = Cmd_FlagReadByName( pAbc, "cmdtime" );
+    if ( !pValue || (*pValue && strcmp(pValue, "1")) )
+        return 0;
+    fprintf( pAbc->Out, "[cmdtime] begin %s\n", pName );
+    fflush( pAbc->Out );
+    return 1;
+}
+static void CmdTimeEnd( Abc_Frame_t * pAbc, const char * pName, double Elapsed, double Self, int Status )
+{
+    fprintf( pAbc->Out, "[cmdtime] end %s elapsed=%.6f self=%.6f status=%d\n",
+             pName, Elapsed, Self, Status );
+    fflush( pAbc->Out );
+}
+
 /**Function*************************************************************
 
   Synopsis    []
@@ -52,6 +70,8 @@ int cmdCheckShellEscape( Abc_Frame_t * pAbc, int argc, char ** argv)
     int RetValue;
     if (argv[0][0] == '!') 
     {
+        int fTrace = CmdTimeBegin( pAbc, "!" );
+        double Start = fTrace ? Extra_CpuTimeDouble() : 0;
 #if defined(__wasm)
         RetValue = -1;
 #else
@@ -74,6 +94,12 @@ int cmdCheckShellEscape( Abc_Frame_t * pAbc, int argc, char ** argv)
         // `!ls "file name"` will be sent to the system as
         // `ls file name` which is a BUG
 #endif
+        if ( fTrace )
+        {
+            double Elapsed = Extra_CpuTimeDouble() - Start;
+            pAbc->TimeCommand += Elapsed;
+            CmdTimeEnd( pAbc, "!", Elapsed, Elapsed, RetValue );
+        }
         return 1;
     }
     else
@@ -103,8 +129,8 @@ int CmdCommandDispatch( Abc_Frame_t * pAbc, int * pargc, char *** pargv )
     int (*pFunc) ( Abc_Frame_t *, int, char ** );
     Abc_Command * pCommand;
     char * value;
-    int fError;
-    double clk, Accounted, Elapsed, Nested;
+    int fError, fTrace;
+    double clk, Accounted, Elapsed, Nested, Self;
 
     if ( argc == 0 )
         return 0;
@@ -137,6 +163,8 @@ int CmdCommandDispatch( Abc_Frame_t * pAbc, int * pargc, char *** pargv )
         }
     }
 
+    fTrace = CmdTimeBegin( pAbc, pCommand->sName );
+    clk = fTrace ? Extra_CpuTimeDouble() : 0;
     // get the backup network if the command is going to change the network
     if ( pCommand->fChange ) 
     {
@@ -152,15 +180,17 @@ int CmdCommandDispatch( Abc_Frame_t * pAbc, int * pargc, char *** pargv )
 
     // execute the command
     Accounted = pAbc->TimeTotal + pAbc->TimeCommand;
-    clk = Extra_CpuTimeDouble();
+    if ( !fTrace ) clk = Extra_CpuTimeDouble();
     pFunc = (int (*)(Abc_Frame_t *, int, char **))pCommand->pFunc;
     fError = (*pFunc)( pAbc, argc, argv );
     // Commands such as "source" dispatch timed commands themselves.
     // "time" may transfer part of this interval to TimeTotal.
     Elapsed = Extra_CpuTimeDouble() - clk;
     Nested = pAbc->TimeTotal + pAbc->TimeCommand - Accounted;
-    if ( Elapsed > Nested )
-        pAbc->TimeCommand += Elapsed - Nested;
+    Self = Elapsed > Nested ? Elapsed - Nested : 0.0;
+    pAbc->TimeCommand += Self;
+    if ( fTrace )
+        CmdTimeEnd( pAbc, pCommand->sName, Elapsed, Self, fError );
 
     // automatic execution of arbitrary command after each command 
     // usually this is a passive command ... 

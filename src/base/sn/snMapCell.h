@@ -39,6 +39,12 @@ typedef struct sn_map_cell_stats_t
     sn_module_id_t failed_module;
 } sn_map_cell_stats_t;
 
+typedef struct sn_map_cell_profile_t
+{
+    abctime blast, fold, rebuild, slowest;
+    sn_module_id_t slowest_module;
+} sn_map_cell_profile_t;
+
 static inline void sn_map_cell_port_name(char* name, size_t size, bool output, size_t index)
 {
     snprintf(name, size, "sn_partition_%c%zu", output ? 'o' : 'i', index);
@@ -151,15 +157,16 @@ cleanup:
 // refuse instead of silently leaving an unmapped partition. The caller must
 // supply a private design copy and install it only after this function succeeds.
 // Mapping is deliberately serial/in-process; no BLIF or worker protocol here.
-static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_id_t root,
+static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_module_id_t root,
     Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
-    sn_map_cell_stats_t* stats, const char** reason)
+    sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile)
 {
     size_t count = design->modules.size;
     uint8_t* reachable = (uint8_t*)calloc(count, 1);
     sn_vec_t pending;
     bool success = false;
     memset(stats, 0, sizeof(*stats));
+    if (profile) memset(profile, 0, sizeof(*profile));
     stats->failed_module = SN_INVALID_ID;
     *reason = "invalid library or allocation failure";
     sn_vec_init(&pending);
@@ -186,6 +193,7 @@ static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_i
         if (!reachable[id]) continue;
         const sn_module_t* module = sn_design_get_module_const(design, id);
         if (sn_module_is_technology_primitive(module)) { ++stats->primitive_modules; continue; }
+        abctime start = profile ? Abc_ClockHr() : 0;
         stats->failed_module = id;
         sn_name_id_t original_name = module->name;
         sn_blast_options_t options = sn_blast_default_options();
@@ -195,6 +203,8 @@ static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_i
         sn_blast_boundary_t boundary;
         sn_blast_boundary_init(&boundary);
         Mini_Aig_t* aig = sn_design_blast_hier_boundary_options(design, id, options, NULL, &boundary);
+        abctime blasted = profile ? Abc_ClockHr() : 0;
+        if (profile) profile->blast += blasted - start;
         bool memory = false;
         for (size_t i = 0; i < boundary.cis.size; ++i)
             memory |= sn_vec_at(sn_blast_boundary_bit_t, &boundary.cis, i).kind == SN_BLAST_BOUNDARY_MEMORY_OUTPUT;
@@ -224,7 +234,9 @@ static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_i
         }
         stats->constant_loop_bits += folded;
         stats->mapping_ands += (uint64_t)Mini_AigAndNum(aig);
+        if (profile) profile->fold += Abc_ClockHr() - blasted;
         Abc_Ntk_t* network = map(context, id, sn_name_get(&design->names, original_name), aig);
+        abctime mapped = profile ? Abc_ClockHr() : 0;
         Mini_AigStop(aig);
         bool ports = network && (size_t)Abc_NtkCiNum(network) == boundary.cis.size &&
                      (size_t)Abc_NtkCoNum(network) == boundary.cos.size;
@@ -260,6 +272,16 @@ static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_i
         if (replacement == SN_INVALID_ID) goto cleanup;
         stats->output_cells += sn_design_get_module_const(design, replacement)->type_objects[SN_GATE].size;
         sn_design_replace_appended_module(design, id, original_name, replacement);
+        if (profile)
+        {
+            abctime end = Abc_ClockHr();
+            profile->rebuild += end - mapped;
+            if (!stats->mapped_modules || end - start > profile->slowest)
+            {
+                profile->slowest = end - start;
+                profile->slowest_module = id;
+            }
+        }
         ++stats->mapped_modules;
     }
     stats->failed_module = SN_INVALID_ID;
@@ -269,6 +291,13 @@ cleanup:
     sn_vec_destroy(&pending);
     free(reachable);
     return success;
+}
+
+static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_id_t root,
+    Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
+    sn_map_cell_stats_t* stats, const char** reason)
+{
+    return sn_design_map_cell_hierarchy_profile(design, root, mio, map, context, stats, reason, NULL);
 }
 
 ABC_NAMESPACE_HEADER_END

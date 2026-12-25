@@ -22,6 +22,10 @@
 #define SN_BLAST2_H
 
 #include "snBlast.h"
+// Standalone MiniAIG callers do not need GIA headers or an ABC library.
+#ifdef SN_BLAST2_USE_GIA
+#include "aig/gia/gia.h"
+#endif
 
 ABC_NAMESPACE_HEADER_START
 
@@ -47,7 +51,11 @@ enum { SN_BLAST2_ALIAS_BITS = 16, SN_BLAST2_VISITS = 384, SN_BLAST2_PLAN_WIDTH =
 typedef struct sn_blast2_t
 {
     Mini_Aig_t* aig;
-    sn_vec_t nodes;         // sn_blast2_node_t indexed by MiniAIG variable
+    struct Gia_Man_t_* gia;
+    int power_first;        // local IDs during repeated squaring, zero otherwise
+    bool* failed;
+    int first_and;
+    sn_vec_t nodes;         // sn_blast2_node_t indexed by variable, excluding COs
     sn_vec_t buckets;       // heads of AND chains, zero = empty
     sn_vec_t map;           // scratch for hashing, marking and compacting one trial
     sn_vec_t targets;       // first pass: literals, second pass: required levels
@@ -65,6 +73,33 @@ typedef struct sn_blast2_t
     bool measure;
     sn_blast2_stats_t stats;
 } sn_blast2_t;
+
+static inline int sn_blast2_fanin(const sn_blast2_t* p, int id, int k)
+{
+    // During compaction the old ANDs are still readable past the rewound cursor.
+#ifdef SN_BLAST2_USE_GIA
+    if (p->gia)
+    {
+        assert(id >= 0 && id < p->gia->nObjsAlloc);
+        return Gia_ObjFaninLit(p->gia->pObjs + id, id, k);
+    }
+#endif
+    return p->aig->pArray[2 * id + k];
+}
+
+static inline int sn_blast2_append_and(sn_blast2_t* p, int a, int b)
+{
+#ifdef SN_BLAST2_USE_GIA
+    if (p->gia)
+        return Gia_ManObjNum(p->gia) < GIA_NONE ? Gia_ManAppendAnd(p->gia, a, b) : -1;
+#endif
+    return Mini_AigAnd(p->aig, a, b);
+}
+
+static inline bool sn_blast2_is_and(const sn_blast2_t* p, int id)
+{
+    return id >= p->first_and && (size_t)id < p->nodes.size;
+}
 
 /**Function*************************************************************
 
@@ -90,12 +125,12 @@ static inline int* sn_blast2_bin(const sn_blast2_t* p, int a, int b)
 
 /**Function*************************************************************
 
-  Synopsis    [Adds a MiniAIG AND to the structural hash table.]
+  Synopsis    [Adds an AND to the structural hash table.]
 
 ***********************************************************************/
 static inline void sn_blast2_link(sn_blast2_t* p, int id)
 {
-    int* bin = sn_blast2_bin(p, Mini_AigNodeFanin0(p->aig, id), Mini_AigNodeFanin1(p->aig, id));
+    int* bin = sn_blast2_bin(p, sn_blast2_fanin(p, id, 0), sn_blast2_fanin(p, id, 1));
     sn_vec_at(sn_blast2_node_t, &p->nodes, id).next = *bin;
     *bin = id;
 }
@@ -108,17 +143,31 @@ static inline void sn_blast2_link(sn_blast2_t* p, int id)
                controls). An internal module port is just an alias of its parent's literal.]
 
 ***********************************************************************/
-static inline void sn_blast2_sync(sn_blast2_t* p, Mini_Aig_t* aig)
+static inline void sn_blast2_sync(sn_blast2_t* p, Mini_Aig_t* aig, const sn_blast_target_t* target)
 {
-    p->aig = aig;
+    if (!p->nodes.size)
+    {
+        p->aig = aig;
+#ifdef SN_BLAST2_USE_GIA
+        p->gia = target ? (Gia_Man_t*)target->data : NULL;
+        p->first_and = 1 + (p->gia ? Gia_ManCiNum(p->gia) : Mini_AigPiNum(aig));
+#else
+        (void)target;
+        p->first_and = 1 + Mini_AigPiNum(aig);
+#endif
+        sn_vec_resize(sn_blast2_node_t, &p->nodes, p->first_and);
+    }
+    // The direct builder routes driver logic through the same hash as trials.
+    if (p->gia) return;
     int end = Mini_AigNodeNum(aig);
     int first = (int)p->nodes.size;
     if (first == end) return;
+    while (end > first && Mini_AigNodeIsPo(aig, end - 1)) --end;
     sn_vec_resize(sn_blast2_node_t, &p->nodes, end);
     for (int i = first; i < end; ++i)
     {
-        if (!Mini_AigNodeIsAnd(aig, i)) continue;
-        int x = Mini_AigNodeFanin0(aig, i), y = Mini_AigNodeFanin1(aig, i);
+        assert(Mini_AigNodeIsAnd(aig, i));
+        int x = sn_blast2_fanin(p, i, 0), y = sn_blast2_fanin(p, i, 1);
         sn_vec_at(sn_blast2_node_t, &p->nodes, i).level =
             1 + sn_blast_mul_max(sn_blast2_level(p, x), sn_blast2_level(p, y));
         sn_blast2_link(p, i);
@@ -127,7 +176,7 @@ static inline void sn_blast2_sync(sn_blast2_t* p, Mini_Aig_t* aig)
 
 /**Function*************************************************************
 
-  Synopsis    [Looks up an AND without modifying the MiniAIG.]
+  Synopsis    [Looks up an AND without modifying the graph.]
 
   Description [Look up an ordered pair. The implication check may reuse an existing
                AND but must never create one while walking an input cone.]
@@ -136,7 +185,7 @@ static inline void sn_blast2_sync(sn_blast2_t* p, Mini_Aig_t* aig)
 static inline int sn_blast2_find(const sn_blast2_t* p, int a, int b)
 {
     for (int i = *sn_blast2_bin(p, a, b); i; i = sn_vec_at(sn_blast2_node_t, &p->nodes, i).next)
-        if (Mini_AigNodeFanin0(p->aig, i) == a && Mini_AigNodeFanin1(p->aig, i) == b)
+        if (sn_blast2_fanin(p, i, 0) == a && sn_blast2_fanin(p, i, 1) == b)
             return 2 * i;
     return 0;
 }
@@ -148,23 +197,26 @@ static inline int sn_blast2_find(const sn_blast2_t* p, int a, int b)
 ***********************************************************************/
 static inline int sn_blast2_and(sn_blast2_t* p, int a, int b)
 {
-    if (a < 2) return a ? b : 0;
-    if (b < 2) return b ? a : 0;
-    if (a == b) return a;
-    if (a == (b ^ 1)) return 0;
+    int trivial = sn_blast_and_trivial(a, b);
+    if (trivial >= 0) return trivial;
     if (a > b) { int tmp = a; a = b; b = tmp; }
-    if (p->nodes.size > 2 * p->buckets.size)
+    if (p->nodes.size > p->buckets.size)
     {
         p->buckets.size = 0;
         sn_vec_resize(int, &p->buckets, p->nodes.cap);
-        for (int i = 1; i < (int)p->nodes.size; ++i)
-            if (Mini_AigNodeIsAnd(p->aig, i))
-                sn_blast2_link(p, i);
+        for (int i = p->first_and; i < (int)p->nodes.size; ++i)
+            sn_blast2_link(p, i);
     }
     int result = sn_blast2_find(p, a, b);
     if (result) return result;
     int* bin = sn_blast2_bin(p, a, b);
-    result = Mini_AigAnd(p->aig, a, b);
+    result = sn_blast2_append_and(p, a, b);
+    if (result < 0)
+    {
+        *p->failed = true;
+        return 0;
+    }
+    assert((size_t)(result >> 1) == p->nodes.size);
     sn_blast2_node_t* entry = sn_vec_push(sn_blast2_node_t, &p->nodes);
     entry->level = 1 + sn_blast_mul_max(sn_blast2_level(p, a), sn_blast2_level(p, b));
     entry->next = *bin;
@@ -228,11 +280,21 @@ static inline void sn_blast2_rewind(sn_blast2_t* p, int first)
 {
     for (int i = (int)p->nodes.size - 1; i >= first; --i)
     {
-        int* bin = sn_blast2_bin(p, Mini_AigNodeFanin0(p->aig, i), Mini_AigNodeFanin1(p->aig, i));
+        int* bin = sn_blast2_bin(p, sn_blast2_fanin(p, i, 0), sn_blast2_fanin(p, i, 1));
         assert(*bin == i);
         *bin = sn_vec_at(sn_blast2_node_t, &p->nodes, i).next;
     }
     p->nodes.size = first;
+#ifdef SN_BLAST2_USE_GIA
+    if (p->gia)
+    {
+        // Only an AND suffix is speculative. No GIA hash or fanout table is active.
+        assert(!Vec_IntSize(&p->gia->vHTable) && !Gia_ManCoNum(p->gia) && !p->gia->pFanData);
+        assert(first >= p->first_and && first <= Gia_ManObjNum(p->gia));
+        p->gia->nObjs = first;
+        return;
+    }
+#endif
     p->aig->nSize = 2 * first;
 }
 
@@ -253,7 +315,36 @@ static inline int sn_blast2_import_and(void* context, int a, int b)
 ***********************************************************************/
 static inline void sn_blast2_import(sn_blast2_t* p, int* out, uint32_t width)
 {
-    sn_blast_import(p->aig, (int)p->nodes.size, out, width, &p->map, sn_blast2_import_and, p);
+    if (!p->gia)
+        sn_blast_import(p->aig, (int)p->nodes.size, out, width, &p->map, sn_blast2_import_and, p);
+}
+
+// Reference candidates and shared driver logic use the same reversible hash.
+static inline int sn_blast2_hash_and(sn_blast_ctx_t* ctx, int a, int b)
+{
+    sn_blast2_t* p = (sn_blast2_t*)ctx->options.lower_context;
+    if (!p->nodes.size)
+    {
+        p->failed = ctx->failed;
+        sn_blast2_sync(p, NULL, ctx->hash->target);
+    }
+    if (p->power_first)
+    {
+        // Preserve identities across consecutive products even when the global
+        // hash folds their bits. Only a literal map is needed, no raw ANDs.
+        int first = p->power_first;
+        if (p->map.size > (size_t)(INT_MAX / 2 - first))
+        {
+            fprintf(stderr, "@blast2: power exceeds the local literal limit.\n");
+            return -1;
+        }
+        const int* map = sn_vec_data(int, &p->map);
+        int lit = sn_blast2_and(p, sn_blast_remap(map, first, a), sn_blast_remap(map, first, b));
+        int id = first + (int)p->map.size;
+        *sn_vec_push(int, &p->map) = lit;
+        return 2 * id;
+    }
+    return sn_blast2_and(p, a, b);
 }
 
 /**Function*************************************************************
@@ -279,19 +370,21 @@ static inline int sn_blast2_live(sn_blast2_t* p, int first, int* out, uint32_t w
         if (map[i - first])
         {
             count++;
-            int a = Mini_AigNodeFanin0(p->aig, i) >> 1;
-            int b = Mini_AigNodeFanin1(p->aig, i) >> 1;
+            int a = sn_blast2_fanin(p, i, 0) >> 1;
+            int b = sn_blast2_fanin(p, i, 1) >> 1;
             if (a >= first) map[a - first] = 1;
             if (b >= first) map[b - first] = 1;
         }
     if (commit && count < end - first)
     {
+        // Keep the live prefix in the graph and hash without replaying it.
+        while (map[0]) { ++map; ++first; }
         sn_blast2_rewind(p, first);
         for (int i = first; i < end; ++i)
             if (map[i - first])
             {
-                int a = sn_blast_remap(map, first, p->aig->pArray[2 * i]);
-                int b = sn_blast_remap(map, first, p->aig->pArray[2 * i + 1]);
+                int a = sn_blast_remap(map, first, sn_blast2_fanin(p, i, 0));
+                int b = sn_blast_remap(map, first, sn_blast2_fanin(p, i, 1));
                 map[i - first] = sn_blast2_and(p, a, b);
             }
         for (uint32_t i = 0; i < width; ++i)
@@ -353,24 +446,32 @@ static inline void sn_blast2_shared_factors(sn_blast2_t* p)
                identity with the actual second-pass literals before using it.]
 
 ***********************************************************************/
-static inline void sn_blast2_mux_uses(sn_blast2_t* p, Mini_Aig_t* aig)
+static inline void sn_blast2_mux_uses(sn_blast2_t* p, int outputs)
 {
     if (!p->mux_inputs.size) return;
     sn_blast2_node_t* nodes = sn_vec_data(sn_blast2_node_t, &p->nodes);
     for (size_t i = 0; i < p->nodes.size; ++i) nodes[i].next = 0;
-    int i;
-    Mini_AigForEachAnd(aig, i)
+    int end = (int)p->nodes.size;
+    for (int i = p->first_and; i < end; ++i)
     {
-        ++nodes[Mini_AigNodeFanin0(aig, i) >> 1].next;
-        ++nodes[Mini_AigNodeFanin1(aig, i) >> 1].next;
+        ++nodes[sn_blast2_fanin(p, i, 0) >> 1].next;
+        ++nodes[sn_blast2_fanin(p, i, 1) >> 1].next;
     }
-    Mini_AigForEachPo(aig, i)
-        ++nodes[Mini_AigNodeFanin0(aig, i) >> 1].next;
+    for (int i = end; i < end + outputs; ++i)
+        ++nodes[sn_blast2_fanin(p, i, 0) >> 1].next;
     for (size_t j = 0; j < p->mux_inputs.size; ++j)
     {
         int* bit = &sn_vec_at(int, &p->mux_inputs, j);
         *bit = nodes[*bit >> 1].next == 1;
     }
+}
+
+static inline int sn_blast2_depth(const sn_blast2_t* p, int outputs)
+{
+    int depth = 0, end = (int)p->nodes.size;
+    for (int i = end; i < end + outputs; ++i)
+        depth = sn_blast_mul_max(depth, sn_blast2_level(p, sn_blast2_fanin(p, i, 0)));
+    return depth;
 }
 
 /**Function*************************************************************
@@ -384,28 +485,24 @@ static inline void sn_blast2_mux_uses(sn_blast2_t* p, Mini_Aig_t* aig)
                Both passes visit operators in the same occurrence-specific postorder.]
 
 ***********************************************************************/
-static inline void sn_blast2_required(sn_blast2_t* p, Mini_Aig_t* aig)
+static inline void sn_blast2_required(sn_blast2_t* p, int outputs)
 {
-    sn_blast2_sync(p, aig);
-    int depth = 0;
-    int i;
-    Mini_AigForEachPo(aig, i)
-        depth = sn_blast_mul_max(depth, sn_blast2_level(p, Mini_AigNodeFanin0(aig, i)));
-    p->stats.reference_depth = depth;
+    int end = (int)p->nodes.size;
+    p->stats.reference_depth = sn_blast2_depth(p, outputs);
     sn_blast2_shared_factors(p);
-    sn_blast2_mux_uses(p, aig);
+    sn_blast2_mux_uses(p, outputs);
     // Reuse the hash links after the last lookup in this pass.
     sn_blast2_node_t* nodes = sn_vec_data(sn_blast2_node_t, &p->nodes);
-    for (i = 0; i < Mini_AigNodeNum(aig); ++i) nodes[i].next = -1;
-    Mini_AigForEachPo(aig, i)
-        nodes[Mini_AigNodeFanin0(aig, i) >> 1].next = depth;
-    for (i = Mini_AigNodeNum(aig) - 1; i > 0; --i)
-        if (nodes[i].next >= 0 && Mini_AigNodeIsAnd(aig, i))
+    for (int i = 0; i < end; ++i) nodes[i].next = -1;
+    for (int i = end; i < end + outputs; ++i)
+        nodes[sn_blast2_fanin(p, i, 0) >> 1].next = p->stats.reference_depth;
+    for (int i = end - 1; i >= p->first_and; --i)
+        if (nodes[i].next >= 0)
         {
             int required = nodes[i].next - 1;
             for (int k = 0; k < 2; ++k)
             {
-                int id = aig->pArray[2 * i + k] >> 1;
+                int id = sn_blast2_fanin(p, i, k) >> 1;
                 if (nodes[id].next < 0 || nodes[id].next > required)
                     nodes[id].next = required;
             }
@@ -1439,16 +1536,16 @@ static inline int sn_blast2_cofactor(sn_blast2_t* p, const int* values, const in
   Synopsis    [Tests two AND nodes for a common input.]
 
   Description [Find a common input of two ANDs. Read the literals into local arrays
-               before recursing, since adding nodes may move the MiniAIG storage.]
+               before recursing, since adding nodes may move graph storage.]
 
 ***********************************************************************/
 static inline bool sn_blast2_common(const sn_blast2_t* p, int a, int b)
 {
-    if (((a ^ b) & 1) || !Mini_AigNodeIsAnd(p->aig, a >> 1) || !Mini_AigNodeIsAnd(p->aig, b >> 1))
+    if (((a ^ b) & 1) || !sn_blast2_is_and(p, a >> 1) || !sn_blast2_is_and(p, b >> 1))
         return false;
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 2; ++j)
-            if (p->aig->pArray[(a & ~1) + i] == p->aig->pArray[(b & ~1) + j])
+            if (sn_blast2_fanin(p, a >> 1, i) == sn_blast2_fanin(p, b >> 1, j))
                 return true;
     return false;
 }
@@ -1466,10 +1563,10 @@ static inline bool sn_blast2_common(const sn_blast2_t* p, int a, int b)
 static inline int sn_blast2_factor_mux(sn_blast2_t* p, int c, int a, int b, unsigned depth)
 {
     if (!depth || !sn_blast2_level(p, c) || a < 2 || b < 2 || (a >> 1) == (b >> 1) ||
-        ((a ^ b) & 1) || !Mini_AigNodeIsAnd(p->aig, a >> 1) || !Mini_AigNodeIsAnd(p->aig, b >> 1))
+        ((a ^ b) & 1) || !sn_blast2_is_and(p, a >> 1) || !sn_blast2_is_and(p, b >> 1))
         return sn_blast2_mux(p, c, a, b);
-    int x[2] = {Mini_AigNodeFanin0(p->aig, a >> 1), Mini_AigNodeFanin1(p->aig, a >> 1)};
-    int y[2] = {Mini_AigNodeFanin0(p->aig, b >> 1), Mini_AigNodeFanin1(p->aig, b >> 1)};
+    int x[2] = {sn_blast2_fanin(p, a >> 1, 0), sn_blast2_fanin(p, a >> 1, 1)};
+    int y[2] = {sn_blast2_fanin(p, b >> 1, 0), sn_blast2_fanin(p, b >> 1, 1)};
     bool old = (a >> 1) < p->first_trial_node && (b >> 1) < p->first_trial_node;
     for (unsigned pass = 0; pass < (depth > 1 ? 2u : 1u); ++pass)
         for (int i = 0; i < 2; ++i)
@@ -1930,9 +2027,9 @@ static inline void sn_blast2_facts(const sn_blast2_t* p, int select, sn_blast2_f
     for (unsigned i = 0; i < facts->size && facts->size + 2 <= sizeof(facts->lits) / sizeof(int); ++i)
     {
         int lit = facts->lits[i];
-        if ((lit & 1) || !Mini_AigNodeIsAnd(p->aig, lit >> 1)) continue;
-        facts->lits[facts->size++] = Mini_AigNodeFanin0(p->aig, lit >> 1);
-        facts->lits[facts->size++] = Mini_AigNodeFanin1(p->aig, lit >> 1);
+        if ((lit & 1) || !sn_blast2_is_and(p, lit >> 1)) continue;
+        facts->lits[facts->size++] = sn_blast2_fanin(p, lit >> 1, 0);
+        facts->lits[facts->size++] = sn_blast2_fanin(p, lit >> 1, 1);
     }
     // The mask is only a prefilter. Check the full literal on a hit.
     for (unsigned i = 0; i < facts->size; ++i)
@@ -1959,9 +2056,9 @@ static inline int sn_blast2_under_var(const sn_blast2_t* p, const sn_blast2_fact
     if (facts->mask[(v >> 6) & 3] & (UINT64_C(1) << (v & 63)))
         for (unsigned i = 0; i < facts->size; ++i)
             if (v == (facts->lits[i] >> 1)) return 2 * v == facts->lits[i];
-    if (!Mini_AigNodeIsAnd(p->aig, v)) return 2 * v;
+    if (!sn_blast2_is_and(p, v)) return 2 * v;
     --*budget;
-    int a = Mini_AigNodeFanin0(p->aig, v), b = Mini_AigNodeFanin1(p->aig, v);
+    int a = sn_blast2_fanin(p, v, 0), b = sn_blast2_fanin(p, v, 1);
     int x = sn_blast2_under(p, facts, a, budget);
     if (!x) return 0;
     int y = sn_blast2_under(p, facts, b, budget);
@@ -2051,18 +2148,18 @@ static inline int sn_blast2_select(sn_blast2_t* p, int c, int a, int b, uint32_t
 ***********************************************************************/
 static inline int sn_blast2_read_mux(const sn_blast2_t* p, int lit, int* a, int* b)
 {
-    if (lit < 2 || !Mini_AigNodeIsAnd(p->aig, lit >> 1)) return 0;
-    int x = Mini_AigNodeFanin0(p->aig, lit >> 1), y = Mini_AigNodeFanin1(p->aig, lit >> 1);
-    if (!(x & y & 1) || !Mini_AigNodeIsAnd(p->aig, x >> 1) || !Mini_AigNodeIsAnd(p->aig, y >> 1))
+    if (lit < 2 || !sn_blast2_is_and(p, lit >> 1)) return 0;
+    int x = sn_blast2_fanin(p, lit >> 1, 0), y = sn_blast2_fanin(p, lit >> 1, 1);
+    if (!(x & y & 1) || !sn_blast2_is_and(p, x >> 1) || !sn_blast2_is_and(p, y >> 1))
         return 0;
     int phase = (lit ^ 1) & 1;
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 2; ++j)
         {
-            int s = p->aig->pArray[(x & ~1) + i];
-            if (s < 2 || (s ^ 1) != p->aig->pArray[(y & ~1) + j]) continue;
-            *a = p->aig->pArray[(x & ~1) + 1 - i] ^ phase;
-            *b = p->aig->pArray[(y & ~1) + 1 - j] ^ phase;
+            int s = sn_blast2_fanin(p, x >> 1, i);
+            if (s < 2 || (s ^ 1) != sn_blast2_fanin(p, y >> 1, j)) continue;
+            *a = sn_blast2_fanin(p, x >> 1, 1 - i) ^ phase;
+            *b = sn_blast2_fanin(p, y >> 1, 1 - j) ^ phase;
             return s;
         }
     return 0;
@@ -2332,8 +2429,8 @@ static inline bool sn_blast2_add_pair(sn_blast2_t* p, int* x, const int* y)
 {
     if (x[1] && y[1]) return false;
     int lo = y[1] ? y[0] : x[0], hi = y[1] ? y[1] : x[1];
-    if (hi < 2 || (hi & 1) || !Mini_AigNodeIsAnd(p->aig, hi >> 1)) return false;
-    int a = Mini_AigNodeFanin0(p->aig, hi >> 1), b = Mini_AigNodeFanin1(p->aig, hi >> 1);
+    if (hi < 2 || (hi & 1) || !sn_blast2_is_and(p, hi >> 1)) return false;
+    int a = sn_blast2_fanin(p, hi >> 1, 0), b = sn_blast2_fanin(p, hi >> 1, 1);
     if (sn_blast2_xor(p, a, b) != lo) return false;
     sn_blast2_full_adder(p, a, b, y[1] ? x[0] : y[0], &x[1], &x[0]);
     return true;
@@ -2357,9 +2454,9 @@ static inline int sn_blast2_late_and(sn_blast2_t* p, int a, int b)
         return sn_blast2_and(p, a, b);
     int side[10] = {b}, phase[10] = {0};
     unsigned count = 1;
-    while (count < 10 && Mini_AigNodeIsAnd(p->aig, a >> 1))
+    while (count < 10 && sn_blast2_is_and(p, a >> 1))
     {
-        int x = Mini_AigNodeFanin0(p->aig, a >> 1), y = Mini_AigNodeFanin1(p->aig, a >> 1);
+        int x = sn_blast2_fanin(p, a >> 1, 0), y = sn_blast2_fanin(p, a >> 1, 1);
         if (sn_blast2_level(p, x) < sn_blast2_level(p, y)) { int tmp = x; x = y; y = tmp; }
         if (sn_blast2_level(p, x) - sn_blast2_level(p, y) < 8) break;
         phase[count] = phase[count - 1] ^ (a & 1);
@@ -2497,7 +2594,18 @@ static inline int* sn_blast2_candidate(sn_blast2_t* p, sn_blast_ctx_t* ctx, sn_o
 {
     if (!choice)
     {
+        if (p->gia && sn_obj_type(ctx->module, object) == SN_POW)
+        {
+            p->power_first = (int)p->nodes.size;
+            p->map.size = 0;
+        }
         int* out = sn_blast_lower_default(ctx, object);
+        if (p->power_first)
+        {
+            for (uint32_t i = 0; i < width; ++i)
+                out[i] = sn_blast_remap(sn_vec_data(int, &p->map), p->power_first, out[i]);
+            p->power_first = 0;
+        }
         sn_blast2_import(p, out, width);
         return out;
     }
@@ -2675,29 +2783,19 @@ static inline int* sn_blast2_candidate(sn_blast2_t* p, sn_blast_ctx_t* ctx, sn_o
   Synopsis    [Measures an operator or selects and commits its best implementation.]
 
 ***********************************************************************/
-static inline int* sn_blast2_lower(sn_blast_ctx_t* ctx, sn_obj_id_t object)
+// Keep the trial scorer's local arrays off the recursive fanin walk.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static int* sn_blast2_choose(sn_blast_ctx_t* ctx, sn_obj_id_t object, unsigned count, uint32_t width)
 {
     sn_blast2_t* p = (sn_blast2_t*)ctx->options.lower_context;
     const sn_module_t* m = ctx->module;
-    unsigned count = sn_blast2_choices(m, object, ctx->options.field_rom);
-    if (!count) return NULL;
     sn_obj_type_t type = sn_obj_type(m, object);
-    uint32_t width = type == SN_FA ? 2 * sn_obj_width(m, object + 1) : sn_obj_width(m, object);
-    // Finish all recursion before taking the checkpoint. Neither a trial
-    // nor its rollback can reach into a different occurrence's cache.
-    for (uint32_t i = 0; i < sn_obj_fanin_count(m, object); ++i)
-    {
-        sn_obj_id_t id = sn_obj_fanin(m, object, i);
-        if (type == SN_BMUX && i == 1 && sn_blast2_const_table(m, id)) continue;
-        sn_blast_eval(ctx, id);
-    }
-    if (ctx->failed && *ctx->failed)
-    {
-        int* out = sn_blast_alloc_bits(width);
-        memset(out, 0, width * sizeof(int));
-        return out;
-    }
-    sn_blast2_sync(p, ctx->aig);
+    p->failed = ctx->failed;
+    sn_blast2_sync(p, ctx->aig, ctx->hash ? ctx->hash->target : NULL);
     if (count == 1) return sn_blast2_candidate(p, ctx, object, width, 0);
     if (p->measure)
     {
@@ -2753,6 +2851,15 @@ static inline int* sn_blast2_lower(sn_blast_ctx_t* ctx, sn_obj_id_t object)
     assert(p->cursor + width <= p->targets.size);
     const int* required = sn_vec_data(int, &p->targets) + p->cursor;
     p->cursor += width;
+    // A quotient or remainder made entirely of wires needs no divider trials.
+    // Check after consuming the timing record as constants may differ by pass.
+    if ((type == SN_DIV || type == SN_MOD) && !ctx->options.simple_aig)
+    {
+        sn_obj_id_t a = sn_obj_fanin(m, object, 0), b = sn_obj_fanin(m, object, 1);
+        uint32_t wb = sn_obj_width(m, b);
+        if (!(sn_obj_is_signed(m, a) && sn_obj_is_signed(m, b)) && sn_blast_power_of_two(ctx->bits[b], wb) < wb)
+            count = 1;
+    }
     if (type == SN_MUX && width > 16)
     {
         assert(p->mux_cursor + 2 * (size_t)width <= p->mux_inputs.size);
@@ -2800,6 +2907,7 @@ static inline int* sn_blast2_lower(sn_blast_ctx_t* ctx, sn_obj_id_t object)
     {
         p->bypassed = 0;
         out = sn_blast2_candidate(p, ctx, object, width, k);
+        if (ctx->failed && *ctx->failed) return out;
         if (!k)
         {
             for (uint32_t i = 0; i < width; ++i)
@@ -2862,16 +2970,39 @@ static inline int* sn_blast2_lower(sn_blast_ctx_t* ctx, sn_obj_id_t object)
     return out;
 }
 
+static inline int* sn_blast2_lower(sn_blast_ctx_t* ctx, sn_obj_id_t object)
+{
+    const sn_module_t* m = ctx->module;
+    unsigned count = sn_blast2_choices(m, object, ctx->options.field_rom);
+    if (!count) return NULL;
+    sn_obj_type_t type = sn_obj_type(m, object);
+    uint32_t width = type == SN_FA ? 2 * sn_obj_width(m, object + 1) : sn_obj_width(m, object);
+    // Finish all recursion before taking the checkpoint. Neither a trial
+    // nor its rollback can reach into a different occurrence's cache.
+    for (uint32_t i = 0; i < sn_obj_fanin_count(m, object); ++i)
+    {
+        sn_obj_id_t id = sn_obj_fanin(m, object, i);
+        if (type == SN_BMUX && i == 1 && sn_blast2_const_table(m, id)) continue;
+        sn_blast_eval(ctx, id);
+    }
+    if (ctx->failed && *ctx->failed)
+    {
+        int* out = sn_blast_alloc_bits(width);
+        memset(out, 0, width * sizeof(int));
+        return out;
+    }
+    return sn_blast2_choose(ctx, object, count, width);
+}
+
 /**Function*************************************************************
 
   Synopsis    [Measures required levels and then blasts the hierarchy in the same order.]
 
 ***********************************************************************/
-static inline Mini_Aig_t* sn_design_blast2_hier_boundary_options(const sn_design_t* design, sn_module_id_t top,
-                                                                 sn_blast_options_t options,
-                                                                 sn_blast_hier_stats_t* stats,
-                                                                 sn_blast_boundary_t* boundary,
-                                                                 sn_blast2_stats_t* report)
+static inline bool sn_design_blast2_hier_into(const sn_design_t* design, sn_module_id_t top,
+                                             sn_blast_options_t options, sn_blast_hier_stats_t* stats,
+                                             sn_blast_boundary_t* boundary, sn_blast2_stats_t* report,
+                                             Mini_Aig_t* aig, sn_blast_target_t* target)
 {
     sn_blast2_t state;
     memset(&state, 0, sizeof(state));
@@ -2880,32 +3011,48 @@ static inline Mini_Aig_t* sn_design_blast2_hier_boundary_options(const sn_design
     sn_blast_options_t probe = options;
     probe.observe_object = NULL;
     probe.observe_context = NULL;
+    // Only the selection pass contributes operators and nodes to the result.
+    probe.profile = NULL;
+#ifdef SN_BLAST2_USE_GIA
+    abctime start = options.profile ? Abc_ClockHr() : 0;
+#endif
     sn_blast_boundary_t scratch;
     sn_blast_boundary_init(&scratch);
     state.measure = true;
     sn_vec_resize(int, &state.buckets, 256);
-    Mini_Aig_t* aig = sn_design_blast_hier_boundary_options(design, top, probe, NULL, &scratch);
-    sn_blast_boundary_destroy(&scratch);
-    if (aig)
+    Mini_Aig_t* reference = target ? NULL : Mini_AigStart();
+    bool ok = sn_design_blast_hier_into(design, top, probe, NULL, &scratch, reference, target);
+    if (ok)
     {
-        sn_blast2_required(&state, aig);
-        Mini_AigStop(aig);
+        sn_blast2_sync(&state, reference, target);
+        sn_blast2_required(&state, (int)scratch.cos.size);
+    }
+    sn_blast_boundary_destroy(&scratch);
+    if (reference) Mini_AigStop(reference);
+    if (ok)
+    {
+#ifdef SN_BLAST2_USE_GIA
+        if (target)
+        {
+            Gia_ManStop(state.gia);
+            state.gia = NULL;
+            target->data = NULL;
+            if (options.profile) state.stats.reference_ns = Abc_ClockHr() - start;
+        }
+#endif
         state.aliases = (sn_blast2_alias_t*)calloc(1u << SN_BLAST2_ALIAS_BITS, sizeof(*state.aliases));
         state.measure = false;
         state.nodes.size = state.buckets.size = 0;
         sn_vec_resize(int, &state.buckets, 256);
-        aig = sn_design_blast_hier_boundary_options(design, top, options, stats, boundary);
-        if (aig)
+        ok = sn_design_blast_hier_into(design, top, options, stats, boundary, aig, target);
+        if (ok)
         {
             assert(state.cursor == state.targets.size);
             assert(state.mux_area_cursor == state.mux_areas.size);
             assert(state.product == state.factors.size);
             assert(state.mux_cursor == state.mux_inputs.size);
-            sn_blast2_sync(&state, aig);
-            int i;
-            Mini_AigForEachPo(aig, i)
-                state.stats.final_depth = sn_blast_mul_max(state.stats.final_depth,
-                    sn_blast2_level(&state, Mini_AigNodeFanin0(aig, i)));
+            sn_blast2_sync(&state, aig, target);
+            state.stats.final_depth = sn_blast2_depth(&state, boundary ? (int)boundary->cos.size : Mini_AigPoNum(aig));
         }
     }
     free(state.aliases);
@@ -2917,7 +3064,20 @@ static inline Mini_Aig_t* sn_design_blast2_hier_boundary_options(const sn_design
     sn_vec_destroy(&state.mux_areas);
     sn_vec_destroy(&state.factors);
     sn_vec_destroy(&state.mux_inputs);
-    return aig;
+    return ok;
+}
+
+static inline Mini_Aig_t* sn_design_blast2_hier_boundary_options(const sn_design_t* design, sn_module_id_t top,
+                                                                 sn_blast_options_t options,
+                                                                 sn_blast_hier_stats_t* stats,
+                                                                 sn_blast_boundary_t* boundary,
+                                                                 sn_blast2_stats_t* report)
+{
+    Mini_Aig_t* aig = Mini_AigStart();
+    if (sn_design_blast2_hier_into(design, top, options, stats, boundary, report, aig, NULL))
+        return aig;
+    Mini_AigStop(aig);
+    return NULL;
 }
 
 ABC_NAMESPACE_HEADER_END

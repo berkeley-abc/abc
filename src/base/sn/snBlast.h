@@ -6,7 +6,7 @@
 
   PackageName [New word-level design interface.]
 
-  Synopsis    [Bit-blasting flat or hierarchical SN designs into MiniAIG networks.]
+  Synopsis    [Bit-blasting flat or hierarchical SN designs into AIGs.]
 
   Author      [Alan Mishchenko]
 
@@ -22,7 +22,7 @@
 #define SN_BLAST_H
 
 // Ordinary SN extraction shares one structural hash across instance frames.
-// Custom operator lowering manages its own MiniAIG nodes.
+// Custom operator lowering can provide its own hash and trial storage.
 
 #include "sn.h"
 #include "aig/miniaig/miniaig.h"
@@ -108,19 +108,22 @@ typedef struct sn_blast_options_t
     bool field_rom;
     bool opaque_multistate_gates; // Only explicit @blast -f and @blast2 -f.
     bool simple_aig; // @blast -n preserves individual ANDs, including constant fanins.
+    // Optional enter/leave hook for uncached evaluations. Returns the caller's type.
+    sn_obj_type_t (*profile)(sn_blast_ctx_t*, sn_obj_type_t, bool);
+    void* profile_context;
 } sn_blast_options_t;
 
 static inline sn_blast_options_t sn_blast_default_options(void)
 {
     sn_blast_options_t options = {SN_BLAST_MUL_BAUGH_WOOLEY, false, true, true, true, true, true, false, true,
                                   SN_BLAST_COMB, false, false, false, false, false, NULL, NULL, NULL, NULL, NULL,
-                                  NULL, NULL, false, false, false};
+                                  NULL, NULL, false, false, false, NULL, NULL};
     return options;
 }
 
-// Latches cannot be represented by MiniAIG's edge-triggered register convention. Hierarchical blasting therefore
-// exposes them as combinational black-box boundaries; clients that require a purely edge-triggered network can use
-// this query to reject a reachable latch before constructing an AIG.
+// AIG registers represent edge-triggered state. Hierarchical blasting exposes
+// latches as combinational boundaries. Use this query to reject a reachable
+// latch before constructing an AIG.
 static inline sn_module_id_t sn_design_find_reachable_latch(const sn_design_t* design, sn_module_id_t root,
                                                              sn_obj_id_t* returned_latch)
 {
@@ -164,10 +167,21 @@ static inline sn_module_id_t sn_design_find_reachable_latch(const sn_design_t* d
     return SN_INVALID_ID;
 }
 
+// An external builder owns its structural hash. Keep the standalone MiniAIG
+// API independent of GIA. A negative return signals a construction failure.
+typedef struct sn_blast_target_t
+{
+    void* data;
+    void* (*start)(uint64_t terminals);
+    int (*append_ci)(void*);
+    int (*hash_and)(sn_blast_ctx_t*, int, int);
+    int (*append_co)(void*, int);
+} sn_blast_target_t;
+
 typedef struct sn_blast_hash_t
 {
+    const sn_blast_target_t* target;
     int* slots;
-    sn_vec_t map; // Reusable remapping scratch for one product.
     size_t capacity, used;
     bool failed;
 } sn_blast_hash_t;
@@ -185,7 +199,7 @@ struct sn_blast_ctx_t
     bool* failed;
     sn_blast_special_eval_fn special_eval;
     void* special_data;
-    sn_blast_hash_t* hash; // Shared by all occurrence frames of one ordinary extraction.
+    sn_blast_hash_t* hash; // Shared by all occurrence frames of one extraction.
 };
 
 static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object);
@@ -294,18 +308,65 @@ static inline bool sn_blast_hash_grow(sn_blast_hash_t* hash, Mini_Aig_t* aig)
 
 /**Function*************************************************************
 
+  Synopsis    [Checks space before constructing raw nodes for @blast -n.]
+
+  Description [All frames share the failure flag. On failure the current
+               operator unwinds with valid literals and the entire temporary
+               extraction is discarded before publishing any outputs.]
+
+***********************************************************************/
+static inline bool sn_blast_reserve(sn_blast_ctx_t* ctx, uint64_t nodes)
+{
+    if (*ctx->failed) return false;
+    if (Mini_AigTryReserve(ctx->aig, nodes)) return true;
+    fprintf(stderr, "@blast -n: cannot grow MiniAIG beyond %d objects (limit %d). "
+                    "Try @blast without -n or select a smaller module with -M.\n",
+            Mini_AigNodeNum(ctx->aig), Mini_AigMaxCap() / 2);
+    *ctx->failed = true;
+    return false;
+}
+
+// Return a simplified literal, or -1 if a real AND is needed.
+static inline int sn_blast_and_trivial(int a, int b)
+{
+    if (a < 2) return a ? b : 0;
+    if (b < 2) return b ? a : 0;
+    if (a == b) return a;
+    return a == (b ^ 1) ? 0 : -1;
+}
+
+// Keep all literals valid while unwinding a failed construction.
+static inline int sn_blast_checked_lit(sn_blast_hash_t* hash, int lit)
+{
+    if (lit >= 0) return lit;
+    hash->failed = true;
+    return 0;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Simplifies and shares ANDs when the context has a hash table.]
 
 ***********************************************************************/
 static inline int sn_blast_and_lit(sn_blast_ctx_t* ctx, int a, int b)
 {
     sn_blast_hash_t* hash = ctx->hash;
-    // @blast -n and custom lowering (including @blast2 trials) append raw ANDs.
-    if (!hash) return Mini_AigAnd(ctx->aig, a, b);
-    if (a < 2 || b < 2 || (a >> 1) == (b >> 1))
-        return Mini_AigAndProp(ctx->aig, a, b);
-    if (a > b) { int tmp = a; a = b; b = tmp; }
+    // @blast -n and custom MiniAIG lowering append raw ANDs.
+    if (!hash)
+    {
+        if (ctx->options.simple_aig && !sn_blast_reserve(ctx, 1)) return 0;
+        return Mini_AigAnd(ctx->aig, a, b);
+    }
+    // Custom lowering can require distinct local identities even for trivial ANDs.
+    if (!ctx->options.lower_operator)
+    {
+        int trivial = sn_blast_and_trivial(a, b);
+        if (trivial >= 0) return trivial;
+    }
     if (hash->failed) return 0;
+    if (hash->target)
+        return sn_blast_checked_lit(hash, hash->target->hash_and(ctx, a, b));
+    if (a > b) { int tmp = a; a = b; b = tmp; }
     if (hash->used >= hash->capacity * 2 / 3 && !sn_blast_hash_grow(hash, ctx->aig))
     {
         fprintf(stderr, "SN blast: cannot allocate the structural hash table.\n");
@@ -319,16 +380,6 @@ static inline int sn_blast_and_lit(sn_blast_ctx_t* ctx, int a, int b)
         hash->used++;
     }
     return hash->slots[i];
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Replays a product AND in the extraction context.]
-
-***********************************************************************/
-static inline int sn_blast_import_and(void* context, int a, int b)
-{
-    return sn_blast_and_lit((sn_blast_ctx_t*)context, a, b);
 }
 
 /**Function*************************************************************
@@ -367,8 +418,13 @@ static inline int sn_blast_mux_simplified(sn_blast_ctx_t* ctx, int select, int o
 ***********************************************************************/
 static inline int sn_blast_mux_lit(sn_blast_ctx_t* ctx, int select, int one, int zero)
 {
-    return ctx->hash ? sn_blast_mux_simplified(ctx, select, one, zero)
-                     : Mini_AigMux(ctx->aig, select, one, zero);
+    if (ctx->options.simple_aig && !sn_blast_reserve(ctx, 3)) return 0;
+    if (!ctx->hash) return Mini_AigMux(ctx->aig, select, one, zero);
+    if (!ctx->options.lower_operator) return sn_blast_mux_simplified(ctx, select, one, zero);
+    // Preserve the three-AND reference topology when timing alternative muxes.
+    int a = sn_blast_and_lit(ctx, select, one);
+    int b = sn_blast_and_lit(ctx, select ^ 1, zero);
+    return sn_blast_or_lit(ctx, a, b);
 }
 
 /**Function*************************************************************
@@ -823,15 +879,19 @@ static inline void sn_blast_columns_free(sn_blast_column_t* columns, uint32_t co
 // Arrival-driven multiplier recipes ported from WLC commit 2168bb1a0959.
 // Booth recoding and folded correction follow Yeh and Jen (IEEE TC, July 2000).
 // The profile adder adapts their MLCSMA to AIG delays; it is not a cell-level transcription.
-// Scheduling only appends nodes, so a local array suffices for timing.
-// Structural hashing follows scheduling in sn_blast_product().
-// Operands are zero-arrival boundaries, as in WLC. Storage/work cover this multiplier only.
+// The scheduler needs a local arrival for each AND even if the global hash
+// reuses an older node. Give it local literals above all operand IDs and
+// record the actual AIG literal and delay together. No product is replayed.
+typedef struct sn_blast_mul_node_t
+{
+    int lit, level;
+} sn_blast_mul_node_t;
+
 typedef struct sn_blast_mul_timing_t
 {
-    Mini_Aig_t * aig;
-    bool simple;
+    sn_blast_ctx_t* ctx;
     int base;
-    sn_vec_t levels;
+    sn_vec_t nodes;
 } sn_blast_mul_timing_t;
 
 /**Function*************************************************************
@@ -844,36 +904,54 @@ static inline int sn_blast_mul_max(int a, int b)
     return a > b ? a : b;
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Computes local MiniAIG arrivals without recursion or scanning older logic.]
-
-***********************************************************************/
-static inline int sn_blast_mul_level(sn_blast_mul_timing_t * timing, int literal)
+static inline void sn_blast_mul_start(sn_blast_mul_timing_t* timing, sn_blast_ctx_t* ctx,
+                                      const int* a, uint32_t wa, const int* b, uint32_t wb)
 {
-    Mini_Aig_t * aig = timing->aig;
-    int id = literal >> 1;
-    while (timing->base + (int)timing->levels.size <= id)
-    {
-        int node = timing->base + (int)timing->levels.size;
-        int a = Mini_AigNodeFanin0(aig, node) >> 1;
-        int b = Mini_AigNodeFanin1(aig, node) >> 1;
-        int la = a < timing->base ? 0 : sn_vec_at(int, &timing->levels, a - timing->base);
-        int lb = b < timing->base ? 0 : sn_vec_at(int, &timing->levels, b - timing->base);
-        assert(Mini_AigNodeIsAnd(aig, node));
-        *sn_vec_push(int, &timing->levels) = 1 + sn_blast_mul_max(la, lb);
-    }
-    return id < timing->base ? 0 : sn_vec_at(int, &timing->levels, id - timing->base);
+    timing->ctx = ctx;
+    timing->base = 1;
+    for (uint32_t i = 0; i < wa; i++)
+        timing->base = sn_blast_mul_max(timing->base, (a[i] >> 1) + 1);
+    for (uint32_t i = 0; i < wb; i++)
+        timing->base = sn_blast_mul_max(timing->base, (b[i] >> 1) + 1);
+    sn_vec_init(&timing->nodes);
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Builds a multiplier AND before the scheduled product is hashed.]
-
-***********************************************************************/
-static inline int sn_blast_mul_and(sn_blast_mul_timing_t * timing, int a, int b)
+static inline int sn_blast_mul_level(const sn_blast_mul_timing_t* timing, int lit)
 {
-    return timing->simple ? Mini_AigAnd(timing->aig, a, b) : Mini_AigAndProp(timing->aig, a, b);
+    int index = (lit >> 1) - timing->base;
+    return index < 0 ? 0 : sn_vec_at(sn_blast_mul_node_t, &timing->nodes, index).level;
+}
+
+static inline int sn_blast_mul_lit(const sn_blast_mul_timing_t* timing, int lit)
+{
+    int index = (lit >> 1) - timing->base;
+    return index < 0 ? lit : sn_vec_at(sn_blast_mul_node_t, &timing->nodes, index).lit ^ (lit & 1);
+}
+
+static inline int sn_blast_mul_and(sn_blast_mul_timing_t* timing, int a, int b)
+{
+    sn_blast_ctx_t* ctx = timing->ctx;
+    // Only simplifications visible to the local scheduler can remove a level.
+    if (!ctx->options.simple_aig)
+    {
+        int trivial = sn_blast_and_trivial(a, b);
+        if (trivial >= 0) return trivial;
+    }
+    int lit = sn_blast_and_lit(ctx, sn_blast_mul_lit(timing, a), sn_blast_mul_lit(timing, b));
+    if (ctx->failed && *ctx->failed) return 0;
+    int level = 1 + sn_blast_mul_max(sn_blast_mul_level(timing, a), sn_blast_mul_level(timing, b));
+    // Sharing can leave more local timing entries than global AIG nodes.
+    if (ctx->hash && timing->nodes.size > (size_t)(INT_MAX / 2 - timing->base))
+    {
+        fprintf(stderr, "SN blast: multiplier exceeds the local literal limit.\n");
+        ctx->hash->failed = true;
+        return 0;
+    }
+    int id = timing->base + (int)timing->nodes.size;
+    sn_blast_mul_node_t* node = sn_vec_push(sn_blast_mul_node_t, &timing->nodes);
+    node->lit = lit;
+    node->level = level;
+    return 2 * id;
 }
 
 /**Function*************************************************************
@@ -886,25 +964,26 @@ static inline int sn_blast_mul_or(sn_blast_mul_timing_t * timing, int a, int b)
     return sn_blast_mul_and(timing, a ^ 1, b ^ 1) ^ 1;
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Builds a multiplier XOR.]
-
-***********************************************************************/
-static inline int sn_blast_mul_xor(sn_blast_mul_timing_t * timing, int a, int b)
+static inline int sn_blast_mul_mux(sn_blast_mul_timing_t* timing, int c, int a, int b)
 {
-    return timing->simple ? Mini_AigMux(timing->aig, a, b ^ 1, b) : Mini_AigMuxProp(timing->aig, a, b ^ 1, b);
+    int one, zero;
+    if (timing->ctx->options.simple_aig)
+    {
+        one = sn_blast_mul_and(timing, c, a);
+        zero = sn_blast_mul_and(timing, c ^ 1, b);
+    }
+    else
+    {
+        if (a == b) return a;
+        zero = sn_blast_mul_and(timing, c ^ 1, b);
+        one = sn_blast_mul_and(timing, c, a);
+    }
+    return sn_blast_mul_or(timing, zero, one);
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Builds a multiplier mux.]
-
-***********************************************************************/
-static inline int sn_blast_mul_mux(sn_blast_mul_timing_t * timing, int c, int a, int b)
+static inline int sn_blast_mul_xor(sn_blast_mul_timing_t* timing, int a, int b)
 {
-    if (timing->simple) return Mini_AigMux(timing->aig, c, a, b);
-    return a == b ? a : Mini_AigMuxProp(timing->aig, c, a, b);
+    return sn_blast_mul_mux(timing, a, b ^ 1, b);
 }
 
 /**Function*************************************************************
@@ -1197,9 +1276,7 @@ static inline int * sn_blast_mul_baugh_wooley(sn_blast_ctx_t * ctx, const int * 
     sn_blast_column_t * columns = sn_blast_columns_alloc(width, 8);
     int * product, * result = sn_blast_alloc_bits(result_width);
     uint32_t i, j;
-    timing.aig = ctx->aig;
-    timing.simple = ctx->options.simple_aig;
-    timing.base = Mini_AigNodeNum(ctx->aig); sn_vec_init(&timing.levels);
+    sn_blast_mul_start(&timing, ctx, a, a_width, b, b_width);
     for (i = 0; i < a_width && i < width; ++i)
         for (j = 0; j < b_width && j < width - i; ++j)
         {
@@ -1215,8 +1292,8 @@ static inline int * sn_blast_mul_baugh_wooley(sn_blast_ctx_t * ctx, const int * 
     }
     product = sn_blast_reduce_columns(&timing, columns, width, ripple);
     for (i = 0; i < result_width; ++i)
-        result[i] = i < width ? product[i] : (signed_matrix ? product[width - 1] : 0);
-    free(product); sn_vec_destroy(&timing.levels); sn_blast_columns_free(columns, width);
+        result[i] = sn_blast_mul_lit(&timing, i < width ? product[i] : (signed_matrix ? product[width - 1] : 0));
+    free(product); sn_vec_destroy(&timing.nodes); sn_blast_columns_free(columns, width);
     return result;
 }
 
@@ -1238,9 +1315,7 @@ static inline int * sn_blast_mul_booth(sn_blast_ctx_t * ctx, const int * a, bool
     int * product, * result = sn_blast_alloc_bits(result_width);
     int fill_a = signed_matrix ? a[a_width - 1] : 0, fill_b = signed_matrix ? b[b_width - 1] : 0;
     uint32_t size = 0, i, k;
-    timing.aig = ctx->aig;
-    timing.simple = ctx->options.simple_aig;
-    timing.base = Mini_AigNodeNum(ctx->aig); sn_vec_init(&timing.levels);
+    sn_blast_mul_start(&timing, ctx, a, a_width, b, b_width);
     extended[size++] = 0;
     for (i = 0; i < b_width; ++i) extended[size++] = b[i];
     if (!signed_matrix) { extended[size++] = fill_b; extended[size++] = fill_b; }
@@ -1283,9 +1358,9 @@ static inline int * sn_blast_mul_booth(sn_blast_ctx_t * ctx, const int * a, bool
     }
     product = sn_blast_reduce_columns(&timing, columns, width, ripple);
     for (i = 0; i < result_width; ++i)
-        result[i] = i < width ? product[i] : (signed_matrix ? product[width - 1] : 0);
+        result[i] = sn_blast_mul_lit(&timing, i < width ? product[i] : (signed_matrix ? product[width - 1] : 0));
     free(extended); free(negated); free(product);
-    sn_vec_destroy(&timing.levels); sn_blast_columns_free(columns, width);
+    sn_vec_destroy(&timing.nodes); sn_blast_columns_free(columns, width);
     return result;
 }
 
@@ -1326,33 +1401,47 @@ static inline void sn_blast_import(Mini_Aig_t* aig, int first, int* out, uint32_
         out[i] = sn_blast_remap(map, first, out[i]);
 }
 
-/**Function*************************************************************
-
-  Synopsis    [Shares product logic after the local timing calculation.]
-
-  Description [The column scheduler measures levels relative to the first
-               node in this product. Reusing older nodes during scheduling
-               would give those nodes zero local delay. @blast2 imports
-               the entire candidate using its own rollback-aware hash.]
-
-***********************************************************************/
 static inline int* sn_blast_product(sn_blast_ctx_t* ctx, const int* a, bool a_signed, uint32_t wa,
                                     const int* b, bool b_signed, uint32_t wb, uint32_t width,
                                     sn_blast_mul_mode_t mode, bool ripple)
 {
-    int first = Mini_AigNodeNum(ctx->aig);
-    int* out = mode == SN_BLAST_MUL_BOOTH
-                   ? sn_blast_mul_booth(ctx, a, a_signed, wa, b, b_signed, wb, width, ripple)
-                   : sn_blast_mul_baugh_wooley(ctx, a, a_signed, wa, b, b_signed, wb, width, ripple);
-    if (ctx->hash)
-        sn_blast_import(ctx->aig, first, out, width, &ctx->hash->map, sn_blast_import_and, ctx);
-    return out;
+    return mode == SN_BLAST_MUL_BOOTH
+               ? sn_blast_mul_booth(ctx, a, a_signed, wa, b, b_signed, wb, width, ripple)
+               : sn_blast_mul_baugh_wooley(ctx, a, a_signed, wa, b, b_signed, wb, width, ripple);
+}
+
+// Return width for zero, a nonconstant, or a constant with more than one set bit.
+// Inspect the extended literals so constants propagated through instances count too.
+static inline uint32_t sn_blast_power_of_two(const int* bits, uint32_t width)
+{
+    uint32_t shift = width;
+    for (uint32_t i = 0; i < width; i++)
+        if (bits[i])
+        {
+            if (bits[i] != 1 || shift != width) return width;
+            shift = i;
+        }
+    return shift;
 }
 
 static inline int* sn_blast_div_vectors(sn_blast_ctx_t* ctx, const int* dividend, const int* divisor, uint32_t width,
                                         bool signed_operands, bool remainder_result, bool ripple,
                                         bool delay_comparators)
 {
+    // Unsigned division by 2^k selects the high bits, remainder the low k bits.
+    // Signed division rounds toward zero. Keep its sign handling and the raw -n circuit.
+    if (!signed_operands && !ctx->options.simple_aig)
+    {
+        uint32_t shift = sn_blast_power_of_two(divisor, width);
+        if (shift < width)
+        {
+            int* result = sn_blast_alloc_bits(width);
+            uint32_t count = remainder_result ? shift : width - shift;
+            sn_blast_copy(result, dividend + (remainder_result ? 0 : shift), count);
+            memset(result + count, 0, sizeof(int) * (width - count));
+            return result;
+        }
+    }
     int* a = sn_blast_alloc_bits(width);
     int* b = sn_blast_alloc_bits(width);
     for (uint32_t i = 0; i < width; i++)
@@ -1913,7 +2002,7 @@ static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object)
     assert(object < m->obj_types.size);
     if (ctx->bits[object])
         return ctx->bits[object];
-    if (ctx->state[object] && ctx->failed) {
+    if (ctx->state[object] && ctx->cycle_bits) {
         if (!*ctx->failed) fprintf(stderr, "SN blast: combinational cycle at '%s' (object %u).\n",
                                   sn_obj_name_id(ctx->module, object) != SN_INVALID_ID ?
                                       sn_obj_name(ctx->module, object) : "unnamed", object);
@@ -1924,10 +2013,24 @@ static inline int* sn_blast_eval(sn_blast_ctx_t* ctx, sn_obj_id_t object)
     ctx->state[object] = 1;
     sn_obj_type_t type = sn_obj_type(m, object);
     uint32_t width = sn_obj_width(m, object);
+    if (ctx->failed && *ctx->failed)
+    {
+        if (type == SN_GATE) width = sn_gate_output_count(m, object);
+        if (type == SN_FA) width = 2 * sn_obj_width(m, object + 1);
+        int* bits = sn_blast_alloc_bits(width);
+        memset(bits, 0, sizeof(int) * width);
+        ctx->state[object] = 2;
+        return ctx->bits[object] = bits;
+    }
+    sn_obj_type_t parent = SN_NONE;
+    if (ctx->options.profile)
+        parent = ctx->options.profile(ctx, type, true);
     int* result = ctx->options.lower_operator && sn_obj_type_is_operator(type)
                       ? ctx->options.lower_operator(ctx, object) : NULL;
     if (!result)
         result = sn_blast_lower_default(ctx, object);
+    if (ctx->options.profile)
+        ctx->options.profile(ctx, parent, false);
     assert(result);
     ctx->bits[object] = result;
     ctx->state[object] = 2;
@@ -1990,6 +2093,7 @@ typedef struct sn_blast2_stats_t
 {
     uint64_t operators, trials, changes;
     int reference_depth, final_depth;
+    uint64_t reference_ns;
 } sn_blast2_stats_t;
 
 typedef enum sn_blast_boundary_kind_t
@@ -2069,8 +2173,8 @@ typedef struct sn_blast_boundary_t
     sn_vec_t primitives;  // sn_blast_primitive_t
     sn_vec_t registers;   // sn_blast_register_t
     sn_vec_t loops;       // sn_blast_loop_t
-    sn_vec_t cis;         // sn_blast_boundary_bit_t in MiniAIG PI order
-    sn_vec_t cos;         // sn_blast_boundary_bit_t in MiniAIG PO order
+    sn_vec_t cis;         // sn_blast_boundary_bit_t in AIG CI order
+    sn_vec_t cos;         // sn_blast_boundary_bit_t in AIG CO order
 } sn_blast_boundary_t;
 
 static inline void sn_blast_boundary_init(sn_blast_boundary_t* boundary)
@@ -2137,7 +2241,6 @@ struct sn_blast_hier_t
     sn_vec_t abstract_insts;
     sn_vec_t sequential_gates;
     bool sampled_cells;
-    bool failed;
 };
 
 static inline bool sn_blast_reg_control_is_comb_output(const sn_module_t* module, sn_obj_id_t reg_out,
@@ -2208,6 +2311,8 @@ static inline uint64_t sn_blast_hier_memory_input_bits(const sn_module_t* module
     return bits;
 }
 
+static inline int* sn_blast_hier_eval_inst(sn_blast_ctx_t* context, sn_obj_id_t object);
+
 static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* hierarchy, sn_module_id_t module_id,
                                                                 uint32_t parent_occurrence,
                                                                 sn_obj_id_t parent_inst,
@@ -2239,10 +2344,13 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
         occurrence->parent_inst = parent_inst;
     }
     frame->blast.module = module;
-    frame->blast.aig = NULL;
-    // @blast2 maintains its own hash and rewinds speculative nodes.
-    frame->blast.hash = hierarchy->options.lower_operator || hierarchy->options.simple_aig ? NULL : &hierarchy->hash;
+    frame->blast.aig = hierarchy->aig;
+    frame->blast.special_eval = sn_blast_hier_eval_inst;
+    frame->blast.special_data = frame;
+    bool raw = hierarchy->options.simple_aig || (hierarchy->options.lower_operator && !hierarchy->hash.target);
+    frame->blast.hash = raw ? NULL : &hierarchy->hash;
     frame->blast.options = hierarchy->options;
+    frame->blast.failed = &hierarchy->hash.failed;
     frame->blast.bits = (int**)calloc(object_count, sizeof(int*));
     frame->blast.state = (uint8_t*)calloc(object_count, sizeof(uint8_t));
     frame->children = (sn_blast_hier_frame_t**)calloc(object_count, sizeof(sn_blast_hier_frame_t*));
@@ -2262,7 +2370,6 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
             if (width > max_width) max_width = width;
         }
         frame->blast.cycle_bits = (int*)calloc(max_width, sizeof(int));
-        frame->blast.failed = &hierarchy->failed;
         assert(frame->blast.gate_state && frame->blast.cycle_bits);
         for (size_t g = 0; g < module->type_objects[SN_GATE].size; g++) {
             sn_obj_id_t gate = sn_vec_at(sn_obj_id_t, &module->type_objects[SN_GATE], g);
@@ -2510,20 +2617,23 @@ static inline int* sn_blast_hier_eval_inst(sn_blast_ctx_t* context, sn_obj_id_t 
     return result;
 }
 
-static inline void sn_blast_hier_prepare_frame(sn_blast_hier_frame_t* frame, Mini_Aig_t* aig,
-                                                sn_blast_options_t options)
+static inline int sn_blast_hier_ci(sn_blast_hier_t* hierarchy)
 {
-    frame->blast.aig = aig;
-    frame->blast.options = options;
-    frame->blast.special_eval = sn_blast_hier_eval_inst;
-    frame->blast.special_data = frame;
-    for (sn_obj_id_t object = 0; object < frame->blast.module->obj_types.size; object++)
-        if (frame->children[object])
-            sn_blast_hier_prepare_frame(frame->children[object], aig, options);
+    const sn_blast_target_t* target = hierarchy->hash.target;
+    if (!target) return Mini_AigCreatePi(hierarchy->aig);
+    if (hierarchy->hash.failed) return 0;
+    return sn_blast_checked_lit(&hierarchy->hash, target->append_ci(target->data));
 }
 
-static inline void sn_blast_hier_seed_object(sn_blast_hier_frame_t* frame, sn_obj_id_t object, Mini_Aig_t* aig,
-                                              bool invert)
+static inline void sn_blast_hier_co(sn_blast_hier_t* hierarchy, int lit)
+{
+    const sn_blast_target_t* target = hierarchy->hash.target;
+    if (!target) Mini_AigCreatePo(hierarchy->aig, lit);
+    else if (!hierarchy->hash.failed)
+        sn_blast_checked_lit(&hierarchy->hash, target->append_co(target->data, lit));
+}
+
+static inline void sn_blast_hier_seed_object(sn_blast_hier_frame_t* frame, sn_obj_id_t object, bool invert)
 {
     const sn_module_t* module = frame->blast.module;
     uint32_t width = sn_obj_width(module, object);
@@ -2531,12 +2641,12 @@ static inline void sn_blast_hier_seed_object(sn_blast_hier_frame_t* frame, sn_ob
     frame->blast.bits[object] = sn_blast_alloc_bits(width);
     for (uint32_t bit = 0; bit < width; bit++)
     {
-        int input = Mini_AigCreatePi(aig);
+        int input = sn_blast_hier_ci(frame->hierarchy);
         frame->blast.bits[object][bit] = invert ? Mini_AigLitNot(input) : input;
     }
     frame->blast.state[object] = 2;
     if (frame->blast.options.observe_object)
-        frame->blast.options.observe_object(frame->blast.options.observe_context, module, object, aig,
+        frame->blast.options.observe_object(frame->blast.options.observe_context, module, object, frame->blast.aig,
                                               frame->blast.bits[object], width);
 }
 
@@ -2864,7 +2974,7 @@ static inline void sn_blast_boundary_add_bit(sn_blast_hier_t* hierarchy, bool is
     entry->port = port;
 }
 
-static inline void sn_blast_hier_seed_abstract_inst(sn_blast_hier_object_t occurrence, Mini_Aig_t* aig)
+static inline void sn_blast_hier_seed_abstract_inst(sn_blast_hier_object_t occurrence)
 {
     const sn_module_t* module = occurrence.frame->blast.module;
     sn_obj_id_t inst = occurrence.object;
@@ -2882,7 +2992,7 @@ static inline void sn_blast_hier_seed_abstract_inst(sn_blast_hier_object_t occur
     for (uint32_t i = 0; i < output_count; i++)
     {
         sn_obj_id_t output = is_mul ? inst : sn_owner_output(module, inst, i);
-        sn_blast_hier_seed_object(occurrence.frame, output, aig, false);
+        sn_blast_hier_seed_object(occurrence.frame, output, false);
         for (uint32_t bit = 0; bit < sn_obj_width(module, output); bit++)
             sn_blast_boundary_add_bit(occurrence.frame->hierarchy, true,
                                       SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT, occurrence.frame, output, bit,
@@ -2892,7 +3002,7 @@ static inline void sn_blast_hier_seed_abstract_inst(sn_blast_hier_object_t occur
         primitive->ci_count = (uint32_t)occurrence.frame->hierarchy->boundary->cis.size - primitive->ci_begin;
 }
 
-static inline void sn_blast_hier_emit_memory_inputs(sn_blast_hier_object_t occurrence, Mini_Aig_t* aig)
+static inline void sn_blast_hier_emit_memory_inputs(sn_blast_hier_object_t occurrence)
 {
     const sn_module_t* module = occurrence.frame->blast.module;
     sn_obj_type_t type = sn_obj_type(module, occurrence.object);
@@ -2907,14 +3017,14 @@ static inline void sn_blast_hier_emit_memory_inputs(sn_blast_hier_object_t occur
         int* bits = sn_blast_eval(&occurrence.frame->blast, fanin);
         for (uint32_t bit = 0; bit < sn_obj_width(module, fanin); bit++)
         {
-            Mini_AigCreatePo(aig, bits[bit]);
+            sn_blast_hier_co(occurrence.frame->hierarchy, bits[bit]);
             sn_blast_boundary_add_bit(occurrence.frame->hierarchy, false, SN_BLAST_BOUNDARY_MEMORY_INPUT,
                                       occurrence.frame, fanin, bit, SN_INVALID_ID, slot);
         }
     }
 }
 
-static inline void sn_blast_hier_emit_register_controls(sn_blast_hier_object_t occurrence, Mini_Aig_t* aig)
+static inline void sn_blast_hier_emit_register_controls(sn_blast_hier_object_t occurrence)
 {
     sn_blast_hier_t* hierarchy = occurrence.frame->hierarchy;
     const sn_module_t* module = occurrence.frame->blast.module;
@@ -2938,7 +3048,7 @@ static inline void sn_blast_hier_emit_register_controls(sn_blast_hier_object_t o
                 (uint32_t)hierarchy->boundary->cos.size;
         for (uint32_t bit = 0; bit < sn_obj_width(module, fanin); bit++)
         {
-            Mini_AigCreatePo(aig, bits[bit]);
+            sn_blast_hier_co(occurrence.frame->hierarchy, bits[bit]);
             sn_blast_boundary_add_bit(hierarchy, false, SN_BLAST_BOUNDARY_REG_CONTROL, occurrence.frame,
                                       fanin, bit, occurrence.boundary_owner, slot);
         }
@@ -3046,21 +3156,11 @@ static inline void sn_blast_hier_destroy_frame(sn_blast_hier_frame_t* frame)
     free(frame);
 }
 
-// Derives one flat MiniAIG directly from a hierarchical SN design without first
-// materializing a flat SN module. Every reachable module must be in SN
-// topological order. A preliminary depth-first walk builds one lightweight
-// object-to-literal frame per inst occurrence and counts top-level ports,
-// flop bits, generic memories, and mapped RAM/DSP leaf insts. This permits
-// all MiniAIG CIs to be created before the first AND: top PIs first, abstracted
-// memory/DSP outputs next, and flop outputs last. The second depth-first walk
-// binds each child PI to its inst fanin and bit-blasts child outputs in
-// place. It emits top POs first, combinational register-control side outputs and
-// abstract-box inputs next, and flop inputs last; the flop CIs and COs therefore
-// occupy MiniAIG's required final positions.
-// All frames write to one MiniAIG without allocating a collapsed SN module.
-// Ordinary blasting shares ANDs across instances and remaps product literals
-// after local scheduling. Generic memories and mapped RAM/DSP instances can
-// become extra CI/CO bundles according to the options.
+// Derive one flat AIG directly from a hierarchical SN design. The first
+// walk creates an evaluation frame per occurrence and counts terminals.
+// The second binds child PIs to parent literals and evaluates CO cones on
+// demand, sharing ANDs across instances. In both GIA and MiniAIG, all CIs
+// precede the ANDs, all COs follow them, and flop terminals come last.
 //
 // The boundary variant fills an initialized, empty descriptor whose stable
 // occurrence/object/bit references survive destruction of the temporary frames.
@@ -3069,26 +3169,27 @@ static inline void sn_blast_hier_destroy_frame(sn_blast_hier_frame_t* frame)
 // In sequential mode these synchronous controls are folded into the effective D
 // function instead. The caller releases the descriptor with
 // sn_blast_boundary_destroy().
-static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_t* design,
-                                                                sn_module_id_t top_module_id,
-                                                                sn_blast_options_t options,
-                                                                sn_blast_hier_stats_t* returned_stats,
-                                                                sn_blast_boundary_t* boundary)
+static inline bool sn_design_blast_hier_into(const sn_design_t* design, sn_module_id_t top_module_id,
+                                             sn_blast_options_t options, sn_blast_hier_stats_t* returned_stats,
+                                             sn_blast_boundary_t* boundary, Mini_Aig_t* aig,
+                                             sn_blast_target_t* target)
 {
+    assert((aig != NULL) != (target != NULL));
+    assert(!target || (boundary && !options.simple_aig && !options.observe_object));
     assert(design && top_module_id < design->modules.size);
     if (options.flatten_latch_modules &&
         (options.mode != SN_BLAST_COMB || !options.probe_all_register_controls || !boundary))
-        return NULL;
+        return false;
     // Compile once per attached library, never once per occurrence. Reject
-    // absent/unsupported semantics before allocating any AIG or boundary state.
+    // absent/unsupported semantics before emitting any nodes or boundary state.
     if (design->library && !sn_library_compile(design->library))
-        return NULL;
+        return false;
     uint8_t* gate_seen = (uint8_t*)calloc(design->modules.size, 1);
     sn_module_id_t* gate_pending = (sn_module_id_t*)malloc(design->modules.size * sizeof(*gate_pending));
     if (!gate_seen || !gate_pending)
     {
         free(gate_seen); free(gate_pending);
-        return NULL;
+        return false;
     }
     size_t gate_pending_count = 1;
     gate_pending[0] = top_module_id;
@@ -3135,18 +3236,20 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
     }
     free(gate_pending); free(gate_seen);
     if (!gates_supported)
-        return NULL;
+        return false;
     if (sampled_cells && word_state) {
         fprintf(stderr, "SN blast: cannot mix sampled Liberty FFs with clock-abstracted SN state.\n");
-        return NULL;
+        return false;
     }
     if (sampled_cells && options.abstract_instances) {
         fprintf(stderr, "SN blast: sampled Liberty FFs do not support partition reconstruction yet.\n");
-        return NULL;
+        return false;
     }
     sn_blast_hier_t hierarchy;
     memset(&hierarchy, 0, sizeof(hierarchy));
     hierarchy.design = design;
+    hierarchy.aig = aig;
+    hierarchy.hash.target = target;
     hierarchy.options = options;
     hierarchy.boundary = boundary;
     hierarchy.sampled_cells = sampled_cells;
@@ -3200,13 +3303,27 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         hierarchy.stats.primary_output_bits +=
             sn_obj_width(top, sn_vec_at(sn_obj_id_t, &top->type_objects[SN_PO], i));
 
-    sn_vec_init(&hierarchy.hash.map);
-    hierarchy.aig = Mini_AigStart();
-    sn_blast_hier_prepare_frame(root, hierarchy.aig, options);
+    int** reg_next = NULL;
+    int** cell_next = NULL;
+    uint64_t inputs = hierarchy.stats.primary_input_bits + hierarchy.stats.abstraction_output_bits +
+                      hierarchy.stats.flop_bits;
+    uint64_t outputs = hierarchy.stats.primary_output_bits + hierarchy.stats.abstraction_input_bits +
+                       hierarchy.stats.register_control_bits + hierarchy.stats.flop_bits;
+    if (target)
+    {
+        target->data = target->start(inputs + outputs);
+        if (!target->data)
+        {
+            hierarchy.hash.failed = true;
+            goto cleanup;
+        }
+    }
+    if (options.simple_aig && !sn_blast_reserve(&root->blast, inputs))
+        goto cleanup;
     for (size_t i = 0; i < top->type_objects[SN_PI].size; i++)
     {
         sn_obj_id_t object = sn_vec_at(sn_obj_id_t, &top->type_objects[SN_PI], i);
-        sn_blast_hier_seed_object(root, object, hierarchy.aig, false);
+        sn_blast_hier_seed_object(root, object, false);
         for (uint32_t bit = 0; bit < sn_obj_width(top, object); bit++)
             sn_blast_boundary_add_bit(&hierarchy, true, SN_BLAST_BOUNDARY_TOP_PI, root, object, bit,
                                       SN_INVALID_ID, (uint32_t)i);
@@ -3214,21 +3331,21 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
     for (size_t i = 0; i < hierarchy.memory_reads.size; i++)
     {
         sn_blast_hier_object_t occurrence = sn_vec_at(sn_blast_hier_object_t, &hierarchy.memory_reads, i);
-        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, hierarchy.aig, false);
+        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, false);
         for (uint32_t bit = 0; bit < sn_obj_width(occurrence.frame->blast.module, occurrence.object); bit++)
             sn_blast_boundary_add_bit(&hierarchy, true, SN_BLAST_BOUNDARY_MEMORY_OUTPUT, occurrence.frame,
                                       occurrence.object, bit, SN_INVALID_ID, (uint32_t)i);
     }
     for (size_t i = 0; i < hierarchy.abstract_insts.size; i++)
         sn_blast_hier_seed_abstract_inst(
-            sn_vec_at(sn_blast_hier_object_t, &hierarchy.abstract_insts, i), hierarchy.aig);
+            sn_vec_at(sn_blast_hier_object_t, &hierarchy.abstract_insts, i));
     for (size_t i = 0; i < hierarchy.latches.size; i++)
     {
         sn_blast_hier_object_t occurrence = sn_vec_at(sn_blast_hier_object_t, &hierarchy.latches, i);
         if (boundary)
             sn_vec_at(sn_blast_register_t, &boundary->registers, occurrence.boundary_owner).ci_begin =
                 (uint32_t)boundary->cis.size;
-        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, hierarchy.aig, false);
+        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, false);
         for (uint32_t bit = 0; bit < sn_obj_width(occurrence.frame->blast.module, occurrence.object); bit++)
             sn_blast_boundary_add_bit(&hierarchy, true, SN_BLAST_BOUNDARY_REG_OUTPUT, occurrence.frame,
                                       occurrence.object, bit, occurrence.boundary_owner, bit);
@@ -3236,7 +3353,7 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
     for (size_t i = 0; i < hierarchy.loops.size; i++)
     {
         sn_blast_hier_object_t occurrence = sn_vec_at(sn_blast_hier_object_t, &hierarchy.loops, i);
-        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, hierarchy.aig, false);
+        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, false);
         for (uint32_t bit = 0; bit < sn_obj_width(occurrence.frame->blast.module, occurrence.object); bit++)
             sn_blast_boundary_add_bit(&hierarchy, true, SN_BLAST_BOUNDARY_LOOP_OUTPUT, occurrence.frame,
                                       occurrence.object, bit, occurrence.boundary_owner, bit);
@@ -3247,7 +3364,7 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         if (boundary)
             sn_vec_at(sn_blast_register_t, &boundary->registers, occurrence.boundary_owner).ci_begin =
                 (uint32_t)boundary->cis.size;
-        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, hierarchy.aig, false);
+        sn_blast_hier_seed_object(occurrence.frame, occurrence.object, false);
         if (sn_blast_mode_has_transition(options.mode) && !options.raw_state)
             for (uint32_t bit = 0;
                  bit < sn_obj_width(occurrence.frame->blast.module, occurrence.object); bit++)
@@ -3263,27 +3380,28 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         int* bits = sn_blast_alloc_bits(3);
         cell.frame->blast.gate_state[cell.object] = bits;
         for (uint32_t b = 0; b < 3; b++) {
-            bits[b] = Mini_AigCreatePi(hierarchy.aig);
+            bits[b] = sn_blast_hier_ci(&hierarchy);
             // Zero-initialized AIG state represents IQ=0, IQN=1, previous-clock=0.
             if (b == 1) bits[b] = Mini_AigLitNot(bits[b]);
             sn_blast_boundary_add_bit(&hierarchy, true, SN_BLAST_BOUNDARY_GATE_STATE, cell.frame, cell.object, b, (uint32_t)i, b);
         }
     }
-    assert((uint64_t)Mini_AigPiNum(hierarchy.aig) == hierarchy.stats.primary_input_bits +
-                                                       hierarchy.stats.abstraction_output_bits +
-                                                       hierarchy.stats.flop_bits);
+    if (hierarchy.hash.failed) goto cleanup;
+    assert(!aig || (uint64_t)Mini_AigPiNum(aig) == inputs);
 
-    // Evaluate every emitted CO cone before creating the first PO. MiniAIG's
-    // normalized form requires all AND nodes to precede all POs. This selective
-    // preparation also avoids elaborating clock and asynchronous-control cones.
-    int** reg_next = (int**)calloc(hierarchy.registers.size, sizeof(int*));
+    // Finish every output cone before the first CO so both builders have
+    // a contiguous AND range. This also avoids elaborating clock and
+    // asynchronous-control cones.
+    reg_next = (int**)calloc(hierarchy.registers.size, sizeof(int*));
     assert(reg_next || hierarchy.registers.size == 0);
-    int** cell_next = (int**)calloc(hierarchy.sequential_gates.size, sizeof(int*));
+    cell_next = (int**)calloc(hierarchy.sequential_gates.size, sizeof(int*));
     assert(cell_next || !hierarchy.sequential_gates.size);
     for (size_t i = 0; i < hierarchy.sequential_gates.size; i++) {
         sn_blast_hier_object_t cell = sn_vec_at(sn_blast_hier_object_t, &hierarchy.sequential_gates, i);
+        if (options.profile) options.profile(&cell.frame->blast, SN_GATE, true);
         cell_next[i] = sn_blast_gate_expression(&cell.frame->blast, cell.object,
             &design->library->transitions[sn_obj_gate_id(cell.frame->blast.module, cell.object)]);
+        if (options.profile) options.profile(&cell.frame->blast, SN_NONE, false);
     }
     for (size_t i = 0; i < top->type_objects[SN_PO].size; i++)
         sn_blast_eval(&root->blast, sn_vec_at(sn_obj_id_t, &top->type_objects[SN_PO], i));
@@ -3307,7 +3425,11 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         sn_blast_hier_object_t occurrence = sn_vec_at(sn_blast_hier_object_t, &hierarchy.registers, i);
         const sn_module_t* module = occurrence.frame->blast.module;
         if (sn_blast_mode_has_transition(options.mode))
+        {
+            if (options.profile) options.profile(&occurrence.frame->blast, SN_REG_IN, true);
             reg_next[i] = sn_blast_hier_reg_next(occurrence);
+            if (options.profile) options.profile(&occurrence.frame->blast, SN_NONE, false);
+        }
         else
         {
             sn_obj_id_t reg_in = sn_obj_pair_in(module, occurrence.object);
@@ -3360,29 +3482,29 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         sn_blast_eval(&occurrence.frame->blast, sn_obj_fanin(module, loop_in, 0));
     }
 
+    if (hierarchy.hash.failed || (options.simple_aig && !sn_blast_reserve(&root->blast, outputs)))
+        goto cleanup;
     for (size_t i = 0; i < top->type_objects[SN_PO].size; i++)
     {
         sn_obj_id_t object = sn_vec_at(sn_obj_id_t, &top->type_objects[SN_PO], i);
         int* bits = sn_blast_eval(&root->blast, object);
         for (uint32_t bit = 0; bit < sn_obj_width(top, object); bit++)
         {
-            Mini_AigCreatePo(hierarchy.aig, bits[bit]);
+            sn_blast_hier_co(&hierarchy, bits[bit]);
             sn_blast_boundary_add_bit(&hierarchy, false, SN_BLAST_BOUNDARY_TOP_PO, root, object, bit,
                                       SN_INVALID_ID, (uint32_t)i);
         }
     }
     for (size_t i = 0; i < hierarchy.registers.size; i++)
         sn_blast_hier_emit_register_controls(
-            sn_vec_at(sn_blast_hier_object_t, &hierarchy.registers, i), hierarchy.aig);
+            sn_vec_at(sn_blast_hier_object_t, &hierarchy.registers, i));
     for (size_t i = 0; i < hierarchy.latches.size; i++)
         sn_blast_hier_emit_register_controls(
-            sn_vec_at(sn_blast_hier_object_t, &hierarchy.latches, i), hierarchy.aig);
+            sn_vec_at(sn_blast_hier_object_t, &hierarchy.latches, i));
     for (size_t i = 0; i < hierarchy.memory_reads.size; i++)
-        sn_blast_hier_emit_memory_inputs(sn_vec_at(sn_blast_hier_object_t, &hierarchy.memory_reads, i),
-                                         hierarchy.aig);
+        sn_blast_hier_emit_memory_inputs(sn_vec_at(sn_blast_hier_object_t, &hierarchy.memory_reads, i));
     for (size_t i = 0; i < hierarchy.memory_writes.size; i++)
-        sn_blast_hier_emit_memory_inputs(sn_vec_at(sn_blast_hier_object_t, &hierarchy.memory_writes, i),
-                                         hierarchy.aig);
+        sn_blast_hier_emit_memory_inputs(sn_vec_at(sn_blast_hier_object_t, &hierarchy.memory_writes, i));
     for (size_t i = 0; i < hierarchy.abstract_insts.size; i++)
     {
         sn_blast_hier_object_t occurrence =
@@ -3401,7 +3523,7 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
             int* bits = sn_blast_eval(&occurrence.frame->blast, fanin);
             for (uint32_t bit = 0; bit < sn_obj_width(module, fanin); bit++)
             {
-                Mini_AigCreatePo(hierarchy.aig, bits[bit]);
+                sn_blast_hier_co(&hierarchy, bits[bit]);
                 sn_blast_boundary_add_bit(&hierarchy, false, SN_BLAST_BOUNDARY_PRIMITIVE_INPUT,
                                           occurrence.frame, fanin, bit, occurrence.boundary_owner, slot);
             }
@@ -3421,14 +3543,14 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
                 (uint32_t)boundary->cos.size;
         for (uint32_t bit = 0; bit < sn_obj_width(module, occurrence.object); bit++)
         {
-            Mini_AigCreatePo(hierarchy.aig, bits[bit]);
+            sn_blast_hier_co(&hierarchy, bits[bit]);
             sn_blast_boundary_add_bit(&hierarchy, false, SN_BLAST_BOUNDARY_LOOP_INPUT, occurrence.frame,
                                       data, bit, occurrence.boundary_owner, bit);
         }
     }
 
     // Latches remain opaque state boundaries in every mode. Their output bits are ordinary CIs and their raw data
-    // bits are ordinary COs, so MiniAIG never mistakes them for edge-triggered registers. @put reconnects the saved
+    // bits are ordinary COs, keeping them separate from edge-triggered registers. @put reconnects the saved
     // latch flags and controls around the transformed combinational cloud.
     for (size_t i = 0; i < hierarchy.latches.size; i++)
     {
@@ -3442,7 +3564,7 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
                 (uint32_t)boundary->cos.size;
         for (uint32_t bit = 0; bit < sn_obj_width(module, occurrence.object); bit++)
         {
-            Mini_AigCreatePo(hierarchy.aig, bits[bit]);
+            sn_blast_hier_co(&hierarchy, bits[bit]);
             sn_blast_boundary_add_bit(&hierarchy, false, SN_BLAST_BOUNDARY_REG_INPUT, occurrence.frame,
                                       data, bit, occurrence.boundary_owner, bit);
         }
@@ -3464,38 +3586,41 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
         {
             bool invert = sn_blast_mode_has_transition(options.mode) && !options.raw_state &&
                           sn_blast_reg_init_bit(module, occurrence.object, bit);
-            Mini_AigCreatePo(hierarchy.aig, invert ? Mini_AigLitNot(bits[bit]) : bits[bit]);
+            sn_blast_hier_co(&hierarchy, invert ? Mini_AigLitNot(bits[bit]) : bits[bit]);
             sn_blast_boundary_add_bit(&hierarchy, false, SN_BLAST_BOUNDARY_REG_INPUT, occurrence.frame,
                                       data, bit, occurrence.boundary_owner, bit);
         }
-        if (sn_blast_mode_has_transition(options.mode))
-            free(reg_next[i]);
     }
-    free(reg_next);
     for (size_t i = 0; i < hierarchy.sequential_gates.size; i++) {
         sn_blast_hier_object_t cell = sn_vec_at(sn_blast_hier_object_t, &hierarchy.sequential_gates, i);
         for (uint32_t b = 0; b < 3; b++) {
-            Mini_AigCreatePo(hierarchy.aig, b == 1 ? Mini_AigLitNot(cell_next[i][b]) : cell_next[i][b]);
+            sn_blast_hier_co(&hierarchy, b == 1 ? Mini_AigLitNot(cell_next[i][b]) : cell_next[i][b]);
             sn_blast_boundary_add_bit(&hierarchy, false, SN_BLAST_BOUNDARY_GATE_NEXT, cell.frame, cell.object, b, (uint32_t)i, b);
         }
-        free(cell_next[i]);
     }
-    free(cell_next);
 
-    Mini_AigSetRegNum(hierarchy.aig, options.mode == SN_BLAST_SEQ ? (int)hierarchy.stats.flop_bits : 0);
-    assert(Mini_AigIsNormalized(hierarchy.aig));
+    if (hierarchy.hash.failed) goto cleanup;
     if (boundary)
+        boundary->register_bits = options.mode == SN_BLAST_SEQ ? (uint32_t)hierarchy.stats.flop_bits : 0;
+    if (aig)
     {
-        boundary->register_bits = (uint32_t)Mini_AigRegNum(hierarchy.aig);
-        assert(boundary->cis.size == (size_t)Mini_AigPiNum(hierarchy.aig));
-        assert(boundary->cos.size == (size_t)Mini_AigPoNum(hierarchy.aig));
+        Mini_AigSetRegNum(aig, options.mode == SN_BLAST_SEQ ? (int)hierarchy.stats.flop_bits : 0);
+        assert(Mini_AigIsNormalized(aig));
+        assert(!boundary || boundary->cis.size == (size_t)Mini_AigPiNum(aig));
+        assert(!boundary || boundary->cos.size == (size_t)Mini_AigPoNum(aig));
     }
     if (returned_stats)
         *returned_stats = hierarchy.stats;
-    Mini_Aig_t* result = hierarchy.aig;
+cleanup:
+    if (reg_next && sn_blast_mode_has_transition(options.mode))
+        for (size_t i = 0; i < hierarchy.registers.size; ++i)
+            free(reg_next[i]);
+    if (cell_next)
+        for (size_t i = 0; i < hierarchy.sequential_gates.size; ++i)
+            free(cell_next[i]);
+    free(reg_next);
+    free(cell_next);
     free(hierarchy.hash.slots);
-    sn_vec_destroy(&hierarchy.hash.map);
-    if (hierarchy.failed || hierarchy.hash.failed) { Mini_AigStop(result); result = NULL; }
     sn_blast_hier_destroy_frame(root);
     sn_vec_destroy(&hierarchy.memory_reads);
     sn_vec_destroy(&hierarchy.memory_writes);
@@ -3504,9 +3629,23 @@ static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_
     sn_vec_destroy(&hierarchy.loops);
     sn_vec_destroy(&hierarchy.abstract_insts);
     sn_vec_destroy(&hierarchy.sequential_gates);
-    if (!result && boundary) { sn_blast_boundary_destroy(boundary); sn_blast_boundary_init(boundary); }
     free(hierarchy.active_modules);
-    return result;
+    if (!hierarchy.hash.failed) return true;
+    if (boundary) { sn_blast_boundary_destroy(boundary); sn_blast_boundary_init(boundary); }
+    return false;
+}
+
+static inline Mini_Aig_t* sn_design_blast_hier_boundary_options(const sn_design_t* design,
+                                                                sn_module_id_t top_module_id,
+                                                                sn_blast_options_t options,
+                                                                sn_blast_hier_stats_t* returned_stats,
+                                                                sn_blast_boundary_t* boundary)
+{
+    Mini_Aig_t* aig = Mini_AigStart();
+    if (sn_design_blast_hier_into(design, top_module_id, options, returned_stats, boundary, aig, NULL))
+        return aig;
+    Mini_AigStop(aig);
+    return NULL;
 }
 
 static inline Mini_Aig_t* sn_design_blast_hier_options(const sn_design_t* design, sn_module_id_t top_module_id,

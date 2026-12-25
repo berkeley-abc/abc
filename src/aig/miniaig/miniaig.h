@@ -79,32 +79,60 @@ static inline int Mini_AigMaxCap( void )
     size_t nLimit = PTRDIFF_MAX / sizeof(int);
     return (nLimit < MINI_AIG_NULL ? (int)nLimit : MINI_AIG_NULL) & ~1;
 }
-static inline void Mini_AigGrow( Mini_Aig_t * p, int nCapMin )
+static inline int Mini_AigTryGrow( Mini_Aig_t * p, int nCapMin )
 {
     int * pArray;
     if ( p->nCap >= nCapMin )
-        return;
+        return 1;
     pArray = nCapMin <= Mini_AigMaxCap() ? MINI_AIG_REALLOC( int, p->pArray, nCapMin ) : NULL;
     if ( pArray == NULL )
+        return 0;
+    p->pArray = pArray;
+    p->nCap   = nCapMin;
+    return 1;
+}
+static inline void Mini_AigGrow( Mini_Aig_t * p, int nCapMin )
+{
+    if ( !Mini_AigTryGrow(p, nCapMin) )
     {
         fprintf( stderr, "MiniAIG cannot allocate %d entries.\n", nCapMin );
         abort();
     }
-    p->pArray = pArray;
-    p->nCap   = nCapMin;
+}
+
+static inline int Mini_AigNextCap( Mini_Aig_t * p )
+{
+    int nMax = Mini_AigMaxCap();
+    int nCap = p->nCap > nMax / 2 ? nMax : 2 * p->nCap;
+    return nCap < MINI_AIG_START_SIZE ? MINI_AIG_START_SIZE : nCap;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reserves room for additional nodes without aborting on failure.]
+
+***********************************************************************/
+static inline int Mini_AigTryReserve( Mini_Aig_t * p, uint64_t nNodes )
+{
+    int nCap, nRequired;
+    if ( nNodes <= (uint64_t)(p->nCap - p->nSize) / 2 )
+        return 1;
+    if ( nNodes > (uint64_t)(Mini_AigMaxCap() - p->nSize) / 2 )
+        return 0;
+    nRequired = p->nSize + 2 * (int)nNodes;
+    nCap = Mini_AigNextCap( p );
+    return Mini_AigTryGrow( p, nRequired > nCap ? nRequired : nCap );
 }
 static inline void Mini_AigPush( Mini_Aig_t * p, int Lit0, int Lit1 )
 {
     if ( p->nSize > p->nCap - 2 )
     {
-        int nMax = Mini_AigMaxCap();
-        int nCap = p->nCap > nMax / 2 ? nMax : 2 * p->nCap;
-        if ( p->nSize > nMax - 2 )
+        if ( p->nSize > Mini_AigMaxCap() - 2 )
         {
             fprintf( stderr, "MiniAIG capacity exceeded.\n" );
             abort();
         }
-        Mini_AigGrow( p, nCap < MINI_AIG_START_SIZE ? MINI_AIG_START_SIZE : nCap );
+        Mini_AigGrow( p, Mini_AigNextCap(p) );
     }
     p->pArray[p->nSize++] = Lit0;
     p->pArray[p->nSize++] = Lit1;

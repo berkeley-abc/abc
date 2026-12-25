@@ -18,11 +18,230 @@
 
 ***********************************************************************/
 #include "snGia.h"
+#define SN_BLAST2_USE_GIA
 #include "snBlast2.h"
 #include "snStitch.h"
 ABC_NAMESPACE_IMPL_START
 
 extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, int fGiaSimple );
+
+/**Function*************************************************************
+
+  Synopsis    [Charges just the interval since the previous evaluation event.]
+
+  Description [A single cursor follows nested evaluations across instances.
+               Record the creator of each new node once. Trial suffixes are
+               already rewound at operator exit. The hook never runs inside
+               the AND hash table or on a cached signal read.]
+
+***********************************************************************/
+static sn_obj_type_t Sn_GiaProfileEvent( sn_blast_ctx_t * pCtx, sn_obj_type_t Next, bool fEnter )
+{
+    Sn_GiaProfile_t * p = (Sn_GiaProfile_t *)pCtx->options.profile_context;
+    sn_obj_type_t Prev = p->Active;
+    int Size = pCtx->aig ? Mini_AigNodeNum(pCtx->aig) : Gia_ManObjNum((Gia_Man_t *)pCtx->hash->target->data);
+    abctime Now;
+    if ( Size > p->Capacity && p->Capacity >= 0 )
+    {
+        int Cap = Abc_MaxInt( Size, p->Capacity ? p->Capacity + p->Capacity / 2 : 1024 );
+        sn_obj_type_t * pNew = (sn_obj_type_t *)realloc( p->pOwners, (size_t)Cap );
+        if ( pNew )
+        {
+            p->pOwners = pNew;
+            p->Capacity = Cap;
+        }
+        else
+            p->Capacity = -1; // A failed optional profile must not fail extraction.
+    }
+    if ( Size > p->Size && p->Capacity >= 0 )
+        memset( p->pOwners + p->Size, Prev, Size - p->Size );
+    p->Size = Size;
+    Now = Abc_ClockHr();
+    if ( Prev != SN_NONE )
+        p->TimeNs[Prev] += Now - p->Stamp;
+    if ( fEnter )
+        ++p->Calls[Next];
+    p->Stamp = Now;
+    p->Active = Next;
+    return Prev;
+}
+void Sn_GiaProfileStart( sn_blast_options_t * pOptions, Sn_GiaProfile_t * p )
+{
+    memset( p, 0, sizeof(*p) );
+    pOptions->profile = Sn_GiaProfileEvent;
+    pOptions->profile_context = p;
+}
+void Sn_GiaProfileStop( sn_blast_options_t * pOptions )
+{
+    Sn_GiaProfile_t * p = (Sn_GiaProfile_t *)pOptions->profile_context;
+    ABC_FREE( p->pOwners );
+    pOptions->profile = NULL;
+    pOptions->profile_context = NULL;
+}
+static inline void Sn_GiaProfileCount( Sn_GiaProfile_t * p, int Id, int Built, int Live )
+{
+    if ( p && p->Capacity >= 0 )
+    {
+        sn_obj_type_t Type = Id < p->Size ? p->pOwners[Id] : (sn_obj_type_t)SN_NONE;
+        p->Built[Type] += Built;
+        p->Live[Type] += Live;
+    }
+}
+
+// A raw word operator can create many more gates than it has result bits.
+// Keep its private ANDs out of the shared literal space. Only the result
+// slots are visible to later operators. Each block uses the original MiniAIG
+// numbering up to First, then its own local numbering starting at First.
+typedef struct Sn_GiaBlock_t_ Sn_GiaBlock_t;
+struct Sn_GiaBlock_t_
+{
+    Sn_GiaBlock_t * pPrev, * pNext;
+    int First, nAnds, nOuts;
+    int * pFans, * pOuts;
+};
+typedef struct Sn_GiaBlocks_t_
+{
+    Sn_GiaBlock_t * pFirst, * pLast;
+    uint64_t nExtra;
+} Sn_GiaBlocks_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Saves a large operator before its local IDs can be reused.]
+
+***********************************************************************/
+static int * Sn_GiaSimpleOperator( sn_blast_ctx_t * p, sn_obj_id_t Obj )
+{
+    Sn_GiaBlocks_t * pBlocks = (Sn_GiaBlocks_t *)p->options.lower_context;
+    sn_obj_type_t Type = sn_obj_type(p->module, Obj);
+    Mini_Aig_t * pAig = p->aig;
+    Sn_GiaBlock_t * pBlock;
+    int * pOuts, First, nAnds, nOuts;
+    uint32_t k, nInputs;
+    if ( Type < SN_NEG || Type > SN_PMUX )
+        return NULL;
+    // Finish child operators first. Only this operator can refer to the
+    // internal nodes made after First, even across instance boundaries.
+    nInputs = sn_obj_fanin_count(p->module, Obj);
+    if ( Type == SN_BMUX )
+    {
+        // Packed constant tables are read directly, without a literal array.
+        sn_obj_type_t Data = sn_obj_type(p->module, sn_obj_fanin(p->module, Obj, SN_BMUX_ALTERNATIVES));
+        if ( Data == SN_CONST0 || Data == SN_CONST1 || Data == SN_CONST )
+            nInputs = 1;
+    }
+    for ( k = 0; k < nInputs; ++k )
+        sn_blast_eval( p, sn_obj_fanin(p->module, Obj, k) );
+    First = Mini_AigNodeNum(pAig);
+    pOuts = sn_blast_lower_default( p, Obj );
+    nAnds = Mini_AigNodeNum(pAig) - First;
+    nOuts = sn_obj_width(p->module, Obj);
+    // Amortize the block allocation and save at least half the node IDs.
+    if ( *p->failed || nAnds < 128 || nAnds / 2 < nOuts )
+        return pOuts;
+    pBlock = ABC_ALLOC( Sn_GiaBlock_t, 1 );
+    if ( pBlock == NULL || (pBlock->pFans = ABC_ALLOC(int, 2 * nAnds)) == NULL )
+    {
+        ABC_FREE( pBlock );
+        fprintf( stderr, "@blast -n: cannot store operator logic. Try @blast without -n.\n" );
+        *p->failed = true;
+        return pOuts;
+    }
+    pBlock->First = First;
+    pBlock->nAnds = nAnds;
+    pBlock->nOuts = nOuts;
+    pBlock->pOuts = pOuts;
+    memcpy( pBlock->pFans, pAig->pArray + 2 * First, sizeof(int) * 2 * nAnds );
+    pBlock->pPrev = pBlocks->pLast;
+    pBlock->pNext = NULL;
+    if ( pBlocks->pLast ) pBlocks->pLast->pNext = pBlock;
+    else pBlocks->pFirst = pBlock;
+    pBlocks->pLast = pBlock;
+    pBlocks->nExtra += nAnds - nOuts;
+
+    // Reserve one slot per result in the already allocated tail. Preserve
+    // aliases and constants so later operators see the original literals.
+    pAig->nSize = 2 * First;
+    pOuts = sn_blast_alloc_bits( nOuts );
+    for ( k = 0; k < (uint32_t)nOuts; ++k )
+    {
+        int Lit = Mini_AigAnd( pAig, 0, 0 );
+        pOuts[k] = (pBlock->pOuts[k] >> 1) < First ? pBlock->pOuts[k] : Lit;
+    }
+    return pOuts;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Marks the live ANDs in one block and its external inputs.]
+
+  Description [Use the sign of the first fanin as a temporary mark. All
+               MiniAIG literals are nonnegative. The forward pass replaces
+               this fanin with the new GIA literal.]
+
+***********************************************************************/
+static void Sn_GiaBlockMark( Sn_GiaBlock_t * p, int * pCopies, int Lit )
+{
+    int Id = Lit >> 1;
+    if ( Id < p->First )
+        pCopies[Id] = 1;
+    else
+    {
+        int * pFan = p->pFans + 2 * (Id - p->First);
+        if ( *pFan >= 0 ) *pFan = ~*pFan;
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Counts live ANDs in one operator, propagating marks to its inputs.]
+
+***********************************************************************/
+static int Sn_GiaBlockCount( Sn_GiaBlock_t * p, int * pCopies )
+{
+    int i, nLive = 0;
+    for ( i = 0; i < p->nOuts; ++i )
+        if ( pCopies[p->First + i] )
+            Sn_GiaBlockMark( p, pCopies, p->pOuts[i] );
+    for ( i = p->nAnds - 1; i >= 0; --i )
+        if ( p->pFans[2*i] < 0 )
+        {
+            Sn_GiaBlockMark( p, pCopies, ~p->pFans[2*i] );
+            Sn_GiaBlockMark( p, pCopies, p->pFans[2*i+1] );
+            ++nLive;
+        }
+    return nLive;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Translates a local or external literal, preserving its phase.]
+
+***********************************************************************/
+static int Sn_GiaBlockLit( Sn_GiaBlock_t * p, int * pCopies, int Lit )
+{
+    int Id = Lit >> 1;
+    return (Id < p->First ? pCopies[Id] : p->pFans[2 * (Id - p->First)]) ^ (Lit & 1);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Imports reachable gates in the original construction order.]
+
+***********************************************************************/
+static void Sn_GiaBlockCopy( Sn_GiaBlock_t * p, int * pCopies, Gia_Man_t * pGia )
+{
+    int i;
+    for ( i = 0; i < p->nAnds; ++i )
+        if ( p->pFans[2*i] < 0 )
+            p->pFans[2*i] = Gia_ManAppendAnd( pGia, Sn_GiaBlockLit(p, pCopies, ~p->pFans[2*i]),
+                                                   Sn_GiaBlockLit(p, pCopies, p->pFans[2*i+1]) );
+    for ( i = 0; i < p->nOuts; ++i )
+        if ( pCopies[p->First + i] )
+            pCopies[p->First + i] = Sn_GiaBlockLit(p, pCopies, p->pOuts[i]);
+    ABC_FREE( p->pFans );
+    ABC_FREE( p->pOuts );
+}
 
 /**Function*************************************************************
 
@@ -33,17 +252,32 @@ extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, in
                first so unused logic needs no GIA storage. Keep all CIs.]
 
 ***********************************************************************/
-static Gia_Man_t * Sn_GiaFromSimpleMiniAig( Mini_Aig_t * pMini )
+static Gia_Man_t * Sn_GiaFromSimpleMiniAig( Mini_Aig_t * pMini, Sn_GiaBlocks_t * pBlocks, Sn_GiaProfile_t * pProfile )
 {
     Gia_Man_t * pGia;
-    int i, nObjs = Mini_AigNodeNum(pMini);
+    Sn_GiaBlock_t * pBlock = pBlocks->pLast;
+    uint64_t nObjs = Mini_AigNodeNum(pMini);
+    int i, nCos = 0;
     int * pCopies = ABC_CALLOC( int, nObjs );
     if ( !pCopies )
-        return NULL;
-    for ( i = nObjs - 1; i > 0 && !Mini_AigNodeIsPi(pMini, i); --i )
     {
+        fprintf( stderr, "@blast -n: cannot allocate the GIA import map. Try @blast without -n.\n" );
+        return NULL;
+    }
+    for ( i = Mini_AigNodeNum(pMini) - 1; i > 0 && !Mini_AigNodeIsPi(pMini, i); --i )
+    {
+        if ( pBlock && i == pBlock->First + pBlock->nOuts - 1 )
+        {
+            int nLive = Sn_GiaBlockCount(pBlock, pCopies);
+            Sn_GiaProfileCount( pProfile, pBlock->First, pBlock->nAnds, nLive );
+            nObjs = nObjs - pBlock->nOuts + nLive;
+            i = pBlock->First;
+            pBlock = pBlock->pPrev;
+            continue;
+        }
         if ( Mini_AigNodeIsAnd(pMini, i) )
         {
+            Sn_GiaProfileCount( pProfile, i, 1, pCopies[i] != 0 );
             if ( !pCopies[i] )
             {
                 --nObjs;
@@ -51,21 +285,34 @@ static Gia_Man_t * Sn_GiaFromSimpleMiniAig( Mini_Aig_t * pMini )
             }
             pCopies[Mini_AigNodeFanin1(pMini, i) >> 1] = 1;
         }
+        else
+            ++nCos;
         pCopies[Mini_AigNodeFanin0(pMini, i) >> 1] = 1;
     }
+    assert( !pBlock );
     // A 29-bit fanin distance equal to GIA_NONE is reserved for terminals.
     if ( nObjs > GIA_NONE )
     {
-        fprintf( stderr, "@blast -n: %d objects exceed the GIA limit of %d. Try @blast without -n.\n", nObjs, GIA_NONE );
+        // The reverse scan stops at the last CI, or at constant zero.
+        fprintf( stderr, "@blast -n: %llu reachable ANDs, %llu objects exceed the GIA limit of %d. "
+                         "Try @blast without -n or select a smaller module with -M.\n",
+                 (unsigned long long)(nObjs - nCos - i - 1), (unsigned long long)nObjs, GIA_NONE );
         ABC_FREE( pCopies );
         return NULL;
     }
-    pGia = Gia_ManStart( nObjs );
+    pGia = Gia_ManStart( (int)nObjs );
+    pBlock = pBlocks->pFirst;
     pGia->pName = Abc_UtilStrsav( "MiniAig" );
     pGia->fGiaSimple = 1;
     pCopies[0] = 0;
     for ( i = 1; i < Mini_AigNodeNum(pMini); ++i )
-        if ( Mini_AigNodeIsPi(pMini, i) )
+        if ( pBlock && i == pBlock->First )
+        {
+            Sn_GiaBlockCopy( pBlock, pCopies, pGia );
+            i += pBlock->nOuts - 1;
+            pBlock = pBlock->pNext;
+        }
+        else if ( Mini_AigNodeIsPi(pMini, i) )
             pCopies[i] = Gia_ManAppendCi( pGia );
         else if ( Mini_AigNodeIsPo(pMini, i) )
             Gia_ManAppendCo( pGia, Abc_Lit2LitL(pCopies, Mini_AigNodeFanin0(pMini, i)) );
@@ -73,14 +320,100 @@ static Gia_Man_t * Sn_GiaFromSimpleMiniAig( Mini_Aig_t * pMini )
             pCopies[i] = Gia_ManAppendAnd( pGia, Abc_Lit2LitL(pCopies, Mini_AigNodeFanin0(pMini, i)),
                                                  Abc_Lit2LitL(pCopies, Mini_AigNodeFanin1(pMini, i)) );
     ABC_FREE( pCopies );
-    assert( Gia_ManObjNum(pGia) == nObjs );
+    assert( !pBlock && Gia_ManObjNum(pGia) == (int)nObjs );
     Gia_ManSetRegNum( pGia, Mini_AigRegNum(pMini) );
     return pGia;
 }
 
 /**Function*************************************************************
 
-  Synopsis    [Blasts a module and imports the resulting MiniAIG into a GIA.]
+  Synopsis    [Emits SN logic directly into a shared GIA.]
+
+  Description [Reserve GIA_NONE for terminals. Returning -1 stops construction
+               before a fanin distance can overflow or GIA can exit.]
+
+***********************************************************************/
+static void * Sn_GiaStart( uint64_t nTerminals )
+{
+    // Size the initial hash from the boundary already counted by the frame
+    // walk. Cap the estimate for very wide cuts. GIA grows it on demand.
+    int nObjs = nTerminals > (1 << 22) ? (1 << 24) : Abc_MaxInt( 1024, 4 * (int)nTerminals );
+    if ( nTerminals >= GIA_NONE )
+    {
+        fprintf( stderr, "SN blast: boundary exceeds the GIA limit. Select a smaller module with -M.\n" );
+        return NULL;
+    }
+    return Gia_ManStart( nObjs );
+}
+static void * Sn_GiaStartHashed( uint64_t nTerminals )
+{
+    Gia_Man_t * pGia = (Gia_Man_t *)Sn_GiaStart( nTerminals );
+    if ( pGia ) Gia_ManHashAlloc( pGia );
+    return pGia;
+}
+static int Sn_GiaAppendCi( void * p )
+{
+    Gia_Man_t * pGia = (Gia_Man_t *)p;
+    return Gia_ManObjNum(pGia) < GIA_NONE ? Gia_ManAppendCi(pGia) : -1;
+}
+static int Sn_GiaHashAnd( sn_blast_ctx_t * p, int a, int b )
+{
+    Gia_Man_t * pGia = (Gia_Man_t *)p->hash->target->data;
+    return Gia_ManObjNum(pGia) < GIA_NONE ? Gia_ManHashAnd(pGia, a, b) : -1;
+}
+static int Sn_GiaAppendCo( void * p, int Lit )
+{
+    Gia_Man_t * pGia = (Gia_Man_t *)p;
+    return Gia_ManObjNum(pGia) < GIA_NONE ? Gia_ManAppendCo(pGia, Lit) : -1;
+}
+
+static Gia_Man_t * Sn_GiaBlastDirect( const sn_design_t * pDesign, sn_module_id_t Top,
+    sn_blast_options_t Options, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
+    int fContext, sn_blast2_stats_t * pReport )
+{
+    abctime Start = Abc_Clock();
+    // @blast2 uses its own reversible hash during both passes.
+    sn_blast_target_t Target = { NULL, fContext ? Sn_GiaStart : Sn_GiaStartHashed, Sn_GiaAppendCi,
+        fContext ? sn_blast2_hash_and : Sn_GiaHashAnd, Sn_GiaAppendCo };
+    int fOk = fContext ? sn_design_blast2_hier_into(pDesign, Top, Options, &pResult->Stats, pBoundary, pReport, NULL, &Target)
+                       : sn_design_blast_hier_into(pDesign, Top, Options, &pResult->Stats, pBoundary, NULL, &Target);
+    Gia_Man_t * pGia = (Gia_Man_t *)Target.data, * pClean;
+    if ( !fOk )
+    {
+        if ( pGia && Gia_ManObjNum(pGia) == GIA_NONE )
+            fprintf( stderr, "%s: reached the GIA limit of %d objects. Select a smaller module with -M.\n",
+                     fContext ? "@blast2" : "@blast", GIA_NONE );
+        Gia_ManStopP( &pGia );
+        return NULL;
+    }
+    assert( (size_t)Gia_ManCiNum(pGia) == pBoundary->cis.size );
+    assert( (size_t)Gia_ManCoNum(pGia) == pBoundary->cos.size );
+    if ( !fContext ) Gia_ManHashStop( pGia );
+    Gia_ManSetRegNum( pGia, pBoundary->register_bits );
+    pGia->pName = Abc_UtilStrsav( "MiniAig" );
+    pResult->MiniAnds = Gia_ManAndNum(pGia);
+    pResult->BlastTime = Abc_Clock() - Start;
+    Start = Abc_Clock();
+    pClean = Gia_ManCleanup( pGia );
+    if ( Options.profile == Sn_GiaProfileEvent )
+    {
+        // Cleanup leaves the new literal in Value and ~0 on dangling nodes.
+        Sn_GiaProfile_t * p = (Sn_GiaProfile_t *)Options.profile_context;
+        Gia_Obj_t * pObj;
+        int i;
+        p->HashHits = pGia->nHashHit;
+        p->HashMisses = pGia->nHashMiss;
+        Gia_ManForEachAnd( pGia, pObj, i )
+            Sn_GiaProfileCount( p, i, 1, ~pObj->Value != 0 );
+    }
+    Gia_ManStop( pGia );
+    pResult->ImportTime = Abc_Clock() - Start;
+    return pClean;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Selects direct GIA construction or a MiniAIG-specific extraction.]
 
 ***********************************************************************/
 static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id_t Top,
@@ -88,6 +421,8 @@ static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id
     int fContext, sn_blast2_stats_t * pReport )
 {
     Sn_GiaResult_t Result = {{0}};
+    Sn_GiaBlocks_t Blocks = {0};
+    sn_blast_options_t Options;
     Gia_Man_t * pGia;
     Mini_Aig_t * pMini;
     abctime Start;
@@ -96,16 +431,38 @@ static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id
     if ( !pDesign || Top >= pDesign->modules.size || !pOptions || !pBoundary ||
          pBoundary->occurrences.size || pBoundary->cis.size || pBoundary->cos.size )
         return NULL;
+    Options = *pOptions;
+    // Raw operators, user-supplied lowering and observers can inspect MiniAIG nodes.
+    if ( !Options.simple_aig && !Options.lower_operator && !Options.observe_object )
+        return Sn_GiaBlastDirect(pDesign, Top, Options, pBoundary, pResult ? pResult : &Result, fContext, pReport);
+    if ( Options.simple_aig && !fContext && !Options.lower_operator && !Options.observe_object )
+    {
+        Options.lower_operator = Sn_GiaSimpleOperator;
+        Options.lower_context = &Blocks;
+    }
     Start = Abc_Clock();
     pMini = fContext ? sn_design_blast2_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary, pReport)
-                     : sn_design_blast_hier_boundary_options(pDesign, Top, *pOptions, &Result.Stats, pBoundary);
+                     : sn_design_blast_hier_boundary_options(pDesign, Top, Options, &Result.Stats, pBoundary);
     Result.BlastTime = Abc_Clock() - Start;
-    if ( !pMini ) return NULL;
-    Result.MiniAnds = Mini_AigAndNum(pMini);
-    Start = Abc_Clock();
-    pGia = pOptions->simple_aig ? Sn_GiaFromSimpleMiniAig(pMini) : Gia_ManFromMiniAig(pMini, NULL, 0);
-    Result.ImportTime = Abc_Clock() - Start;
-    Mini_AigStop(pMini);
+    pGia = NULL;
+    if ( pMini )
+    {
+        Result.MiniAnds = Mini_AigAndNum(pMini) + Blocks.nExtra;
+        Start = Abc_Clock();
+        pGia = Options.simple_aig ? Sn_GiaFromSimpleMiniAig(pMini, &Blocks,
+            Options.profile == Sn_GiaProfileEvent ? (Sn_GiaProfile_t *)Options.profile_context : NULL)
+            : Gia_ManFromMiniAig(pMini, NULL, 0);
+        Result.ImportTime = Abc_Clock() - Start;
+        Mini_AigStop(pMini);
+    }
+    while ( Blocks.pFirst )
+    {
+        Sn_GiaBlock_t * pBlock = Blocks.pFirst;
+        Blocks.pFirst = pBlock->pNext;
+        ABC_FREE( pBlock->pOuts );
+        ABC_FREE( pBlock->pFans );
+        ABC_FREE( pBlock );
+    }
     if ( pResult ) *pResult = Result;
     return pGia;
 }

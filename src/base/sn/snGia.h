@@ -28,9 +28,25 @@ ABC_NAMESPACE_HEADER_START
 typedef struct Sn_GiaResult_t_
 {
     sn_blast_hier_stats_t Stats;
+    // Keep the original API names. In direct mode ImportTime measures cleanup
+    // and MiniAnds counts GIA ANDs before dangling logic is removed.
     abctime BlastTime, ImportTime;
-    int MiniAnds;
+    uint64_t MiniAnds;
 } Sn_GiaResult_t;
+
+// Optional per-type statistics for one extraction. SN_NONE collects ANDs
+// emitted by the boundary driver outside individual object evaluations.
+typedef struct Sn_GiaProfile_t_
+{
+    uint64_t Calls[SN_OBJ_TYPE_COUNT], Built[SN_OBJ_TYPE_COUNT], Live[SN_OBJ_TYPE_COUNT];
+    uint64_t HashHits, HashMisses;
+    abctime TimeNs[SN_OBJ_TYPE_COUNT], Stamp;
+    sn_obj_type_t * pOwners;
+    sn_obj_type_t Active;
+    int Size, Capacity;
+} Sn_GiaProfile_t;
+void Sn_GiaProfileStart( sn_blast_options_t * pOptions, Sn_GiaProfile_t * p );
+void Sn_GiaProfileStop( sn_blast_options_t * pOptions );
 
 typedef struct Sn_GiaOptions_t_
 {

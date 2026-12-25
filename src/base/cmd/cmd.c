@@ -236,6 +236,8 @@ int CmdCommandTime( Abc_Frame_t * pAbc, int argc, char **argv )
     fprintf( pAbc->Err, "      \t\tprint the runtime since the last call\n" );
     fprintf( pAbc->Err, "   -c \t\tclears the elapsed time without printing it\n" );
     fprintf( pAbc->Err, "   -p \t\tprints elapsed and total time with six decimal places\n" );
+    fprintf( pAbc->Err, "      \t\tUse 'set cmdtime' to trace each command in seconds, 'unset cmdtime' to stop.\n" );
+    fprintf( pAbc->Err, "      \t\tSum self times to exclude nested commands from their callers.\n" );
     fprintf( pAbc->Err, "   -h \t\tprint the command usage\n" );
     return 1;
 }
