@@ -11826,9 +11826,12 @@ struct ModuleImporter
                 ProceduralValues reset_values;
                 if (!lower_reset_branch(*sequential.asynchronous_body, reset_values))
                     return false;
-                if (sequential.set_body)
+                sn_obj_id_t reset_signal = sequential.reset;
+                uint32_t reset_flags = sequential.flags;
+                bool separate_set = sequential.set_body != nullptr;
+                if (separate_set)
                 {
-                    // Do not OR asynchronous edges: the second edge may arrive while the first is high.
+                    // Keep independent edges for reset/set and asynchronous data loads.
                     ProceduralValues set_values;
                     if (!lower_reset_branch(*sequential.set_body, set_values))
                         return false;
@@ -11850,6 +11853,53 @@ struct ModuleImporter
                         ok = ok && reset_set(target, reset_values.values, set_values.values);
                     for (const auto& target : sequential.selected_targets)
                         ok = ok && reset_set(target, reset_values.selected_values, set_values.selected_values);
+                    if (!ok && legacy)
+                    {
+                        // Only combine two known, identical constant actions on every target.
+                        // A masked X or Z must not compare equal to its two-state placeholder.
+                        auto same_constant = [&](const auto& key, const auto& first, const auto& second) {
+                            auto a = first.find(key);
+                            auto b = second.find(key);
+                            if (a == first.end() || b == second.end())
+                                return false;
+                            sn_obj_id_t lhs = a->second;
+                            sn_obj_id_t rhs = b->second;
+                            if (lhs == SN_INVALID_ID || rhs == SN_INVALID_ID ||
+                                constant_valid_masks.contains(lhs) || constant_valid_masks.contains(rhs) ||
+                                constant_z_masks.contains(lhs) || constant_z_masks.contains(rhs) ||
+                                !sn_obj_same_typed_value(module, lhs, rhs))
+                                return false;
+                            auto type = sn_obj_type(module, lhs);
+                            if (type == SN_CONST0)
+                                return true;
+                            if (type != SN_CONST1 && type != SN_CONST)
+                                return false;
+                            for (uint32_t i = 0; i < sn_obj_width(module, lhs); ++i)
+                                if (!sn_const_bit(module, lhs, i))
+                                    return false;
+                            return true;
+                        };
+                        ok = true;
+                        for (const auto* target : sequential.targets)
+                            ok = ok && same_constant(target, reset_values.values, set_values.values);
+                        for (const auto& target : sequential.selected_targets)
+                            ok = ok && same_constant(target, reset_values.selected_values, set_values.selected_values);
+                        if (ok)
+                        {
+                            auto active = [&](sn_obj_id_t signal, uint32_t negedge) {
+                                return (reset_flags & negedge)
+                                    ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                                    : signal;
+                            };
+                            sn_obj_id_t controls[2] = {active(sequential.reset, SN_REG_RESET_NEGEDGE),
+                                                       active(sequential.set, SN_REG_SET_NEGEDGE)};
+                            reset_signal = sn_module_add_operator(module, SN_LOG_OR, 1, false, 2, controls, nullptr);
+                            reset_flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
+                            separate_set = false;
+                            std::fprintf(stderr, "sn-slang: warning: merging two asynchronous controls that load the "
+                                                 "same value into one reset. Release before the clock edge.\n");
+                        }
+                    }
                     if (!ok)
                     {
                         report_block_targets(sequential, "asynchronous controls require reset then set for each register");
@@ -11859,13 +11909,13 @@ struct ModuleImporter
                 auto configure_reset = [&](sn_obj_pair_t pair, sn_obj_id_t reset_value) {
                     reset_value = materialize_constant_slice(reset_value);
                     sn_obj_type_t reset_type = sn_obj_type(module, reset_value);
-                    if (sequential.set_body)
+                    if (separate_set)
                     {
-                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, sequential.reset);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, reset_signal);
                         sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
                         if (reset_type != SN_CONST0)
                             sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
-                        sn_reg_set_flags(module, pair.out, sequential.flags | SN_REG_SET_ASYNC);
+                        sn_reg_set_flags(module, pair.out, reset_flags | SN_REG_SET_ASYNC);
                         return true;
                     }
                     bool all_ones = reset_type != SN_CONST0;
@@ -11877,26 +11927,26 @@ struct ModuleImporter
 
                     if (reset_type == SN_CONST0)
                     {
-                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, sequential.reset);
-                        sn_reg_set_flags(module, pair.out, sequential.flags);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_RESET, reset_signal);
+                        sn_reg_set_flags(module, pair.out, reset_flags);
                         return true;
                     }
                     if (all_ones)
                     {
-                        uint32_t flags = sequential.flags & SN_REG_CLOCK_NEGEDGE;
+                        uint32_t flags = reset_flags & SN_REG_CLOCK_NEGEDGE;
                         flags |= SN_REG_SET_ASYNC;
-                        if (sequential.flags & SN_REG_RESET_NEGEDGE)
+                        if (reset_flags & SN_REG_RESET_NEGEDGE)
                             flags |= SN_REG_SET_NEGEDGE;
-                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.reset);
+                        sn_reg_set_fanin(module, pair.out, SN_REG_SET, reset_signal);
                         sn_reg_set_flags(module, pair.out, flags);
                         return true;
                     }
                     // SystemVerilog permits an asynchronous load value, for example a boot address sampled while
                     // reset is active. SN_REG_RESET_VALUE is a general data fanin and intentionally represents
                     // this case; constants zero and one above retain their more compact specialized encodings.
-                    sn_reg_set_fanin(module, pair.out, SN_REG_RESET, sequential.reset);
+                    sn_reg_set_fanin(module, pair.out, SN_REG_RESET, reset_signal);
                     sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
-                    sn_reg_set_flags(module, pair.out, sequential.flags);
+                    sn_reg_set_flags(module, pair.out, reset_flags);
                     return true;
                 };
                 for (const ValueSymbol* target : sequential.targets)
