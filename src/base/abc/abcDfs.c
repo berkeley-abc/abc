@@ -330,11 +330,11 @@ Vec_Ptr_t * Abc_NtkDfsReverse( Abc_Ntk_t * pNtk )
         Abc_ObjForEachFanout( pObj, pFanout, k )
             Abc_NtkDfsReverse_rec( pFanout, vNodes );
     }
-    // add constant nodes in the end
+    // visit constant nodes and any nodes driven solely by constants
     if ( !Abc_NtkIsStrash(pNtk) ) {
         Abc_NtkForEachNode( pNtk, pObj, i )
             if ( Abc_NodeIsConst(pObj) )
-                Vec_PtrPush( vNodes, pObj );
+                Abc_NtkDfsReverse_rec( pObj, vNodes );
     }
     return vNodes;
 }
