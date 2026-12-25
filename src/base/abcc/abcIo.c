@@ -21,6 +21,9 @@
 #include "aig/gia/giaAig.h"
 #include "base/sn/snRead.h"
 #include "base/sn/snGia.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 
 ABC_NAMESPACE_IMPL_START
 
@@ -48,7 +51,6 @@ static int Abc_CommandAbc9ReadBlif           ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9ReadCBlif          ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9ReadStg            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9ReadVer            ( Abc_Frame_t * pAbc, int argc, char ** argv );
-static int Abc_CommandAbc9WriteVer           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Write              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9WriteLut           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9LNetRead           ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -94,7 +96,6 @@ void Abc_InitIo( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&read_cblif",   Abc_CommandAbc9ReadCBlif,    0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&read_stg",     Abc_CommandAbc9ReadStg,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&read_ver",     Abc_CommandAbc9ReadVer,      0 );
-    Cmd_CommandAdd( pAbc, "ABC9",         "&write_ver",    Abc_CommandAbc9WriteVer,     0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&w",            Abc_CommandAbc9Write,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&write",        Abc_CommandAbc9Write,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&wlut",         Abc_CommandAbc9WriteLut,     0 );
@@ -1630,256 +1631,195 @@ usage:
 
 /**Function*************************************************************
 
-  Synopsis    []
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
+  Synopsis    [Matches a lower-case file suffix without changing the path.]
 
 ***********************************************************************/
-int Abc_CommandAbc9WriteVer( Abc_Frame_t * pAbc, int argc, char ** argv )
+static int Abc_IoHasSuffix( const char * pName, const char * pSuffix )
 {
-    extern void Gia_WriteVerilogInt( char * pFileName, Gia_Man_t * pGia, int fUseGates, int fVerbose, int fUseCtrlPis );
-    extern void Gia_WriteMappedVerilog( char * pFileName, Gia_Man_t * pGia, int fVerbose );
-    char * pFileSpec = NULL;
-    Abc_Ntk_t * pNtkSpec = NULL;
-    char * pFileName;
-    char ** pArgvNew;
-    int c, nArgcNew;
-    int fUseCtrlPis = 0;
-    int fUseGates = 0;
-    int fUseLuts = 0;
-    int fVerbose = 0;
-    Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "Scglvh" ) ) != EOF )
-    {
-        switch ( c )
-        {
-        case 'S':
-            if ( globalUtilOptind >= argc )
-            {
-                Abc_Print( -1, "Command line switch \"-S\" should be followed by a file name.\n" );
-                goto usage;
-            }
-            pFileSpec = argv[globalUtilOptind];
-            globalUtilOptind++;
-            break;
-        case 'c':
-            fUseCtrlPis ^= 1;
-            break;
-        case 'g':
-            fUseGates ^= 1;
-            break;
-        case 'l':
-            fUseLuts ^= 1;
-            break;
-        case 'v':
-            fVerbose ^= 1;
-            break;
-        case 'h':
-            goto usage;
-        default:
-            goto usage;
-        }
-    }
-    pArgvNew = argv + globalUtilOptind;
-    nArgcNew = argc - globalUtilOptind;
-    if ( nArgcNew != 1 )
-    {
-        Abc_Print( -1, "Expecting output file name on the command line.\n" );
-        return 1;
-    }
-    pFileName = argv[globalUtilOptind];
-    if ( pFileSpec == NULL )
-    {
-        if ( pAbc->pGia == NULL )
-        {
-            Abc_Print( -1, "There is no AIG to write.\n" );
-            return 1;
-        }
-        // Check if we should write LUT-based Verilog
-        if ( fUseLuts )
-        {
-            if ( !Gia_ManHasMapping(pAbc->pGia) )
-            {
-                Abc_Print( -1, "Cannot write LUT-based Verilog because AIG is not mapped.\n" );
-                Abc_Print( -1, "Use \"&if\" to map the AIG first, or omit the -l flag.\n" );
-                return 1;
-            }
-            Gia_WriteMappedVerilog( pFileName, pAbc->pGia, fVerbose );
-        }
-        else
-        {
-            Gia_WriteVerilogInt( pFileName, pAbc->pGia, fUseGates, fVerbose, fUseCtrlPis );
-        }
-    }
-    else
-    {
-        if ( pAbc->pNtkCur == NULL )
-        {
-            Abc_Print( -1, "There is no mapped file to write.\n" );
-            return 1;
-        }
-        pNtkSpec = Io_ReadNetlist( pFileSpec, Io_ReadFileType(pFileSpec), 0 );
-        if ( pNtkSpec == NULL )
-        {
-            Abc_Print( -1, "Reading hierarchical Verilog for the specification has failed.\n" );
-            return 1;
-        }
-        Abc_NtkInsertHierarchyGia( pNtkSpec, pAbc->pNtkCur, fVerbose );
-        Io_WriteVerilog( pNtkSpec, pFileName, 0, 0 );
-        Abc_NtkDelete( pNtkSpec );
-    }
-    return 0;
-
-usage:
-    Abc_Print( -2, "usage: &write_ver [-S <file>] [-cglvh] <file>\n" );
-    Abc_Print( -2, "\t          writes hierarchical Verilog\n" );
-    Abc_Print( -2, "\t-S file : file name for the original design (required when hierarchy is present)\n" );
-    Abc_Print( -2, "\t-c      : add clk/rst ports for seq AIGs [default = %s]\n", fUseCtrlPis? "no": "yes" );
-    Abc_Print( -2, "\t-g      : toggle output gates vs assign-statements [default = %s]\n", fUseGates? "gates": "assigns" );
-    Abc_Print( -2, "\t-l      : write LUT6-based Verilog for mapped AIGs [default = %s]\n", fUseLuts? "yes": "no" );
-    Abc_Print( -2, "\t-v      : toggle verbose output [default = %s]\n", fVerbose? "yes": "no" );
-    Abc_Print( -2, "\t-h      : print the command usage\n");
-    Abc_Print( -2, "\t<file>  : the file name\n");
+    size_t n = strlen(pName), k = strlen(pSuffix);
+    if ( n < k )
+        return 0;
+    for ( pName += n - k; *pSuffix; pName++, pSuffix++ )
+        if ( tolower((unsigned char)*pName) != *pSuffix )
+            return 0;
     return 1;
 }
 
 /**Function*************************************************************
 
-  Synopsis    []
-
-  Description []
-
-  SideEffects []
-
-  SeeAlso     []
+  Synopsis    [Writes the current GIA, or reinserts the mapped network with -S.]
 
 ***********************************************************************/
 int Abc_CommandAbc9Write( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
-    char * pFileName;
-    char ** pArgvNew;
-    int c, nArgcNew;
-    int fUnique  = 0;
-    int fVerilog = 0;
-    int fVerNand = 0;
-    int fInter   = 0;
-    int fInterComb = 0;
-    int fAssign  = 0;
-    int fVerBufs = 0;
-    int fMiniAig = 0;
-    int fMiniLut = 0;
-    int fWriteNewLine = 0;
-    int fReverse = 0;
-    int fSkipComment = 0;
-    int fVerbose = 0;
+    Gia_Man_t * pGia = pAbc->pGia;
+    char * pFileName, * pFileSpec = NULL, * pEnd;
+    int c, Style, Ports, fVerilog, fBinary, fMiniAig, fAssign;
+    int fUnique = 0, fOptA = 0, fMiniLut = 0;
+    int fGates = 0, fNand = 0, fDirect = 0, fMapped = 0, fWrapper = 0, fUsePi = 0;
+    int fPrims = 0, fGroup = 0, fBufs = 0;
+    int fNewLine = 0, fSkipTime = 0, fAlign = 0, fVerbose = 0;
+    long Width = 0;
     Extra_UtilGetoptReset();
-    while ( ( c = Extra_UtilGetopt( argc, argv, "upqicabmlnrsvh" ) ) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "WSupqicabmlnrsvdgkAh")) != EOF )
     {
         switch ( c )
         {
-        case 'u':
-            fUnique ^= 1;
+        case 'W':
+            if ( globalUtilOptind >= argc )
+                goto usage;
+            errno = 0;
+            Width = strtol( argv[globalUtilOptind++], &pEnd, 10 );
+            if ( *pEnd || errno == ERANGE || Width < GIA_VER_WIDTH_MIN || Width > INT_MAX )
+            {
+                Abc_Print( -1, "Expected a line width between %d and %d.\n", GIA_VER_WIDTH_MIN, INT_MAX );
+                return 1;
+            }
             break;
-        case 'p':
-            fVerilog ^= 1;
+        case 'S':
+            if ( globalUtilOptind >= argc )
+                goto usage;
+            pFileSpec = argv[globalUtilOptind++];
             break;
-        case 'q':
-            fVerNand ^= 1;
-            break;
-        case 'i':
-            fInter ^= 1;
-            break;
-        case 'c':
-            fInterComb ^= 1;
-            break;      
-        case 'a':
-            fAssign ^= 1;
-            break;                        
-        case 'b':
-            fVerBufs ^= 1;
-            break;
-        case 'm':
-            fMiniAig ^= 1;
-            break;
-        case 'l':
-            fMiniLut ^= 1;
-            break;
-        case 'n':
-            fWriteNewLine ^= 1;
-            break;
-        case 'r':
-            fReverse ^= 1;
-            break;            
-        case 's':
-            fSkipComment ^= 1;
-            break;
-        case 'v':
-            fVerbose ^= 1;
-            break;
-        case 'h':
-            goto usage;
-        default:
-            goto usage;
+        case 'u': fUnique   ^= 1; break;
+        case 'a': fOptA     ^= 1; break;
+        case 'l': fMiniLut  ^= 1; break;
+        case 'n': fNewLine  ^= 1; break;
+        case 's': fSkipTime ^= 1; break;
+        case 'd': fDirect   ^= 1; break;
+        case 'g': fGates    ^= 1; break;
+        case 'm': fMapped   ^= 1; break;
+        case 'q': fNand     ^= 1; break;
+        case 'p': fPrims    ^= 1; break;
+        case 'c': fGroup    ^= 1; break;
+        case 'b': fBufs     ^= 1; break;
+        case 'r': break; // Accepted but unused by the original writer.
+        case 'i': fWrapper  ^= 1; break;
+        case 'k': fUsePi    ^= 1; break;
+        case 'A': fAlign    ^= 1; break;
+        case 'v': fVerbose  ^= 1; break;
+        default: goto usage;
         }
     }
-    pArgvNew = argv + globalUtilOptind;
-    nArgcNew = argc - globalUtilOptind;
-    if ( nArgcNew != 1 )
-    {
-        Abc_Print( -1, "There is no file name.\n" );
-        return 1;
-    }
-    if ( pAbc->pGia == NULL )
-    {
-        Abc_Print( -1, "Abc_CommandAbc9Write(): There is no AIG to write.\n" );
-        return 1;
-    }
+    if ( argc != globalUtilOptind + 1 )
+        goto usage;
     pFileName = argv[globalUtilOptind];
+    // Resolve -a after parsing so -pa and -ap both select assignments.
+    fMiniAig = fOptA && !fPrims;
+    fAssign  = fOptA &&  fPrims;
+    // Explicit binary formats and AIGER options take precedence over the suffix.
+    fBinary = fUnique || fMiniAig || fMiniLut || fNewLine || fSkipTime;
+    fVerilog = fPrims || fDirect || fGates || fNand || fMapped || fUsePi || fAlign || Width || pFileSpec;
+    if ( !fBinary && (Abc_IoHasSuffix(pFileName, ".v.gz") || Abc_IoHasSuffix(pFileName, ".sv.gz")) )
+    {
+        Abc_Print( -1, "The GIA writer does not support compressed Verilog. Use .v or .sv.\n" );
+        return 1;
+    }
+    if ( !fBinary && (Abc_IoHasSuffix(pFileName, ".v") || Abc_IoHasSuffix(pFileName, ".sv")) )
+        fVerilog = 1;
+    if ( fUnique + fMiniAig + fMiniLut > 1 || (fBinary && fVerilog) ||
+         fMapped + fDirect + fGates + fNand + (pFileSpec != NULL) > 1 ||
+         (pFileSpec && (fPrims || fWrapper || fUsePi)) ||
+         (fVerilog && (fAssign || fGroup || fBufs) && (!fPrims || fMapped || fNand || fGates || fDirect)) )
+    {
+        Abc_Print( -1, "Incompatible output options. Use \"&w -h\" for the supported formats.\n" );
+        return 1;
+    }
+    if ( pFileSpec )
+    {
+        Abc_Ntk_t * pSpec;
+        int fOk;
+        if ( !pAbc->pNtkCur || !Abc_NtkHasMapping(pAbc->pNtkCur) )
+        {
+            Abc_Print( -1, "Hierarchy insertion requires the current mapped ABC network.\n" );
+            return 1;
+        }
+        pSpec = Io_ReadNetlist( pFileSpec, Io_ReadFileType(pFileSpec), 0 );
+        if ( !pSpec )
+        {
+            Abc_Print( -1, "Cannot read the original hierarchy from \"%s\".\n", pFileSpec );
+            return 1;
+        }
+        fOk = Abc_NtkInsertHierarchyGia( pSpec, pAbc->pNtkCur, fVerbose );
+        if ( fOk )
+            fOk = Abc_NtkWriteVerilogGia( pSpec, pFileName, fAlign, (int)Width );
+        else
+            Abc_Print( -1, "Cannot insert the mapped network into this hierarchy.\n" );
+        Abc_NtkDelete( pSpec );
+        return !fOk;
+    }
+    if ( !pGia )
+    {
+        Abc_Print( -1, "There is no AIG to write.\n" );
+        return 1;
+    }
     if ( fUnique )
     {
-        Gia_Man_t * pInput = pAbc->pGia, * pGia;
+        Gia_Man_t * pInput = pGia, * pCanon;
         if ( Gia_ManXorNum(pInput) || Gia_ManMuxNum(pInput) )
             pInput = Gia_ManDupExpand(pInput);
-        pGia = Gia_ManIsoCanonicize( pInput, fVerbose );
-        Gia_AigerWriteSimple( pGia, pFileName );
-        Gia_ManStop( pGia );
-        if ( pInput != pAbc->pGia ) Gia_ManStop(pInput);
+        pCanon = Gia_ManIsoCanonicize( pInput, fVerbose );
+        Gia_AigerWriteSimple( pCanon, pFileName );
+        Gia_ManStop( pCanon );
+        if ( pInput != pGia )
+            Gia_ManStop( pInput );
     }
-    else if ( fVerNand )
-        Gia_ManDumpVerilogNand( pAbc->pGia, pFileName );
-    else if ( fVerilog )
-        Gia_ManDumpVerilog( pAbc->pGia, pFileName, NULL, fVerBufs, fInter, fInterComb, fAssign, fReverse );
     else if ( fMiniAig )
-        Gia_ManWriteMiniAig( pAbc->pGia, pFileName );
+        Gia_ManWriteMiniAig( pGia, pFileName );
     else if ( fMiniLut )
-        Gia_ManWriteMiniLut( pAbc->pGia, pFileName );
+    {
+        if ( !Gia_ManHasMapping(pGia) )
+        {
+            Abc_Print( -1, "MiniLUT requires a LUT mapping. Run \"&if\" first.\n" );
+            return 1;
+        }
+        Gia_ManWriteMiniLut( pGia, pFileName );
+    }
+    else if ( fVerilog )
+    {
+        Style = fMapped ? GIA_VER_MAPPED : fNand ? GIA_VER_NAND : (fDirect || fAssign) ? GIA_VER_DIRECT :
+                (fPrims || fGates) ? GIA_VER_GATES : GIA_VER_ASSIGN;
+        Ports = fPrims ? GIA_VER_SCALAR : GIA_VER_AUTO;
+        if ( fGroup || (fNand && !fPrims && !fWrapper) )
+            Ports = GIA_VER_GROUPED, fWrapper = 0;
+        else if ( fBufs )
+            Ports = GIA_VER_BUFFERED;
+        return !Gia_ManWriteVerilog( pGia, pFileName, Style, Ports, fWrapper, fUsePi, fAlign, (int)Width );
+    }
     else
-        Gia_AigerWriteS( pAbc->pGia, pFileName, 0, 0, fWriteNewLine, fSkipComment );
+        return !Gia_AigerWriteChecked( pGia, pFileName, 0, 0, fNewLine, fSkipTime );
     return 0;
 
 usage:
-    Abc_Print( -2, "usage: &w [-upqicabmlnsvh] <file>\n" );
-    Abc_Print( -2, "\t         writes the current AIG into the AIGER file\n" );
-    Abc_Print( -2, "\t         native XORs are expanded into private, consecutive three-AND patterns\n" );
-    Abc_Print( -2, "\t-u     : toggle writing canonical AIG structure [default = %s]\n", fUnique? "yes" : "no" );
-    Abc_Print( -2, "\t-p     : toggle writing Verilog with 'and' and 'not' [default = %s]\n", fVerilog? "yes" : "no" );
-    Abc_Print( -2, "\t-q     : toggle writing Verilog with NAND-gates [default = %s]\n", fVerNand? "yes" : "no" );
-    Abc_Print( -2, "\t-i     : toggle writing the interface module in Verilog [default = %s]\n", fInter? "yes" : "no" );
-    Abc_Print( -2, "\t-c     : toggle writing the interface module in Verilog [default = %s]\n", fInterComb? "yes" : "no" );
-    Abc_Print( -2, "\t-a     : toggle writing the interface module with assign-statements [default = %s]\n", fAssign? "yes" : "no" );
-    Abc_Print( -2, "\t-b     : toggle writing additional buffers in Verilog [default = %s]\n", fVerBufs? "yes" : "no" );
-    Abc_Print( -2, "\t-m     : toggle writing MiniAIG rather than AIGER [default = %s]\n", fMiniAig? "yes" : "no" );
-    Abc_Print( -2, "\t-l     : toggle writing MiniLUT rather than AIGER [default = %s]\n", fMiniLut? "yes" : "no" );
-    Abc_Print( -2, "\t-n     : toggle writing \'\\n\' after \'c\' in the AIGER file [default = %s]\n", fWriteNewLine? "yes": "no" );
-    //Abc_Print( -2, "\t-r     : toggle reversing the order of input/output bits [default = %s]\n", fReverse? "yes": "no" );    
-    Abc_Print( -2, "\t-s     : toggle skipping the timestamp in the output file [default = %s]\n", fSkipComment? "yes": "no" );
-    Abc_Print( -2, "\t-v     : toggle verbose output [default = %s]\n", fVerbose? "yes": "no" );
-    Abc_Print( -2, "\t-h     : print the command usage\n");
-    Abc_Print( -2, "\t<file> : the file name\n");
+    Abc_Print( -2, "usage: &w [-W <num>] [-S <file>] [-pqicbdgmkAualnsvh] <file>\n" );
+    Abc_Print( -2, "\t            defaults to Verilog for .v and .sv, otherwise AIGER\n" );
+    Abc_Print( -2, "\t            Verilog maps ports to numbered wires before the aligned logic by default\n" );
+    Abc_Print( -2, "\t-W <num>  : maximum Verilog line width (at least %d) [default = %d]\n", GIA_VER_WIDTH_MIN, GIA_VER_WIDTH );
+    Abc_Print( -2, "\t            without -W, a long identifier may occupy a longer line\n" );
+    Abc_Print( -2, "\t-S <file> : insert the mapped ABC network into the original hierarchy\n" );
+    Abc_Print( -2, "\t-d        : toggle compact assignments using port names directly [default = %s]\n", fDirect ? "yes" : "no" );
+    Abc_Print( -2, "\t-p        : toggle writing scalar Verilog with explicit and, not and buf gates [default = %s]\n", fPrims ? "yes" : "no" );
+    Abc_Print( -2, "\t            use -pa for assignments in place of gates\n" );
+    Abc_Print( -2, "\t-c        : toggle a single grouped interface module with -p [default = %s]\n", fGroup ? "yes" : "no" );
+    Abc_Print( -2, "\t-b        : toggle additional I/O buffers with -p [default = %s]\n", fBufs ? "yes" : "no" );
+    Abc_Print( -2, "\t-g        : toggle writing primitive gates with grouped ports [default = %s]\n", fGates ? "yes" : "no" );
+    Abc_Print( -2, "\t-q        : toggle writing NAND gates [default = %s]\n", fNand ? "yes" : "no" );
+    Abc_Print( -2, "\t-m        : toggle writing mapped cells or LUTs (up to 6 inputs) [default = %s]\n", fMapped ? "yes" : "no" );
+    Abc_Print( -2, "\t-i        : toggle adding a packed vector wrapper [default = %s]\n", fWrapper ? "yes" : "no" );
+    Abc_Print( -2, "\t-k        : toggle using PI 0 as clock in place of extra clk/rst ports [default = %s]\n", fUsePi ? "yes" : "no" );
+    Abc_Print( -2, "\t-A        : toggle column alignment for other Verilog styles [default = %s]\n", fAlign ? "yes" : "no" );
+    Abc_Print( -2, "\t-u        : toggle writing canonical AIGER [default = %s]\n", fUnique ? "yes" : "no" );
+    Abc_Print( -2, "\t-a        : toggle writing MiniAIG (assignments with -p) [default = %s]\n", fOptA ? "yes" : "no" );
+    Abc_Print( -2, "\t-l        : toggle writing MiniLUT [default = %s]\n", fMiniLut ? "yes" : "no" );
+    Abc_Print( -2, "\t-n        : toggle adding a newline after the AIGER comment marker [default = %s]\n", fNewLine ? "yes" : "no" );
+    Abc_Print( -2, "\t-s        : toggle omitting the AIGER timestamp [default = %s]\n", fSkipTime ? "yes" : "no" );
+    Abc_Print( -2, "\t-v        : toggle verbose output [default = %s]\n", fVerbose ? "yes" : "no" );
+    Abc_Print( -2, "\t-h        : print the command usage\n" );
+    Abc_Print( -2, "\t<file>    : output file name\n" );
+    Abc_Print( -2, "Example: &w design.v\n" );
+    Abc_Print( -2, "         &w -p gates.v\n" );
+    Abc_Print( -2, "         &w -a design.mini\n" );
+    Abc_Print( -2, "         &nf2; &w -m -W 120 mapped.v\n" );
     return 1;
 }
 

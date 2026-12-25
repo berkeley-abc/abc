@@ -7546,6 +7546,10 @@ SOURCE=.\src\aig\gia\giaUtil.c
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\aig\gia\giaVer.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\aig\gia\giaDecGraph.cpp
 # End Source File
 # Begin Source File
