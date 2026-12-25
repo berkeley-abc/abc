@@ -9782,6 +9782,53 @@ struct ModuleImporter
         return merge_case_values(select, nullptr, branches, branches.front(), result);
     }
 
+    // These bindings belong to one function loop. The enclosing call and
+    // subsequent loops must see the current procedural values again.
+    struct LoopLocals
+    {
+        EvalContext& context;
+        std::vector<const ValueSymbol*> bound;
+
+        ~LoopLocals()
+        {
+            for (const ValueSymbol* symbol : bound)
+                context.deleteLocal(symbol);
+        }
+    };
+
+    /**Function*************************************************************
+
+      Synopsis    [Binds read-only automatic locals in a function loop test.]
+
+      Description [Let Slang evaluate the test with the declared widths and
+                   signs. Do not freeze a value that a loop or call may update.]
+
+    ***********************************************************************/
+    void bind_loop_locals(const ForLoopStatement& loop, const ProceduralValues& environment,
+                          LoopLocals& locals)
+    {
+        AssignedSymbols effects;
+        loop.visit(effects);
+        if (effects.has_call)
+            return;
+        loop.stopExpr->visit(makeVisitor([&](auto&, const NamedValueExpression& name) {
+            const auto* variable = name.symbol.as_if<VariableSymbol>();
+            if (!variable || variable->lifetime != VariableLifetime::Automatic ||
+                !variable->getType().isIntegral() || locals.context.findLocal(variable) ||
+                effects.assigned.contains(variable))
+                return;
+            auto it = environment.values.find(variable);
+            if (it == environment.values.end() || it->second == SN_INVALID_ID)
+                return;
+            auto value = known_integer(it->second);
+            if (!value || value->getBitWidth() != variable->getType().getBitWidth())
+                return;
+            value->setSigned(variable->getType().isSigned());
+            locals.context.createLocal(variable, ConstantValue(std::move(*value)));
+            locals.bound.push_back(variable);
+        }));
+    }
+
     sn_obj_id_t procedural_escape(const ProceduralValues& environment)
     {
         sn_obj_id_t escape = SN_INVALID_ID;
@@ -9802,6 +9849,11 @@ struct ModuleImporter
 
     bool lower_guarded_statement(const Statement& statement, ProceduralValues& environment)
     {
+        // Any definitely taken escape makes the rest of the block unreachable.
+        for (sn_obj_id_t flag : {environment.return_flag, environment.break_flag, environment.continue_flag})
+            if (flag != SN_INVALID_ID)
+                if (auto value = known_integer(flag); value && value->as<uint64_t>() == 1)
+                    return true;
         sn_obj_id_t escape = procedural_escape(environment);
         if (escape == SN_INVALID_ID)
             return lower_statement(statement, environment);
@@ -10694,6 +10746,11 @@ struct ModuleImporter
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
 
+            LoopLocals locals{loop_context, {}};
+            if (!dynamic_iteration_limit && active_return_value && loop->loopVars.size() == 1 &&
+                loop->loopVars.front()->getInitializer() &&
+                constant_integer(*loop->loopVars.front()->getInitializer()) == 0)
+                bind_loop_locals(*loop, environment, locals);
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
