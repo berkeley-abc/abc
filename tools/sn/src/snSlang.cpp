@@ -707,6 +707,78 @@ struct FormalStatementCounters
     }
 };
 
+// A hierarchical read either exports a local value or forwards a child
+// instance's extra output. Symbol identity keeps escaped dots unambiguous.
+struct XmrSource
+{
+    const Symbol* symbol;
+    uint32_t slot;
+
+    bool operator==(const XmrSource&) const = default;
+};
+
+struct XmrPlan
+{
+    std::unordered_map<const InstanceBodySymbol*, std::vector<XmrSource>> outputs;
+    std::unordered_map<const HierarchicalValueExpression*, XmrSource> reads;
+
+    /**Function*************************************************************
+
+      Synopsis    [Routes a downward read through the canonical bodies along its path.]
+
+    ***********************************************************************/
+    bool add_read(const HierarchicalValueExpression& expression)
+    {
+        if (reads.contains(&expression))
+            return true;
+        // Reading a memory word requires an address on a memory read port.
+        const auto& ref = expression.ref;
+        if (!ref.target || ref.isUpward() || ref.isViaIfacePort() || !expression.type->isIntegral())
+            return false;
+        std::vector<const InstanceSymbol*> path;
+        const Scope* scope = nullptr;
+        for (const auto& part : ref.path)
+        {
+            if (!std::holds_alternative<std::string_view>(part.selector))
+                return false;
+            if (&*part.symbol == ref.target)
+                break;
+            const Symbol* next = scope ? scope->find(part.symbol->name) : &*part.symbol;
+            if (!next)
+                return false;
+            if (const auto* inst = next->as_if<InstanceSymbol>(); inst && inst->isModule())
+            {
+                const auto* child = canonical_body(inst->body);
+                if (!outputs.contains(child))
+                    return false;
+                path.push_back(inst);
+                scope = child;
+            }
+            else if (scope)
+            {
+                scope = next->as_if<Scope>();
+                if (!scope)
+                    return false;
+            }
+        }
+        const Symbol* leaf = scope ? scope->find(ref.target->name) : nullptr;
+        if (!leaf || !leaf->as_if<ValueSymbol>() || leaf->kind != ref.target->kind)
+            return false;
+        XmrSource source{leaf, SN_INVALID_ID};
+        for (auto it = path.rbegin(); it != path.rend(); ++it)
+        {
+            auto& ports = outputs.at(canonical_body((*it)->body));
+            auto pos = std::find(ports.begin(), ports.end(), source);
+            uint32_t slot = uint32_t(pos - ports.begin());
+            if (pos == ports.end())
+                ports.push_back(source);
+            source = {*it, slot};
+        }
+        reads.emplace(&expression, source);
+        return true;
+    }
+};
+
 struct ModuleImporter
 {
     struct PartialDriver
@@ -932,6 +1004,10 @@ struct ModuleImporter
     std::unordered_map<sn_obj_id_t, SelectedValue> latch_declarations;
     std::unordered_map<const ValueSymbol*, sn_obj_id_t> combinational_placeholders;
     std::unordered_map<SelectedValue, sn_obj_id_t, SelectedValueHash> combinational_selected_placeholders;
+    const XmrPlan& xmr_plan;
+    XmrPlan& next_xmr_plan;
+    std::unordered_map<const InstanceSymbol*, sn_obj_id_t> xmr_instances;
+    std::unordered_map<const HierarchicalValueExpression*, sn_obj_id_t> xmr_placeholders;
     std::vector<PendingInstance> pending_insts;
     bool preserve_state = false;
     std::unordered_set<std::string> warned_unknown_modules;
@@ -964,6 +1040,7 @@ struct ModuleImporter
     sn_slang_assertion_policy_t assertion_policy = SN_SLANG_ASSERT_WARN;
 
     ModuleImporter(sn_module_t* module, const InstanceBodySymbol* body,
+                   const XmrPlan& xmr_plan, XmrPlan& next_xmr_plan,
                    const std::unordered_map<const InstanceBodySymbol*, sn_module_id_t>* body_modules,
                    const SourceManager* source_manager, TranslateOffCache* translate_off_cache,
                    ApproximationCounters* approximation_counters,
@@ -972,7 +1049,7 @@ struct ModuleImporter
                    sn_slang_assertion_policy_t assertion_policy = SN_SLANG_ASSERT_WARN) :
         module(module), body(body), body_modules(body_modules), source_manager(source_manager),
         translate_off_cache(translate_off_cache), approximation_counters(approximation_counters),
-        formal_statement_counters(formal_statement_counters),
+        formal_statement_counters(formal_statement_counters), xmr_plan(xmr_plan), next_xmr_plan(next_xmr_plan),
         memories_from_attributes_only(memories_from_attributes_only),
         preserve_metadata(preserve_metadata), assertion_policy(assertion_policy)
     {
@@ -1330,6 +1407,26 @@ struct ModuleImporter
             if (const auto* inst = element.symbol->as_if<InstanceSymbol>(); inst && inst->isModule())
                 return true;
         return false;
+    }
+
+    /**Function*************************************************************
+
+      Synopsis    [Returns one of the hidden outputs appended to a child instance.]
+
+    ***********************************************************************/
+    sn_obj_id_t xmr_output(const XmrSource& source) const
+    {
+        const auto* inst = source.symbol->as_if<InstanceSymbol>();
+        if (!inst)
+            return SN_INVALID_ID;
+        auto object = xmr_instances.find(inst);
+        auto it = xmr_plan.outputs.find(canonical_body(inst->body));
+        if (object == xmr_instances.end() || it == xmr_plan.outputs.end() || source.slot >= it->second.size())
+            return SN_INVALID_ID;
+        uint32_t count = sn_owner_output_count(module, object->second);
+        if (count < it->second.size())
+            return SN_INVALID_ID;
+        return sn_owner_output(module, object->second, count - uint32_t(it->second.size()) + source.slot);
     }
 
     static const Expression* retained_boundary_port_connection(const HierarchicalValueExpression& expression)
@@ -1702,6 +1799,11 @@ struct ModuleImporter
             // A field symbol has no storage of its own. Let the general lvalue
             // path keep both the enclosing variable and the field offset.
             if (value_expression.as_if<MemberAccessExpression>())
+                return nullptr;
+            // A child array has no local driver. Resolve it across the module
+            // boundary before selecting a word, or the undriven fallback gives zero.
+            if (const auto* ref = value_expression.as_if<HierarchicalValueExpression>();
+                ref && value_expression.type->isUnpackedArray() && crosses_retained_module_boundary(*ref))
                 return nullptr;
             return referenced_value(value_expression);
         };
@@ -3085,7 +3187,30 @@ struct ModuleImporter
         {
             if (const Expression* connection = retained_boundary_port_connection(*hierarchical))
                 return lower_expression(*connection);
-            report_timing_error(expression.sourceRange.start(),
+            if (auto it = xmr_plan.reads.find(hierarchical); it != xmr_plan.reads.end())
+            {
+                if (sn_obj_id_t value = xmr_output(it->second); value != SN_INVALID_ID)
+                    return value;
+            }
+            else if (next_xmr_plan.add_read(*hierarchical))
+            {
+                // Only lowering knows which reads survive control flow and loop unrolling.
+                // This temporary cut keeps the value symbolic in the discarded pass.
+                auto [slot, first] = xmr_placeholders.try_emplace(hierarchical, SN_INVALID_ID);
+                if (first)
+                {
+                    uint32_t bits = width(*expression.type);
+                    if (!bits)
+                        return SN_INVALID_ID;
+                    auto loop = sn_module_add_loop_pair(module, bits, expression.type->isSigned(), nullptr, nullptr);
+                    sn_obj_connect(module, loop.in, 0, loop.out);
+                    slot->second = loop.out;
+                }
+                return slot->second;
+            }
+            report_timing_error(expression.sourceRange.start(), expression.type->isUnpackedArray() ?
+                                "hierarchical reference crosses a retained module boundary "
+                                "(unpacked array reads are unsupported)" :
                                 "hierarchical reference crosses a retained module boundary");
             return SN_INVALID_ID;
         }
@@ -12399,6 +12524,12 @@ struct ModuleImporter
             if (!bind_value_symbol(*output.value, fan))
                 return false;
         }
+        auto hidden = xmr_plan.outputs.find(canonical_body(inst.body));
+        if (cell == SN_LIB_NONE && hidden != xmr_plan.outputs.end() && !hidden->second.empty())
+        {
+            xmr_instances.emplace(&inst, object);
+            output_index += uint32_t(hidden->second.size());
+        }
         if (output_index != child_output_count)
         {
             std::fprintf(stderr, "sn-slang: child output count does not match elaborated port list\n");
@@ -12933,6 +13064,27 @@ struct ModuleImporter
             std::string name(port->name);
             sn_obj_id_t output = sn_module_add_po(module, bits, port->getType().isSigned(), name.c_str(), driver);
             add_metadata(output, *value);
+        }
+        // Existing ports stay in declaration order ahead of the hidden ports.
+        auto it = xmr_plan.outputs.find(&body);
+        if (it == xmr_plan.outputs.end())
+            return true;
+        uint32_t slot = 0;
+        for (const auto& source : it->second)
+        {
+            sn_obj_id_t driver = source.slot == SN_INVALID_ID
+                ? lower_value(source.symbol->as<ValueSymbol>()) : xmr_output(source);
+            if (driver == SN_INVALID_ID)
+            {
+                std::fprintf(stderr, "sn-slang: cannot export hierarchical value '%.*s'\n",
+                             int(source.symbol->name.size()), source.symbol->name.data());
+                return false;
+            }
+            std::string name = "__sn_xmr_" + std::to_string(module->id) + "_" + std::to_string(slot++);
+            while (sn_name_find(&module->design->names, name.c_str()) != SN_INVALID_ID || body.find(name))
+                name += '_';
+            sn_module_add_po(module, sn_obj_width(module, driver), sn_obj_is_signed(module, driver),
+                             name.c_str(), driver);
         }
         return true;
     }
@@ -13586,6 +13738,9 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
             uint32_t cell = sn_library_find_cell(design->library, name.c_str());
             return (!rtl_cells.contains(name) || stubs.contains(body)) && sn_library_scalar_cell(design->library, cell);
         });
+
+    XmrPlan xmr_plan, next_xmr_plan;
+lower_modules:
     TranslateOffCache translate_off_cache(compilation->getSourceManager());
     std::unordered_map<const InstanceBodySymbol*, sn_module_id_t> body_modules;
     std::unordered_map<const DefinitionSymbol*, const InstanceBodySymbol*> definition_owners;
@@ -13625,7 +13780,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         if (std::getenv("SN_PROGRESS"))
             std::fprintf(stderr, "sn-slang: importing module '%.*s'\n",
                          int(body->getDefinition().name.size()), body->getDefinition().name.data());
-        ModuleImporter importer(module, body, &body_modules, compilation->getSourceManager(), &translate_off_cache,
+        ModuleImporter importer(module, body, xmr_plan, next_xmr_plan, &body_modules,
+                                compilation->getSourceManager(), &translate_off_cache,
                                 &approximation_counters, &formal_statement_counters,
                                 memories_from_attributes_only, preserve_metadata, assertion_policy);
         importer.preserve_state = preserve_state;
@@ -13666,6 +13822,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                 return stage_failed("black-box topological validation");
             continue;
         }
+        // Only ordinary RTL children can acquire an extra port.
+        next_xmr_plan.outputs.try_emplace(body);
         if (!importer.collect_port_initializers(*body))
             return stage_failed("port-initializer collection");
         if (!importer.collect_assignments(*body))
@@ -13713,6 +13871,18 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
             sn_design_destroy(design);
             return nullptr;
         }
+    }
+
+    // Each retry adds at least one distinct read from the elaborated AST.
+    // Rebuild the children with their new ports. Never publish temporary cuts.
+    if (next_xmr_plan.reads.size() != xmr_plan.reads.size())
+    {
+        sn_design_t* next = sn_design_create();
+        next->library = sn_library_retain(design->library);
+        sn_design_destroy(design);
+        design = next;
+        xmr_plan = next_xmr_plan;
+        goto lower_modules;
     }
 
     repair_warnings.report_suppressed();
