@@ -14,7 +14,7 @@ endif()
 
 if(NOT TARGET slang::slang)
     set(SLANG_SOURCE_DIR "" CACHE PATH "Existing Slang checkout; empty downloads the pinned revision")
-    set(sn_slang_pin "43028607069b954beaf3f5afd5a73016957c0162")
+    set(sn_slang_pin "0f471e136aa5fc81b43630e1e81f6324e570ebfc")
     # SLANG_REVISION holds the pin in the cache, so older checkouts can reuse the folder.
     # A cached value equal to the previous default (or empty) follows the current pin;
     # any other value is a user override. Keep the seed below at master's old default.
@@ -36,15 +36,14 @@ if(NOT TARGET slang::slang)
     set(SLANG_INCLUDE_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(SLANG_INCLUDE_INSTALL OFF CACHE BOOL "" FORCE)
     set(SLANG_USE_MIMALLOC OFF CACHE BOOL "" FORCE)
-    # Use explicit URLs: this Slang revision otherwise derives a prefix from the
-    # caller's Git remote, which is unavailable in source archives and some builds.
+    # Explicit URLs also support overrides pointing to older Slang revisions.
     include(FetchContent)
     FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-        GIT_TAG 12.2.0 GIT_SHALLOW ON SYSTEM EXCLUDE_FROM_ALL)
+        GIT_TAG 12.2.1 GIT_SHALLOW ON SYSTEM EXCLUDE_FROM_ALL)
     FetchContent_Declare(boost_regex GIT_REPOSITORY https://github.com/MikePopoloski/regex.git
         GIT_TAG boost-1.91.0 GIT_SHALLOW ON SOURCE_SUBDIR _no_build_)
     FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
-        GIT_TAG v3.4.0 GIT_SHALLOW ON FIND_PACKAGE_ARGS 3.4)
+        GIT_TAG v3.5.1 GIT_SHALLOW ON FIND_PACKAGE_ARGS 3.5)
     if(SLANG_SOURCE_DIR)
         if(NOT EXISTS "${SLANG_SOURCE_DIR}/include/slang/ast/Compilation.h")
             message(FATAL_ERROR "SLANG_SOURCE_DIR is not a SystemVerilog Slang checkout")

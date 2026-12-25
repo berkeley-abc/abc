@@ -8,7 +8,6 @@
 ABC_NAMESPACE_HEADER_START
 
 typedef struct bounds bounds;
-typedef struct changes changes;
 typedef struct delays delays;
 typedef struct delay delay;
 typedef struct remember remember;
@@ -91,10 +90,6 @@ struct remember {
 };
 
 struct kissat;
-
-changes kissat_changes (struct kissat *);
-
-bool kissat_changed (changes before, changes after);
 
 void kissat_init_limits (struct kissat *);
 

@@ -13515,6 +13515,20 @@ static void repair_module_connections(sn_module_t* module, RepairWarnings& warni
 
 } // namespace
 
+/**Function*************************************************************
+
+  Synopsis    [Selects the unused-code flag for current or older Slang headers.]
+
+***********************************************************************/
+template<typename Flags>
+static constexpr Flags sn_unused_code_flag()
+{
+    if constexpr (requires { Flags::IgnoreUnusedCode; })
+        return Flags::IgnoreUnusedCode;
+    else
+        return Flags::IgnoreUninstantiatedModules;
+}
+
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -13633,6 +13647,12 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         driver.options.keywordMapping.emplace_back("...*.v", parsing::KeywordVersion::v1364_2005);
         driver.options.keywordMapping.emplace_back("...*.v.gz", parsing::KeywordVersion::v1364_2005);
     }
+#if defined(SN_REQUIRE_PATCHED_SLANG)
+    // Preserve support for selecting a generate iteration in a config instance path.
+    driver.options.warningOptions.emplace_back("no-nonstandard-config-select");
+    driver.options.warningOptions.emplace_back("no-error=edge-path-no-data-source");
+    driver.options.warningOptions.emplace_back("no-error=udp-init-val-form");
+#endif
     // Legacy parameterized functions often contain out-of-range references in case branches that are unreachable
     // for a particular specialization. Commercial Verilog tools traditionally accept this synthesis idiom.
     driver.options.warningOptions.emplace_back("no-index-oob");
@@ -13644,7 +13664,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         // Synthesis imports only the selected hierarchy. Unreferenced modules
         // may have invalid defaults intended to be overridden by other tops.
         // Referenced instances still receive full semantic checking.
-        driver.options.compilationFlags[CompilationFlags::IgnoreUninstantiatedModules] = true;
+        driver.options.compilationFlags[sn_unused_code_flag<CompilationFlags>()] = true;
     }
     for (int i = 0; i < define_count; i++)
     {

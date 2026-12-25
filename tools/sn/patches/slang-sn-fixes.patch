@@ -1,142 +1,65 @@
 diff --git a/include/slang/ast/Compilation.h b/include/slang/ast/Compilation.h
-index 7fb9e8807..91c407618 100644
+index 70a0ad7a8..a43a0f640 100644
 --- a/include/slang/ast/Compilation.h
 +++ b/include/slang/ast/Compilation.h
-@@ -151,6 +151,10 @@ enum class SLANG_EXPORT CompilationFlags {
-     /// additional lints, like port and parameter name checks, can run on it.
-     CheckUninstantiated = 1 << 21,
+@@ -161,6 +161,10 @@ enum class SLANG_EXPORT CompilationFlags {
+     /// equivalent except for four-statedness, converting each element.
+     RelaxArrayStateConversions = 1 << 22,
 +
 +    /// Opt-in handling of legacy synthesis sources in the SN companion.
-+    SnLegacy = 1 << 22,
++    SnLegacy = 1 << 23,
  };
--SLANG_BITMASK(CompilationFlags, CheckUninstantiated)
+-SLANG_BITMASK(CompilationFlags, RelaxArrayStateConversions)
 +SLANG_BITMASK(CompilationFlags, SnLegacy)
 +#define SLANG_HAS_SN_LEGACY 4
 
  /// Contains various options that can control compilation behavior.
 diff --git a/include/slang/parsing/Lexer.h b/include/slang/parsing/Lexer.h
-index 68dab3145..69e449f91 100644
+index de68a1150..0097fb065 100644
 --- a/include/slang/parsing/Lexer.h
 +++ b/include/slang/parsing/Lexer.h
-@@ -82,4 +82,7 @@ struct SLANG_EXPORT LexerOptions {
-     /// in macro definitions.
-     bool allowMacroTrailingSpace = false;
+@@ -95,4 +95,7 @@ struct SLANG_EXPORT LexerOptions {
+     /// a line comment or string literal; it continues until the next newline.
+     bool allowBareCR = false;
 +
 +    /// Tolerate embedded carriage returns in line comments of LF-based sources.
 +    bool allowCommentCR = false;
  };
 
-@@ -125,4 +128,5 @@ public:
+@@ -141,4 +144,5 @@ public:
      /// scanning. Used when parsing library map file paths that may contain /* glob patterns.
      void setFilePathMode(bool enable) { filePathMode = enable; }
 +    void setSuppressCommentHandlers(bool enable) { suppressCommentHandlers = enable; }
 
      /// Concatenates two tokens together. This may result in more than one output token
-@@ -219,4 +223,5 @@ private:
+@@ -242,4 +246,5 @@ private:
      Diagnostics& diagnostics;
      LexerOptions options;
 +    bool suppressCommentHandlers = false;
 
      // the source text and start and end pointers within it
-diff --git a/include/slang/parsing/Preprocessor.h b/include/slang/parsing/Preprocessor.h
---- a/include/slang/parsing/Preprocessor.h
-+++ b/include/slang/parsing/Preprocessor.h
-@@ -44,4 +44,6 @@
-     /// a file will result in an error.
-     uint32_t maxIncludeDepth = 1024;
-+
-+    bool allowRepeatedPaste = false;
-
-     /// The version of the SystemVerilog language to use.
 diff --git a/scripts/diagnostics.txt b/scripts/diagnostics.txt
-index b2b84e869..e7c40ed0a 100644
+index c424f732b..a28aeb3cc 100644
 --- a/scripts/diagnostics.txt
 +++ b/scripts/diagnostics.txt
-@@ -40,4 +40,5 @@ error BadHexDigit "expected hexadecimal digit"
+@@ -41,4 +41,5 @@ error BadHexDigit "expected hexadecimal digit"
  error TooManyLexerErrors "lexer has encountered too many errors (input is a binary file?)"
  error UnclosedTranslateOff "missing '{}' counterpart for this directive"
 +warning comment-cr CommentCR "treating text after a bare carriage return as part of this comment in legacy mode"
  warning unknown-escape-code UnknownEscapeCode "unknown character escape sequence '\\\\{}'"
  warning nonstandard-escape-code NonstandardEscapeCode "non-standard character escape sequence '\\\\{}'"
-@@ -1297,5 +1298,5 @@ group default = { real-underflow real-overflow vector-overflow int-overflow unco
+@@ -1408,5 +1409,5 @@ group default = { invalid-clocking-delay real-underflow real-overflow vector-ove
                    extra-pragma-args expected-diag-arg unknown-diag-arg pragma-diag-level explicit-static
-                   static-skipped elem-not-found dynarray-index dynarray-range queue-range empty-queue
--                  unknown-escape-code missing-top warning-task unsized-concat finish-num
-+                  comment-cr unknown-escape-code missing-top warning-task unsized-concat finish-num
-                   nonblocking-final constraint-missing missing-format dpi-spec enum-range udp-port-empty
+                   static-skipped elem-not-found invalid-assoc-index dynarray-index dynarray-range queue-range empty-queue
+-                  queue-bound unknown-escape-code missing-top warning-task unsized-concat finish-num
++                  queue-bound comment-cr unknown-escape-code missing-top warning-task unsized-concat finish-num
+                   nonblocking-final constraint-missing missing-format dpi-spec udp-port-empty
                    lifetime-prototype net-inconsistent port-coercion empty-body reversed-range
-diff --git a/source/ast/expressions/ConversionExpression.cpp b/source/ast/expressions/ConversionExpression.cpp
---- a/source/ast/expressions/ConversionExpression.cpp
-+++ b/source/ast/expressions/ConversionExpression.cpp
-@@ -335,6 +335,16 @@
-
-         if (operand->kind == ExpressionKind::Streaming) {
--            if (!Bitstream::isBitstreamCast(*type,
--                                            operand->as<StreamingConcatenationExpression>())) {
-+            const auto& stream = operand->as<StreamingConcatenationExpression>();
-+            // Pack at the stream's own width, then widen the unsigned value as an integral cast.
-+            if (comp.hasFlag(CompilationFlags::SnLegacy) && type->isIntegral() &&
-+                stream.isFixedSize() && stream.getBitstreamWidth() &&
-+                stream.getBitstreamWidth() < type->getBitWidth()) {
-+                const auto& packed = comp.getType(bitwidth_t(stream.getBitstreamWidth()),
-+                                                  IntegralFlags::FourState);
-+                auto value = comp.emplace<ConversionExpression>(packed, ConversionKind::BitstreamCast,
-+                                                               *operand, syntax.sourceRange());
-+                return *result(*value);
-+            }
-+            if (!Bitstream::isBitstreamCast(*type, stream)) {
-                 auto& diag = context.addDiag(diag::BadStreamCast, syntax.apostrophe.location());
-                 diag << *type;
-diff --git a/source/ast/DefParamResolver.cpp b/source/ast/DefParamResolver.cpp
-index e057f6fea..a3a2bd75a 100644
---- a/source/ast/DefParamResolver.cpp
-+++ b/source/ast/DefParamResolver.cpp
-@@ -292,5 +292,10 @@ const ConfigBlockSymbol::InstanceOverride* getConfigInstanceOverrideNode(
-     auto node = &rootIt->second;
-     for (size_t i = parentStack.size() - 1; i > 0; i--) {
--        auto childIt = node->childNodes.find(parentStack[i - 1]->name);
-+        auto parent = parentStack[i - 1];
-+        auto childIt = node->childNodes.find(parent->name);
-+        if (auto block = parent->as_if<GenerateBlockSymbol>(); block && block->getArrayIndex()) {
-+            if (auto index = block->getArrayIndex()->as<int32_t>())
-+                childIt = node->childNodes.find(std::to_string(*index));
-+        }
-         if (childIt == node->childNodes.end())
-             return nullptr;
-diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
-index 104b5046c..ae969309b 100644
---- a/source/ast/Expression.cpp
-+++ b/source/ast/Expression.cpp
-@@ -1561,4 +1561,12 @@ void Expression::findPotentiallyImplicitNets(
-             context(context), results(results) {}
-
-+        void handle(const InvocationExpressionSyntax& invocation) {
-+            // A function declared later is not an implicit net.
-+            if (invocation.left->kind != SyntaxKind::IdentifierName)
-+                visit(*invocation.left);
-+            if (invocation.arguments)
-+                visit(*invocation.arguments);
-+        }
-+
-         void handle(const NameSyntax& nameSyntax) {
-             if (nameSyntax.kind != SyntaxKind::IdentifierName)
-diff --git a/source/ast/expressions/MiscExpressions.cpp b/source/ast/expressions/MiscExpressions.cpp
---- a/source/ast/expressions/MiscExpressions.cpp
-+++ b/source/ast/expressions/MiscExpressions.cpp
-@@ -1095,5 +1095,7 @@
-     SourceLocation outputLocalVarArgLoc;
-     for (auto formal : formalPorts) {
--        if (!formal->defaultValueSyntax) {
-+        // Legacy synthesis defers assertion defaults to actual calls. Still check the body.
-+        if (!formal->defaultValueSyntax ||
-+            (symbol.kind != SymbolKind::LetDecl && comp.hasFlag(CompilationFlags::SnLegacy))) {
-             instance.argumentMap.emplace(formal,
-                                          std::make_tuple((PropertyExprSyntax*)nullptr, context));
 diff --git a/source/ast/Lookup.cpp b/source/ast/Lookup.cpp
-index 900620da6..5e1872837 100644
+index ac8b71d59..8161d9134 100644
 --- a/source/ast/Lookup.cpp
 +++ b/source/ast/Lookup.cpp
-@@ -2017,13 +2017,45 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
+@@ -2360,13 +2360,45 @@ void Lookup::unqualifiedImpl(const Scope& scope, std::string_view name, LookupLo
                  case SymbolKind::GenerateBlock:
                  case SymbolKind::GenerateBlockArray:
 -                    if (isBadGenblkAccess(*symbol, scope, flags)) {
@@ -188,51 +111,56 @@ index 900620da6..5e1872837 100644
 +                }
                  default:
                      result.found = symbol;
-diff --git a/source/ast/symbols/InstanceSymbols.cpp b/source/ast/symbols/InstanceSymbols.cpp
-index 77f473124..b38919032 100644
---- a/source/ast/symbols/InstanceSymbols.cpp
-+++ b/source/ast/symbols/InstanceSymbols.cpp
-@@ -288,5 +288,10 @@ void resolveInstanceOverrides(const ResolvedConfig& resolvedConfig, const ASTCon
-     auto overrideNode = &rootIt->second;
-     for (size_t i = parentStack.size() - 1; i > 0; i--) {
--        auto childIt = overrideNode->childNodes.find(parentStack[i - 1]->name);
-+        auto parent = parentStack[i - 1];
-+        auto childIt = overrideNode->childNodes.find(parent->name);
-+        if (auto block = parent->as_if<GenerateBlockSymbol>(); block && block->getArrayIndex()) {
-+            if (auto index = block->getArrayIndex()->as<int32_t>())
-+                childIt = overrideNode->childNodes.find(std::to_string(*index));
-+        }
-         if (childIt == overrideNode->childNodes.end())
-             return;
-diff --git a/source/ast/types/AllTypes.cpp b/source/ast/types/AllTypes.cpp
-index ed6616df6..e9c51f47a 100644
---- a/source/ast/types/AllTypes.cpp
-+++ b/source/ast/types/AllTypes.cpp
-@@ -431,4 +431,8 @@ const Type& EnumType::fromSyntax(Compilation& comp, const EnumTypeSyntax& syntax
-             }
+diff --git a/source/ast/expressions/ConversionExpression.cpp b/source/ast/expressions/ConversionExpression.cpp
+index 213aa929c..0f013b5f6 100644
+--- a/source/ast/expressions/ConversionExpression.cpp
++++ b/source/ast/expressions/ConversionExpression.cpp
+@@ -429,6 +429,16 @@ Expression& ConversionExpression::fromSyntax(Compilation& comp, const CastExpres
 
-+            // A uniform X/Z extension on a four-state enum is not a numeric overflow.
-+            if (!good && context.getCompilation().hasFlag(CompilationFlags::SnLegacy) &&
-+                value[int32_t(bitWidth - 1)].isUnknown())
-+                good = value.isSignExtendedFrom(bitWidth - 1);
-             if (!good) {
-                 context.addDiag(diag::EnumValueOutOfRange, previousRange) << value << *base;
+         if (operand->kind == ExpressionKind::Streaming) {
+-            if (!Bitstream::isBitstreamCast(*type,
+-                                            operand->as<StreamingConcatenationExpression>())) {
++            const auto& stream = operand->as<StreamingConcatenationExpression>();
++            // Pack at the stream's own width, then widen the unsigned value as an integral cast.
++            if (comp.hasFlag(CompilationFlags::SnLegacy) && type->isIntegral() &&
++                stream.isFixedSize() && stream.getBitstreamWidth() &&
++                stream.getBitstreamWidth() < type->getBitWidth()) {
++                const auto& packed = comp.getType(bitwidth_t(stream.getBitstreamWidth()),
++                                                  IntegralFlags::FourState);
++                auto value = comp.emplace<ConversionExpression>(packed, ConversionKind::BitstreamCast,
++                                                               *operand, syntax.sourceRange());
++                return *result(*value);
++            }
++            if (!Bitstream::isBitstreamCast(*type, stream)) {
+                 auto& diag = context.addDiag(diag::BadStreamCast, syntax.apostrophe.location());
+                 diag << *type;
+diff --git a/source/ast/expressions/MiscExpressions.cpp b/source/ast/expressions/MiscExpressions.cpp
+index 2f66ece3a..28fd75a3f 100644
+--- a/source/ast/expressions/MiscExpressions.cpp
++++ b/source/ast/expressions/MiscExpressions.cpp
+@@ -1308,5 +1308,7 @@ Expression& AssertionInstanceExpression::makeDefault(const Symbol& symbol) {
+     SourceLocation outputLocalVarArgLoc;
+     for (auto formal : formalPorts) {
+-        if (auto expr = formal->defaultValueSyntax) {
++        // Legacy synthesis defers assertion defaults to actual calls. Still check the body.
++        if (auto expr = formal->defaultValueSyntax;
++            expr && (symbol.kind == SymbolKind::LetDecl || !comp.hasFlag(CompilationFlags::SnLegacy))) {
+             ASTContext ctx(*symbolScope, LookupLocation::after(*formal));
+             ctx.assertionInstance = &instance;
 diff --git a/source/driver/Driver.cpp b/source/driver/Driver.cpp
-index 0194cd0a2..f5fe33fcf 100644
+index fb3e5683e..07dc6d1b8 100644
 --- a/source/driver/Driver.cpp
 +++ b/source/driver/Driver.cpp
-@@ -1193,4 +1193,9 @@ void Driver::addParseOptions(Bag& bag) const {
-     loptions.languageVersion = languageVersion;
-     loptions.enableLegacyProtect = options.enableLegacyProtect == true;
+@@ -1246,4 +1246,7 @@ void Driver::addParseOptions(Bag& bag) const {
+         options.compat.has_value() && options.compat != CompatMode::Default);
+     loptions.allowBareCR = options.allowBareCR == true;
 +    if (auto it = options.compilationFlags.find(ast::CompilationFlags::SnLegacy);
-+        it != options.compilationFlags.end()) {
++        it != options.compilationFlags.end())
 +        loptions.allowCommentCR = it->second == true;
-+        ppoptions.allowRepeatedPaste = it->second == true;
-+    }
-     if (options.maxLexerErrors.has_value())
-         loptions.maxErrors = *options.maxLexerErrors;
+
+     for (auto& [common, start, end] : translateOffFormats)
 diff --git a/source/parsing/Lexer.cpp b/source/parsing/Lexer.cpp
-index a91519cb4..7f1da5ad9 100644
+index 72d9d814b..a9daef90f 100644
 --- a/source/parsing/Lexer.cpp
 +++ b/source/parsing/Lexer.cpp
 @@ -46,4 +46,16 @@ Lexer::Lexer(BufferID bufferId, std::string_view source, BumpAllocator& alloc,
@@ -252,12 +180,10 @@ index a91519cb4..7f1da5ad9 100644
 +    }
 
      // detect BOMs so we can give nice errors for invalid encoding
-@@ -1318,6 +1330,13 @@ void Lexer::scanLineComment() {
-         char c = peek();
-         if (isASCII(c)) {
--            if (isNewline(c))
+@@ -1383,5 +1395,11 @@ void Lexer::scanLineComment() {
+                     continue;
+                 }
 -                break;
-+            if (isNewline(c)) {
 +                if (!options.allowCommentCR || c != '\r' || peek(1) == '\n')
 +                    break;
 +                auto next = sourceBuffer + 1;
@@ -265,17 +191,16 @@ index a91519cb4..7f1da5ad9 100644
 +                    ++next;
 +                if (*next && !isNewline(*next) && !(next[0] == '/' && next[1] == '/'))
 +                    addDiag(diag::CommentCR, currentOffset());
-+            }
+             }
 
-             sawUTF8Error = false;
-@@ -1413,4 +1432,6 @@ bool Lexer::tryApplyCommentHandler() {
+@@ -1478,4 +1496,6 @@ bool Lexer::tryApplyCommentHandler() {
 
      auto& handler = it2->second;
 +    if (suppressCommentHandlers && handler.kind != CommentHandler::TranslateOff)
 +        return false;
      switch (handler.kind) {
          case CommentHandler::Protect:
-@@ -1422,8 +1443,10 @@ bool Lexer::tryApplyCommentHandler() {
+@@ -1487,8 +1507,10 @@ bool Lexer::tryApplyCommentHandler() {
              }
              return false;
 -        case CommentHandler::TranslateOff:
@@ -288,7 +213,7 @@ index a91519cb4..7f1da5ad9 100644
 +        }
          case CommentHandler::LintOff:
              sourceManager.addDiagnosticDirective(loc(), nextWord(), DiagnosticSeverity::Ignored);
-@@ -1649,4 +1672,41 @@ void Lexer::scanEncodedText(ProtectEncoding encoding, uint32_t expectedBytes, bo
+@@ -1775,4 +1797,41 @@ void Lexer::scanEncodedText(ProtectEncoding encoding, uint32_t expectedBytes, bo
  void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view secondWord,
                                 std::optional<std::string_view> thirdWord, DiagCode unclosedDiag) {
 +    size_t depth = 0;
@@ -330,7 +255,7 @@ index a91519cb4..7f1da5ad9 100644
 +        skipLine(false); // rest of the opening pragma
      auto matchWord = [&](std::string_view word) {
          while (isTabOrSpace(peek()))
-@@ -1664,5 +1724,63 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
+@@ -1790,5 +1849,63 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
      while (true) {
          char c = peek();
 +        // A macro ends with its line, also inside a block comment it opened.
@@ -394,7 +319,7 @@ index a91519cb4..7f1da5ad9 100644
 +                return;
              auto& diag = addDiag(unclosedDiag, currentOffset() - lexemeLength());
              if (unclosedDiag == diag::UnclosedTranslateOff)
-@@ -1675,6 +1793,14 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
+@@ -1801,6 +1918,14 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
              const bool isBlockComment = peek() == '*';
              advance();
 +            // Inside a block comment the star of "/*/" closes the comment.
@@ -410,7 +335,7 @@ index a91519cb4..7f1da5ad9 100644
 +            if (!depth && matchWord(firstWord) && matchWord(secondWord)) {
                  if (!thirdWord || matchWord(*thirdWord)) {
                      // Scan the rest of the comment and then return.
-@@ -1690,4 +1816,11 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
+@@ -1816,4 +1941,11 @@ void Lexer::scanDisabledRegion(std::string_view firstWord, std::string_view seco
                  }
              }
 +            // Still recognize translate_on inside an unterminated block comment.
@@ -422,44 +347,14 @@ index a91519cb4..7f1da5ad9 100644
 +            }
          }
      }
-diff --git a/source/parsing/Parser_members.cpp b/source/parsing/Parser_members.cpp
-index 630431ebb..6ca2bd6af 100644
---- a/source/parsing/Parser_members.cpp
-+++ b/source/parsing/Parser_members.cpp
-@@ -3905,4 +3905,11 @@ ConfigDeclarationSyntax& Parser::parseConfigDeclaration(AttrList attributes) {
-                 instanceNames.push_back(
-                     &factory.configInstanceIdentifier(dot, expect(TokenKind::Identifier)));
-+                // A generate iteration is a distinct scope below its array label.
-+                if (peek(TokenKind::OpenBracket)) {
-+                    auto open = consume();
-+                    instanceNames.push_back(
-+                        &factory.configInstanceIdentifier(open, expect(TokenKind::IntegerLiteral)));
-+                    expect(TokenKind::CloseBracket);
-+                }
-             }
-
 diff --git a/source/parsing/Preprocessor.cpp b/source/parsing/Preprocessor.cpp
-index 4c29b8947..dd919e6ab 100644
+index c2f510741..c3f3ae187 100644
 --- a/source/parsing/Preprocessor.cpp
 +++ b/source/parsing/Preprocessor.cpp
-@@ -563,4 +563,6 @@ Token Preprocessor::nextRaw() {
+@@ -596,4 +596,6 @@ Token Preprocessor::nextRaw() {
 
          SLANG_ASSERT(!lexerStack.empty());
 +        lexerStack.back()->setSuppressCommentHandlers(!branchStack.empty() &&
 +                                                      !branchStack.back().currentActive);
          return lexerStack.back()->lex(keywordVersionStack.back().version);
      };
-diff --git a/source/parsing/Preprocessor_macros.cpp b/source/parsing/Preprocessor_macros.cpp
---- a/source/parsing/Preprocessor_macros.cpp
-+++ b/source/parsing/Preprocessor_macros.cpp
-@@ -174,4 +174,10 @@
-
-     bool handleConcatOp(Token token, std::span<Token const> inputTokens, size_t index) {
-+        // In legacy synthesis, collapse adjacent paste operators without intervening trivia.
-+        if (pp.options.allowRepeatedPaste && index && index + 1 < inputTokens.size() &&
-+            inputTokens[index + 1].kind == TokenKind::MacroPaste && token.trivia().empty() &&
-+            inputTokens[index + 1].trivia().empty())
-+            return false;
-+
-         // Paste together previous token and next token; a macro paste on either end
-         // of the buffer or one that borders whitespace should be ignored.
