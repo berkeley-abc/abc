@@ -13333,6 +13333,48 @@ static std::string_view blackbox_reason(const Compilation& compilation, const In
     return {};
 }
 
+// With AllowMergingAnsiPorts Slang keeps only the body declaration and drops the type written in the port
+// header. Accept the redeclaration only when both declare the same width and signedness.
+static bool check_merged_ansi_ports(const Compilation& compilation, const InstanceBodySymbol& body)
+{
+    for (const Symbol* symbol : body.getPortList())
+    {
+        const auto* port = symbol->as_if<PortSymbol>();
+        if (!port || !port->isAnsiPort || !port->internalSymbol)
+            continue;
+        const auto* declarator = port->getSyntax() ? port->getSyntax()->as_if<syntax::DeclaratorSyntax>() : nullptr;
+        if (!declarator || !declarator->parent || declarator->parent->kind != syntax::SyntaxKind::ImplicitAnsiPort ||
+            port->internalSymbol->getSyntax() == declarator)
+            continue;
+        const auto& header = *declarator->parent->as<syntax::ImplicitAnsiPortSyntax>().header;
+        const syntax::DataTypeSyntax* data_type = nullptr;
+        if (header.kind == syntax::SyntaxKind::VariablePortHeader)
+            data_type = header.as<syntax::VariablePortHeaderSyntax>().dataType;
+        else if (header.kind == syntax::SyntaxKind::NetPortHeader)
+            data_type = header.as<syntax::NetPortHeaderSyntax>().dataType;
+        const auto* value = port->internalSymbol->as_if<ValueSymbol>();
+        if (!data_type || !value || !declarator->dimensions.empty() || value->getType().isUnpackedArray())
+            continue;
+        if (data_type->kind == syntax::SyntaxKind::ImplicitType &&
+            data_type->as<syntax::ImplicitTypeSyntax>().dimensions.empty())
+            continue;
+        ASTContext context(body, LookupLocation::max);
+        const Type& declared = Type::fromSyntax(const_cast<Compilation&>(compilation), *data_type, context, nullptr);
+        const Type& merged = value->getType();
+        if (declared.isError() || merged.isError() || !declared.isIntegral() || !merged.isIntegral())
+            continue;
+        if (declared.getBitWidth() != merged.getBitWidth() || declared.isSigned() != merged.isSigned())
+        {
+            std::fprintf(stderr, "sn-slang: error: port '%.*s' is redeclared in the body of '%.*s' with a different "
+                                 "type\n",
+                         int(port->name.size()), port->name.data(), int(body.getDefinition().name.size()),
+                         body.getDefinition().name.data());
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool discover_body(const Compilation& compilation, const InstanceBodySymbol& candidate,
                           std::vector<const InstanceBodySymbol*>& postorder,
                           std::unordered_set<const InstanceBodySymbol*>& active,
@@ -13633,6 +13675,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 #else
         std::fprintf(stderr, "sn-slang: warning: -c has limited support without the current SN Slang patch\n");
 #endif
+        // Legacy RTL often redeclares an ANSI port as a body variable ("output logic x; ... logic x;").
+        driver.options.compilationFlags.at(CompilationFlags::AllowMergingAnsiPorts) = true;
     }
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
@@ -13756,6 +13800,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 
     for (const InstanceBodySymbol* body : bodies)
     {
+        if (legacy && !check_merged_ansi_ports(*compilation, *body))
+            return nullptr;
         std::string_view name = body->getDefinition().name;
         if (name.size() >= 5 && name.compare(0, 5, "__sn_") == 0)
         {
