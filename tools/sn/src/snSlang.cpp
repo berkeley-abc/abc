@@ -1036,6 +1036,7 @@ struct ModuleImporter
     std::unordered_map<sn_obj_id_t, sn_obj_id_t> constant_z_masks;
     bool memories_from_attributes_only = false;
     bool legacy = false;
+    bool approximate = false;
     bool preserve_metadata = false;
     sn_slang_assertion_policy_t assertion_policy = SN_SLANG_ASSERT_WARN;
 
@@ -11785,13 +11786,17 @@ struct ModuleImporter
         };
         std::unordered_map<const ValueSymbol*, std::vector<Port>> ports;
         std::unordered_map<sn_obj_id_t, sn_obj_id_t> inverted_clocks;
-        for (const SequentialBlock& sequential : sequential_blocks)
+        for (const SequentialBlock& original_sequential : sequential_blocks)
         {
+            // The legacy set-first mapping rewrites the controls on a copy; the memory writers still identify
+            // the process by the address of the original block.
+            SequentialBlock sequential = original_sequential;
             const Statement* normal_statement = sequential.synchronous_body;
             if (!normal_statement)
                 return false;
             std::vector<const ValueSymbol*> unreset_targets;
             std::vector<SelectedValue> unreset_selected_targets;
+            bool set_first = false;
             if (sequential.reset != SN_INVALID_ID)
             {
                 if (!sequential.asynchronous_body)
@@ -11826,18 +11831,24 @@ struct ModuleImporter
                     ProceduralValues set_values;
                     if (!lower_reset_branch(*sequential.set_body, set_values))
                         return false;
-                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
-                        auto it = high.find(key);
-                        if (it == high.end() || !low.contains(key))
+                    auto const_bits = [&](const auto& values, const auto& key, bool ones) {
+                        auto it = values.find(key);
+                        if (it == values.end())
                             return false;
                         auto value = materialize_constant_slice(it->second);
                         auto type = sn_obj_type(module, value);
-                        if (type != SN_CONST1 && type != SN_CONST)
+                        if (ones ? (type != SN_CONST1 && type != SN_CONST) : (type != SN_CONST0 && type != SN_CONST))
                             return false;
                         for (uint32_t bit = 0; bit < sn_obj_width(module, value); ++bit)
-                            if (!sn_const_bit(module, value, bit))
+                            if (sn_const_bit(module, value, bit) != ones)
                                 return false;
                         return true;
+                    };
+                    auto reset_set = [&](const auto& key, const auto& low, const auto& high) {
+                        return low.contains(key) && const_bits(high, key, true);
+                    };
+                    auto set_then_reset = [&](const auto& key, const auto& first, const auto& second) {
+                        return const_bits(first, key, true) && const_bits(second, key, false);
                     };
                     bool ok = true;
                     for (const auto* target : sequential.targets)
@@ -11891,6 +11902,37 @@ struct ModuleImporter
                                                  "same value into one reset. Release before the clock edge.\n");
                         }
                     }
+                    if (!ok && approximate)
+                    {
+                        bool swapped_ok = true;
+                        for (const auto* target : sequential.targets)
+                            swapped_ok = swapped_ok && set_then_reset(target, reset_values.values, set_values.values);
+                        for (const auto& target : sequential.selected_targets)
+                            swapped_ok = swapped_ok && set_then_reset(target, reset_values.selected_values,
+                                                                       set_values.selected_values);
+                        if (swapped_ok)
+                        {
+                            // "if (set) q <= '1; else if (rst) q <= '0;": give the set priority by resetting only
+                            // while the set is inactive. A register cannot reproduce the source when the set
+                            // releases while the reset stays asserted: the source holds, the register resets.
+                            auto active_high = [&](sn_obj_id_t signal, bool negedge) {
+                                return negedge ? sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &signal, nullptr)
+                                               : signal;
+                            };
+                            sn_obj_id_t first = active_high(sequential.reset, sequential.flags & SN_REG_RESET_NEGEDGE);
+                            sn_obj_id_t second = active_high(sequential.set, sequential.flags & SN_REG_SET_NEGEDGE);
+                            sn_obj_id_t not_first = sn_module_add_operator(module, SN_LOG_NOT, 1, false, 1, &first, nullptr);
+                            sn_obj_id_t both[2] = {second, not_first};
+                            sequential.reset = sn_module_add_operator(module, SN_LOG_AND, 1, false, 2, both, nullptr);
+                            sequential.set = first;
+                            sequential.flags &= ~(SN_REG_RESET_NEGEDGE | SN_REG_SET_NEGEDGE);
+                            ok = true;
+                            set_first = true;
+                            std::fprintf(stderr,
+                                         "sn-slang: warning: approximating an asynchronous set tested before the reset; "
+                                         "behavior differs when the set releases while the reset is asserted\n");
+                        }
+                    }
                     if (!ok)
                     {
                         report_block_targets(sequential, "asynchronous controls require reset then set for each register");
@@ -11904,7 +11946,7 @@ struct ModuleImporter
                     {
                         sn_reg_set_fanin(module, pair.out, SN_REG_RESET, reset_signal);
                         sn_reg_set_fanin(module, pair.out, SN_REG_SET, sequential.set);
-                        if (reset_type != SN_CONST0)
+                        if (!set_first && reset_type != SN_CONST0)
                             sn_reg_set_fanin(module, pair.out, SN_REG_RESET_VALUE, reset_value);
                         sn_reg_set_flags(module, pair.out, reset_flags | SN_REG_SET_ASYNC);
                         return true;
@@ -12094,7 +12136,7 @@ struct ModuleImporter
                 clock = it->second;
             }
             for (const MemoryWrite& write : writes)
-                ports[write.memory].push_back({write, clock, &sequential});
+                ports[write.memory].push_back({write, clock, &original_sequential});
         }
 
         // Across processes there is no source priority. Only disjoint fields
@@ -13535,7 +13577,7 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
                                    int library_map_count = 0, const char* const* library_maps = nullptr,
                                    bool systemverilog_all = false,
                                    int library_unit_count = 0, const char* const* library_units = nullptr,
-                                   bool legacy = false)
+                                   bool legacy = false, bool approximate = false)
 {
     using clock = std::chrono::steady_clock;
     if (timing)
@@ -13847,6 +13889,7 @@ lower_modules:
                                 memories_from_attributes_only, preserve_metadata, assertion_policy);
         importer.preserve_state = preserve_state;
         importer.legacy = legacy;
+        importer.approximate = approximate;
         importer.add_module_metadata(*body);
         auto stage_start = clock::now();
         auto report_stage = [&](const char* stage) {
@@ -14048,7 +14091,7 @@ extern "C" sn_design_t* sn_slang_read_files_top_options_timed(int file_count, co
                           options->library_source_count, options->library_sources, options->port_layout_file,
                           options->preserve_state, options->library_map_count, options->library_maps,
                           options->systemverilog_all, options->library_unit_count,
-                          options->library_units, options->legacy);
+                          options->library_units, options->legacy, options->approximate);
 }
 
 extern "C" bool sn_slang_write_binary_files_top_options_timed(int file_count, const char* const* file_paths,
