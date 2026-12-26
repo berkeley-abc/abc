@@ -6039,6 +6039,9 @@ struct ModuleImporter
     {
         std::unordered_set<const ValueSymbol*> assigned;
         bool has_call = false;
+        bool unresolved_target = false;
+        // The values named by targets this visitor cannot resolve. Any of them may be written.
+        std::unordered_set<const ValueSymbol*> unresolved;
 
         static const ValueSymbol* root_symbol(const Expression* expression)
         {
@@ -6065,6 +6068,13 @@ struct ModuleImporter
             else if (const auto* concat = lhs.as_if<ConcatenationExpression>())
                 for (const auto* operand : concat->operands())
                     mark_written(*operand);
+            else
+            {
+                unresolved_target = true;
+                lhs.visit(makeVisitor(
+                    [&](auto&, const NamedValueExpression& name) { unresolved.insert(&name.symbol); },
+                    [&](auto&, const HierarchicalValueExpression& name) { unresolved.insert(&name.symbol); }));
+            }
         }
 
         void handle(const AssignmentExpression& expression)
@@ -7979,6 +7989,30 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit && iteration == 0)
                         dynamic_iteration_limit = nonzero_loop_limit(*loop);
+                    if (!dynamic_iteration_limit)
+                    {
+                        // Only a procedural local can acquire a value during lowering.
+                        // Keep the original bound diagnostic for an input-only test.
+                        bool has_local = false;
+                        loop->stopExpr->visit(makeVisitor([&](auto&, const NamedValueExpression& name) {
+                            const auto* var = name.symbol.as_if<VariableSymbol>();
+                            if (!var || loop_context.findLocal(var))
+                                return;
+                            for (auto* ref = var->getFirstPortBackref(); ref; ref = ref->getNextBackreference())
+                                if (ref->port->direction == ArgumentDirection::In)
+                                    return;
+                            has_local = true;
+                        }));
+                        if (has_local)
+                        {
+                            // Hide the current index to discover all possible writes and branches.
+                            EvalFrameGuard frame(loop_context);
+                            for (const auto& binding : loop_constants.saved)
+                                active_loop_constants.erase(binding.first);
+                            return collect_sequential_targets(loop->body, targets, selected_targets, seen,
+                                                              selected_seen, require_nonblocking);
+                        }
+                    }
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
                         report_timing_error(loop->sourceRange.start(), "procedural for-loop condition has no supported bound");
@@ -9925,12 +9959,40 @@ struct ModuleImporter
         return merge_case_values(select, nullptr, branches, branches.front(), result);
     }
 
-    // These bindings belong to one function loop. The enclosing call and
+    // These bindings belong to one loop. The enclosing scope and
     // subsequent loops must see the current procedural values again.
     struct LoopLocals
     {
         EvalContext& context;
         std::vector<const ValueSymbol*> bound;
+
+        // Target discovery could not count this loop. Probe only the header, in
+        // isolation, before building a potentially unbounded amount of logic.
+        bool check_limit(const ForLoopStatement& loop, uint32_t iteration) const
+        {
+            if (bound.empty())
+                return true;
+            EvalContext probe(context.astCtx);
+            EvalFrameGuard frame(probe);
+            auto copy = makeVisitor([&](auto&, const NamedValueExpression& name) {
+                if (auto* value = context.findLocal(&name.symbol); value && !probe.findLocal(&name.symbol))
+                    probe.createLocal(&name.symbol, *value);
+            });
+            loop.stopExpr->visit(copy);
+            for (const auto* step : loop.steps)
+                step->visit(copy);
+            for (; iteration < 1000000; ++iteration)
+            {
+                auto stop = loop.stopExpr->eval(probe);
+                if (!stop || !stop.isInteger() || stop.integer().hasUnknown() || !stop.isTrue())
+                    return true; // Normal lowering diagnoses unsupported conditions and steps.
+                for (const auto* step : loop.steps)
+                    if (!step->eval(probe))
+                        return true;
+            }
+            std::fprintf(stderr, "sn-slang: procedural for loop exceeds the unrolling limit\n");
+            return false;
+        }
 
         ~LoopLocals()
         {
@@ -9939,9 +10001,56 @@ struct ModuleImporter
         }
     };
 
+    // Only calls with no output arguments and no writes outside the callee
+    // can be ignored when deciding whether a loop bound is invariant.
+    struct LoopCalls : ASTVisitor<LoopCalls, VisitFlags::Statements | VisitFlags::Expressions>
+    {
+        std::unordered_set<const SubroutineSymbol*> visited;
+        bool safe = true;
+
+        void handle(const CallExpression& call)
+        {
+            if (!safe || call.hasOutputArgs())
+            {
+                safe = false;
+                return;
+            }
+            if (call.isSystemCall())
+            {
+                auto name = call.getSubroutineName();
+                safe = name == "$signed" || name == "$unsigned" || name == "$clog2" || name == "$bits" ||
+                       name == "$countones" || name == "$onehot" || name == "$onehot0" || name == "$isunknown";
+            }
+            else
+            {
+                const auto* sub = std::get<0>(call.subroutine);
+                if (sub->flags != MethodFlags::None || sub->subroutineKind != SubroutineKind::Function)
+                    safe = false;
+                else if (visited.insert(sub).second)
+                {
+                    AssignedSymbols writes;
+                    sub->getBody().visit(writes);
+                    safe = !writes.unresolved_target;
+                    for (const auto* written : writes.assigned)
+                    {
+                        const Scope* scope = written->getParentScope();
+                        while (scope && &scope->asSymbol() != sub)
+                            scope = scope->asSymbol().getParentScope();
+                        if (!scope)
+                            safe = false;
+                    }
+                    if (safe && writes.has_call)
+                        sub->getBody().visit(*this);
+                }
+            }
+            if (safe)
+                visitDefault(call);
+        }
+    };
+
     /**Function*************************************************************
 
-      Synopsis    [Binds read-only automatic locals in a function loop test.]
+      Synopsis    [Binds known, read-only procedural values in a loop test.]
 
       Description [Let Slang evaluate the test with the declared widths and
                    signs. Do not freeze a value that a loop or call may update.]
@@ -9953,17 +10062,21 @@ struct ModuleImporter
         AssignedSymbols effects;
         loop.visit(effects);
         if (effects.has_call)
-            return;
+        {
+            LoopCalls calls;
+            loop.visit(calls);
+            if (!calls.safe)
+                return;
+        }
         loop.stopExpr->visit(makeVisitor([&](auto&, const NamedValueExpression& name) {
             const auto* variable = name.symbol.as_if<VariableSymbol>();
-            if (!variable || variable->lifetime != VariableLifetime::Automatic ||
-                !variable->getType().isIntegral() || locals.context.findLocal(variable) ||
-                effects.assigned.contains(variable))
+            if (!variable || !variable->getType().isIntegral() || locals.context.findLocal(variable) ||
+                effects.assigned.contains(variable) || effects.unresolved.contains(variable))
                 return;
             auto it = environment.values.find(variable);
             if (it == environment.values.end() || it->second == SN_INVALID_ID)
                 return;
-            auto value = known_integer(it->second);
+            auto value = known_integer(materialize_constant_slice(it->second));
             if (!value || value->getBitWidth() != variable->getType().getBitWidth())
                 return;
             value->setSigned(variable->getType().isSigned());
@@ -10890,13 +11003,27 @@ struct ModuleImporter
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
 
             LoopLocals locals{loop_context, {}};
+            // Preserve the function-loop bindings even when the first test short-circuits.
             if (!dynamic_iteration_limit && active_return_value && loop->loopVars.size() == 1 &&
                 loop->loopVars.front()->getInitializer() &&
                 constant_integer(*loop->loopVars.front()->getInitializer()) == 0)
-                bind_loop_locals(*loop, environment, locals);
+            {
+                bind_loop_locals(*loop, *procedural_reads(environment), locals);
+                if (!locals.check_limit(*loop, 0))
+                    return false;
+            }
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
+                if (locals.bound.empty() && !dynamic_iteration_limit &&
+                    (!stop || !stop.isInteger() || stop.integer().hasUnknown()))
+                {
+                    bind_loop_locals(*loop, *procedural_reads(environment), locals);
+                    if (!locals.check_limit(*loop, iteration))
+                        return false;
+                    if (!locals.bound.empty())
+                        stop = loop->stopExpr->eval(loop_context);
+                }
                 if (running == SN_INVALID_ID && stop && stop.isInteger() && !stop.integer().hasUnknown())
                 {
                     if (!stop.isTrue())
