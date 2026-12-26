@@ -85,27 +85,32 @@ static inline int sn_wire_constant_step(const sn_module_t* module, sn_obj_id_t* 
   Synopsis    [Proves a constant through wiring only, detecting cycles in constant space.]
 
 ***********************************************************************/
-static inline int sn_wire_constant(const sn_module_t* module, sn_obj_id_t object, uint32_t bit)
+static inline int sn_wire_driver(const sn_module_t* module, sn_obj_id_t* object, uint32_t* bit)
 {
-    sn_obj_id_t anchor = object;
-    uint32_t anchor_bit = bit;
+    sn_obj_id_t anchor = *object;
+    uint32_t anchor_bit = *bit;
     uint64_t period = 1, length = 0;
     int value;
     // Brent's cycle check follows (object, bit), not object alone: a wire loop
     // may revisit an object at another bit before reaching a constant.
-    while ((value = sn_wire_constant_step(module, &object, &bit)) == 2)
+    while ((value = sn_wire_constant_step(module, object, bit)) == 2)
     {
-        if (object == anchor && bit == anchor_bit) return -1;
+        if (*object == anchor && *bit == anchor_bit) { *object = SN_INVALID_ID; return -1; }
         if (++length == period)
         {
-            anchor = object;
-            anchor_bit = bit;
-            if (period > UINT64_MAX / 2) return -1;
+            anchor = *object;
+            anchor_bit = *bit;
+            if (period > UINT64_MAX / 2) { *object = SN_INVALID_ID; return -1; }
             period *= 2;
             length = 0;
         }
     }
     return value;
+}
+
+static inline int sn_wire_constant(const sn_module_t* module, sn_obj_id_t object, uint32_t bit)
+{
+    return sn_wire_driver(module, &object, &bit);
 }
 
 ABC_NAMESPACE_HEADER_END

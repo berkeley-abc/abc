@@ -516,25 +516,26 @@ static inline void sn_blast2_required(sn_blast2_t* p, int outputs)
 
 typedef struct sn_blast2_cost_t
 {
-    int late, area;
+    int late, area, depth;
     uint64_t total;
 } sn_blast2_cost_t;
 
 /**Function*************************************************************
 
-  Synopsis    [Scores live area, worst lateness and total arrival level.]
+  Synopsis    [Scores live area, worst lateness, peak and total arrival levels.]
 
 ***********************************************************************/
 static inline sn_blast2_cost_t sn_blast2_cost(sn_blast2_t* p, int first, int* out, const int* required,
                                               uint32_t width, int local_limit, int reserve)
 {
-    sn_blast2_cost_t cost = {0, 0, 0};
+    sn_blast2_cost_t cost = {0, 0, 0, 0};
     cost.area = sn_blast2_live(p, first, out, width, false);
     for (uint32_t i = 0; i < width; ++i)
         if (required[i] >= 0)
         {
             int level = sn_blast2_level(p, out[i]);
             int target = required[i] - reserve;
+            cost.depth = sn_blast_mul_max(cost.depth, level);
             // Synthesis can shorten the path responsible for global slack.
             // Do not spend it all on a long local ripple chain.
             if (target > local_limit) target = local_limit;
@@ -2592,14 +2593,16 @@ static inline unsigned sn_blast2_choices(const sn_module_t* m, sn_obj_id_t objec
 static inline int* sn_blast2_candidate(sn_blast2_t* p, sn_blast_ctx_t* ctx, sn_obj_id_t object,
                                         uint32_t width, unsigned choice)
 {
-    if (!choice)
+    // Choice zero sets timing budgets. UINT_MAX requests the additional
+    // constant implementation without renumbering existing trials.
+    if (!choice || choice == UINT_MAX)
     {
         if (p->gia && sn_obj_type(ctx->module, object) == SN_POW)
         {
             p->power_first = (int)p->nodes.size;
             p->map.size = 0;
         }
-        int* out = sn_blast_lower_default(ctx, object);
+        int* out = sn_blast_lower_common(ctx, object, choice == UINT_MAX);
         if (p->power_first)
         {
             for (uint32_t i = 0; i < width; ++i)
@@ -2851,13 +2854,14 @@ static int* sn_blast2_choose(sn_blast_ctx_t* ctx, sn_obj_id_t object, unsigned c
     assert(p->cursor + width <= p->targets.size);
     const int* required = sn_vec_data(int, &p->targets) + p->cursor;
     p->cursor += width;
-    // A quotient or remainder made entirely of wires needs no divider trials.
+    // A shift with optional signed rounding needs no general divider trials.
     // Check after consuming the timing record as constants may differ by pass.
     if ((type == SN_DIV || type == SN_MOD) && !ctx->options.simple_aig)
     {
         sn_obj_id_t a = sn_obj_fanin(m, object, 0), b = sn_obj_fanin(m, object, 1);
         uint32_t wb = sn_obj_width(m, b);
-        if (!(sn_obj_is_signed(m, a) && sn_obj_is_signed(m, b)) && sn_blast_power_of_two(ctx->bits[b], wb) < wb)
+        bool sign = sn_obj_is_signed(m, a) && sn_obj_is_signed(m, b);
+        if (sn_blast_div_shift(ctx->bits[b], wb, sign) < wb)
             count = 1;
     }
     if (type == SN_MUX && width > 16)
@@ -2878,10 +2882,32 @@ static int* sn_blast2_choose(sn_blast_ctx_t* ctx, sn_obj_id_t object, unsigned c
             if (need) count = 3;
         }
     }
+    // Preserve the original reference area and deadlines of unrelated
+    // operators. Only add a trial when an actual operand is constant.
+    unsigned extra = count;
+    if (sn_is_shift(type))
+    {
+        sn_obj_id_t a = sn_obj_fanin(m, object, 0), b = sn_obj_fanin(m, object, 1);
+        uint32_t wa = sn_obj_width(m, a), work = width > wa ? width : wa;
+        // Consume the timing record before checking evaluated literals.
+        if (sn_blast_shift_distance(ctx->bits[b], sn_obj_width(m, b), work) != UINT32_MAX)
+            count = 1;
+        else if (width == work && sn_blast_known(ctx->bits[a], wa))
+            ++count;
+    }
+    if (type == SN_ADD || type == SN_SUB || type == SN_MUL || (type >= SN_LT && type <= SN_GE))
+        for (uint32_t i = 0; i < 2; ++i)
+        {
+            sn_obj_id_t id = sn_obj_fanin(m, object, i);
+            uint32_t n = sn_obj_width(m, id);
+            if ((type == SN_ADD || type == SN_SUB || type == SN_MUL) && width < n) n = width;
+            if (sn_blast_known(ctx->bits[id], n)) { ++count; break; }
+        }
     int first = (int)p->nodes.size;
     p->first_trial_node = first;
     unsigned best = 0;
-    sn_blast2_cost_t best_cost = {0, 0, 0};
+    sn_blast2_cost_t best_cost = {0, 0, 0, 0};
+    bool critical_product = false;
     int local_limit = 0, reference_area = 0;
     // Only the optional field trial gives a constant ROM five choices.
     bool field_trial = type == SN_BMUX && count == 5 &&
@@ -2906,13 +2932,17 @@ static int* sn_blast2_choose(sn_blast_ctx_t* ctx, sn_obj_id_t object, unsigned c
     for (unsigned k = 0; k < count; ++k)
     {
         p->bypassed = 0;
-        out = sn_blast2_candidate(p, ctx, object, width, k);
+        out = sn_blast2_candidate(p, ctx, object, width, k == extra ? UINT_MAX : k);
         if (ctx->failed && *ctx->failed) return out;
         if (!k)
         {
             for (uint32_t i = 0; i < width; ++i)
                 if (required[i] >= 0)
-                    local_limit = sn_blast_mul_max(local_limit, sn_blast2_level(p, out[i]));
+                {
+                    int level = sn_blast2_level(p, out[i]);
+                    local_limit = sn_blast_mul_max(local_limit, level);
+                    if (type == SN_MUL && level >= required[i]) critical_product = true;
+                }
             ++local_limit;
             if (type == SN_MUL)
                 local_limit = sn_blast_mul_max(local_limit, p->stats.reference_depth / 2);
@@ -2937,9 +2967,11 @@ static int* sn_blast2_choose(sn_blast_ctx_t* ctx, sn_obj_id_t object, unsigned c
         if ((type == SN_BIT_AND || type == SN_BIT_OR || type == SN_LOG_AND || type == SN_LOG_OR) &&
             width == 1 && local_limit >= p->stats.reference_depth / 4)
             cost.late = (int)cost.total;
+        // A critical product may already have been shortened by a matrix
+        // trial. Preserve that gain even if both products beat the deadline.
+        bool eligible = !(critical_product && k == extra && cost.depth > best_cost.depth);
         // Splitting pays when the controls can be amortized across
         // many data bits. Keep the original shapes for sparse matches.
-        bool eligible = true;
         if ((type == SN_MUX && width > 1 && k >= 3) ||
             (type == SN_BMUX && !field_trial && (count == 5 || count == 6) && k >= count - 2))
         {
@@ -2962,7 +2994,7 @@ static int* sn_blast2_choose(sn_blast_ctx_t* ctx, sn_obj_id_t object, unsigned c
         out = NULL;
         sn_blast2_rewind(p, first);
     }
-    if (!out) out = sn_blast2_candidate(p, ctx, object, width, best);
+    if (!out) out = sn_blast2_candidate(p, ctx, object, width, best == extra ? UINT_MAX : best);
     sn_blast2_live(p, first, out, width, true);
     ++p->stats.operators;
     p->stats.trials += count;
@@ -2984,6 +3016,14 @@ static inline int* sn_blast2_lower(sn_blast_ctx_t* ctx, sn_obj_id_t object)
         sn_obj_id_t id = sn_obj_fanin(m, object, i);
         if (type == SN_BMUX && i == 1 && sn_blast2_const_table(m, id)) continue;
         sn_blast_eval(ctx, id);
+    }
+    // The reference candidate already builds the demanded mux cones. A
+    // full-word trial would reconstruct discarded bits on both passes.
+    if (!(ctx->failed && *ctx->failed) && (sn_is_shift(type) || type == SN_MUX))
+    {
+        const sn_shift_use_t* use = sn_blast_shift_use(ctx,object);
+        uint32_t work = sn_is_shift(type) ? sn_obj_width(m,sn_obj_fanin(m,object,0)) : width;
+        if (use && (use->count < width || use->count < work)) count = 1;
     }
     if (ctx->failed && *ctx->failed)
     {
@@ -3008,6 +3048,7 @@ static inline bool sn_design_blast2_hier_into(const sn_design_t* design, sn_modu
     memset(&state, 0, sizeof(state));
     options.lower_operator = sn_blast2_lower;
     options.lower_context = &state;
+    if (options.observe_object) options.narrow_shifts = false;
     sn_blast_options_t probe = options;
     probe.observe_object = NULL;
     probe.observe_context = NULL;

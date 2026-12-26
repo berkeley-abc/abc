@@ -170,6 +170,11 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
 {
     sn_library_t* library = design->library;
     sn_seq_info_t* candidates = NULL;
+    // Select once per clock/latch kind and required asynchronous pin count.
+    // Strict area comparisons retain the first candidate on a library-order tie.
+    uint32_t best[2][3];
+    double areas[2][3];
+    int output_phases[2][3] = {{-1, -1, -1}, {-1, -1, -1}};
     uint8_t* reachable = NULL;
     sn_obj_id_t *replacement = NULL, *inverted = NULL, *bit_outputs = NULL;
     uint8_t* remove = NULL;
@@ -199,6 +204,26 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             reason = "allocation failure in sequential descriptor";
             goto cleanup;
         }
+    for (unsigned kind = 0; kind < 2; ++kind)
+        for (unsigned pins = 0; pins < 3; ++pins)
+        {
+            best[kind][pins] = SN_LIB_NONE;
+            areas[kind][pins] = HUGE_VAL;
+        }
+    for (uint32_t cell = 0; cell < library->cell_count; ++cell)
+    {
+        const sn_seq_info_t* info = &candidates[cell];
+        if (!target_cells[cell] || !info->state || info->map_reason) continue;
+        unsigned pins = (unsigned)(info->clear != 0) + (unsigned)(info->preset != 0);
+        const sn_library_cell_t* entry = &library->cells[cell];
+        double area = entry->model->cells[entry->local_id].area;
+        for (unsigned need = 0; need <= pins; ++need)
+        {
+            if (area >= areas[info->latch][need]) continue;
+            areas[info->latch][need] = area;
+            best[info->latch][need] = cell;
+        }
+    }
     *sn_vec_push(sn_module_id_t, &pending) = root;
     while (pending.size)
     {
@@ -312,9 +337,6 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
             }
             for (bit = 0; bit < width; ++bit)
             {
-                uint32_t chosen = SN_LIB_NONE;
-                bool phase = false, output_phase = false;
-                double best_area = HUGE_VAL;
                 bool reset_bit = (async_set && !joint) ||
                     (async_reset && !async_load && reset_value != SN_INVALID_ID && sn_const_bit(module, reset_value, bit));
                 bool dual = (joint && !reset_bit) || async_load;
@@ -327,39 +349,24 @@ static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t
                     }
                     ++stats->discarded_init_bits;
                 }
-                for (uint32_t cell = 0; cell < library->cell_count; ++cell)
-                {
-                    const sn_seq_info_t* candidate = &candidates[cell];
-                    if (!target_cells[cell] || !candidate->state || candidate->map_reason || candidate->latch != latch ||
-                        ((async_reset || async_set) && candidate->clear == 0 && candidate->preset == 0) ||
-                        (dual && (candidate->clear == 0 || candidate->preset == 0)))
-                        continue;
-                    const sn_library_cell_t* cell_interface = &library->cells[cell];
-                    double area = cell_interface->model->cells[cell_interface->local_id].area;
-                    if (area >= best_area)
-                        continue; // equal costs keep parser-order cell ID
-                    bool oom = false;
-                    sn_expr_lit_t output = sn_seq_projection(&candidate->graph,
-                        candidate->graph.roots[SN_SEQ_OUTPUT], &oom);
-                    if (oom)
-                    {
-                        reason = "allocation failure in output projection";
-                        goto cleanup;
-                    }
-                    chosen = cell;
-                    best_area = area;
-                    output_phase = (output & 1) != 0;
-                    // With a single control prefer clear and tie the unused pin inactive.
-                    phase = output_phase;
-                    if (!dual && (async_reset || async_set))
-                        phase = reset_bit != (candidate->clear == 0);
-                }
+                unsigned need = dual ? 2 : (unsigned)(async_reset || async_set);
+                uint32_t chosen = best[latch][need];
                 if (chosen == SN_LIB_NONE)
                 {
                     reason = "no legal sequential cell in the selected target models";
                     goto cleanup;
                 }
                 const sn_seq_info_t* candidate = &candidates[chosen];
+                if (output_phases[latch][need] < 0)
+                {
+                    bool oom = false;
+                    sn_expr_lit_t output = sn_seq_projection(&candidate->graph,
+                        candidate->graph.roots[SN_SEQ_OUTPUT], &oom);
+                    if (oom) { reason = "allocation failure in output projection"; goto cleanup; }
+                    output_phases[latch][need] = (int)(output & 1);
+                }
+                bool output_phase = output_phases[latch][need] != 0;
+                bool phase = need == 1 ? reset_bit != (candidate->clear == 0) : output_phase;
                 uint32_t pin_count = library->cells[chosen].input_count;
                 sn_obj_id_t pins[4]; // clock, data, clear, preset; every role is distinct
                 if (pin_count > 4)

@@ -23,7 +23,8 @@
 
 #include "snNtk.h"
 #include "snBlast.h"
-#include "snWireConst.h"
+#include "snPortConst.h"
+#include "snAigClass.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -36,12 +37,14 @@ typedef struct sn_map_cell_stats_t
 {
     uint32_t mapped_modules, primitive_modules, empty_modules;
     uint64_t input_ands, mapping_ands, constant_loop_bits, output_cells;
+    uint32_t reused_modules;
+    uint64_t reused_ands, constant_inputs, constant_outputs;
     sn_module_id_t failed_module;
 } sn_map_cell_stats_t;
 
 typedef struct sn_map_cell_profile_t
 {
-    abctime blast, fold, rebuild, slowest;
+    abctime blast, fold, rebuild, slowest, constants, classes;
     sn_module_id_t slowest_module;
 } sn_map_cell_profile_t;
 
@@ -152,19 +155,119 @@ cleanup:
     return success;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Extracts the exact partition supplied to the cell mapper.]
+
+***********************************************************************/
+static inline Mini_Aig_t* sn_map_cell_partition(const sn_design_t* d, sn_module_id_t id,
+    sn_port_facts_t* facts, sn_blast_boundary_t* boundary, uint64_t* raw, uint64_t* folded,
+    const char** reason, sn_map_cell_profile_t* profile)
+{
+    abctime start = profile ? Abc_ClockHr() : 0;
+    sn_blast_options_t options = sn_blast_default_options();
+    options.abstract_instances = true;
+    options.opaque_sequential_gates = true;
+    if (facts)
+    {
+        options.port_constant = sn_port_constant;
+        options.port_context = facts;
+    }
+    Mini_Aig_t* aig = sn_design_blast_hier_boundary_options(d,id,options,NULL,boundary);
+    abctime blasted = profile ? Abc_ClockHr() : 0;
+    if (profile) profile->blast += blasted - start;
+    if (!aig) { *reason = "partition extraction failed"; return NULL; }
+    *raw = (uint64_t)Mini_AigAndNum(aig);
+    *folded = 0;
+    bool memory = false;
+    for (size_t i = 0; i < boundary->cis.size; ++i)
+        memory |= sn_vec_at(sn_blast_boundary_bit_t, &boundary->cis, i).kind == SN_BLAST_BOUNDARY_MEMORY_OUTPUT;
+    for (size_t i = 0; i < boundary->cos.size; ++i)
+        memory |= sn_vec_at(sn_blast_boundary_bit_t, &boundary->cos, i).kind == SN_BLAST_BOUNDARY_MEMORY_INPUT;
+    if (memory)
+    {
+        *reason = "generic memories must be mapped before hierarchical cell mapping";
+        Mini_AigStop(aig);
+        return NULL;
+    }
+    if (boundary->cos.size && !sn_map_cell_fold_loop_constants(d,boundary,&aig,folded,reason))
+    {
+        Mini_AigStop(aig);
+        return NULL;
+    }
+    if (profile) profile->fold += Abc_ClockHr() - blasted;
+    return aig;
+}
+
+typedef struct sn_map_class_t
+{
+    sn_module_id_t id, representative;
+    unsigned ands;
+} sn_map_class_t;
+
+static inline int sn_map_class_compare(const void* a, const void* b)
+{
+    const sn_map_class_t* x = (const sn_map_class_t*)a;
+    const sn_map_class_t* y = (const sn_map_class_t*)b;
+    if (x->representative != y->representative) return x->representative < y->representative ? -1 : 1;
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Groups equal partitions so only one mapped network is retained.]
+
+***********************************************************************/
+static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable, sn_port_facts_t* facts,
+    sn_map_class_t* order, sn_map_cell_stats_t* stats, const char** reason)
+{
+    st__table* classes = st__init_table(Sn_AigKeyCompare,Sn_AigKeyHash);
+    bool ok = classes != NULL;
+    for (sn_module_id_t id = 0; ok && id < d->modules.size; ++id)
+    {
+        order[id].id = order[id].representative = id;
+        if (!reachable[id] || sn_module_is_technology_primitive(sn_design_get_module_const(d,id))) continue;
+        sn_blast_boundary_t boundary;
+        sn_blast_boundary_init(&boundary);
+        uint64_t raw, folded;
+        stats->failed_module = id;
+        Mini_Aig_t* aig = sn_map_cell_partition(d,id,facts,&boundary,&raw,&folded,reason,NULL);
+        ok = aig != NULL;
+        if (ok && boundary.cos.size)
+        {
+            Gia_Man_t* gia = Gia_ManFromMiniAig(aig,NULL,0);
+            Sn_AigKey_t* key = gia ? Sn_AigClassAdd(classes,gia,id) : NULL;
+            if (!key) { ok = false; *reason = "cannot classify partition AIG"; }
+            else { order[id].representative = key->Representative; order[id].ands = (unsigned)key->Ands; }
+            if (gia) Gia_ManStop(gia);
+        }
+        if (aig) Mini_AigStop(aig);
+        sn_blast_boundary_destroy(&boundary);
+    }
+    Sn_AigClassesFree(classes);
+    if (ok) qsort(order, d->modules.size, sizeof(*order), sn_map_class_compare);
+    return ok;
+}
+
 // Like sn_design_map_lut_hierarchy, retains each shared module definition and
 // treats child instances as cuts. Unlike the LUT harness, generic memories
 // refuse instead of silently leaving an unmapped partition. The caller must
 // supply a private design copy and install it only after this function succeeds.
 // Mapping is deliberately serial/in-process; no BLIF or worker protocol here.
-static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_module_id_t root,
+static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_module_id_t root,
     Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
-    sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile)
+    sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile,
+    bool propagate, bool reuse, FILE* progress)
 {
     size_t count = design->modules.size;
     uint8_t* reachable = (uint8_t*)calloc(count, 1);
     sn_vec_t pending;
     bool success = false;
+    sn_port_facts_t facts = {NULL, NULL, 0, 0, 0};
+    sn_port_facts_t* constants = propagate ? &facts : NULL;
+    sn_map_class_t* order = NULL;
+    Abc_Ntk_t* network = NULL;
+    abctime started = 0;
     memset(stats, 0, sizeof(*stats));
     if (profile) memset(profile, 0, sizeof(*profile));
     stats->failed_module = SN_INVALID_ID;
@@ -188,35 +291,37 @@ static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_
         module->copy_ids.size = 0;
         module->copy_module = SN_INVALID_ID;
     }
-    for (sn_module_id_t id = 0; id < count; ++id)
+    if (profile && propagate) started = Abc_ClockHr();
+    if (propagate && !sn_port_facts_build(&facts,design,root,reachable))
     {
+        *reason = "port constant analysis exceeded capacity";
+        goto cleanup;
+    }
+    if (profile && propagate) profile->constants = Abc_ClockHr() - started;
+    stats->constant_inputs = facts.inputs;
+    stats->constant_outputs = facts.outputs;
+    if (reuse)
+    {
+        if (profile) started = Abc_ClockHr();
+        order = (sn_map_class_t*)calloc(count, sizeof(*order));
+        if (!order || !sn_map_cell_classes(design,reachable,constants,order,stats,reason)) goto cleanup;
+        if (profile) profile->classes = Abc_ClockHr() - started;
+    }
+    for (sn_module_id_t index = 0; index < count; ++index)
+    {
+        sn_module_id_t id = reuse ? order[index].id : index;
+
         if (!reachable[id]) continue;
         const sn_module_t* module = sn_design_get_module_const(design, id);
         if (sn_module_is_technology_primitive(module)) { ++stats->primitive_modules; continue; }
         abctime start = profile ? Abc_ClockHr() : 0;
         stats->failed_module = id;
         sn_name_id_t original_name = module->name;
-        sn_blast_options_t options = sn_blast_default_options();
-        options.mode = SN_BLAST_COMB;
-        options.abstract_instances = true;
-        options.opaque_sequential_gates = true;
         sn_blast_boundary_t boundary;
         sn_blast_boundary_init(&boundary);
-        Mini_Aig_t* aig = sn_design_blast_hier_boundary_options(design, id, options, NULL, &boundary);
-        abctime blasted = profile ? Abc_ClockHr() : 0;
-        if (profile) profile->blast += blasted - start;
-        bool memory = false;
-        for (size_t i = 0; i < boundary.cis.size; ++i)
-            memory |= sn_vec_at(sn_blast_boundary_bit_t, &boundary.cis, i).kind == SN_BLAST_BOUNDARY_MEMORY_OUTPUT;
-        for (size_t i = 0; i < boundary.cos.size; ++i)
-            memory |= sn_vec_at(sn_blast_boundary_bit_t, &boundary.cos, i).kind == SN_BLAST_BOUNDARY_MEMORY_INPUT;
-        if (!aig || memory)
-        {
-            *reason = memory ? "generic memories must be mapped before hierarchical cell mapping" : "partition extraction failed";
-            if (aig) Mini_AigStop(aig);
-            sn_blast_boundary_destroy(&boundary);
-            goto cleanup;
-        }
+        uint64_t raw, folded;
+        Mini_Aig_t* aig = sn_map_cell_partition(design,id,constants,&boundary,&raw,&folded,reason,profile);
+        if (!aig) { sn_blast_boundary_destroy(&boundary); goto cleanup; }
         if (!boundary.cos.size)
         {
             ++stats->empty_modules;
@@ -224,18 +329,26 @@ static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_
             sn_blast_boundary_destroy(&boundary);
             continue;
         }
-        stats->input_ands += (uint64_t)Mini_AigAndNum(aig);
-        uint64_t folded = 0;
-        if (!sn_map_cell_fold_loop_constants(design, &boundary, &aig, &folded, reason))
-        {
-            Mini_AigStop(aig);
-            sn_blast_boundary_destroy(&boundary);
-            goto cleanup;
-        }
+        stats->input_ands += raw;
         stats->constant_loop_bits += folded;
         stats->mapping_ands += (uint64_t)Mini_AigAndNum(aig);
-        if (profile) profile->fold += Abc_ClockHr() - blasted;
-        Abc_Ntk_t* network = map(context, id, sn_name_get(&design->names, original_name), aig);
+        if (reuse && id != order[index].representative)
+        {
+            assert(network);
+            ++stats->reused_modules;
+            stats->reused_ands += order[index].ands;
+            if (progress)
+            {
+                fprintf(progress,"@map_cell module %u %s: %d ANDs, %d inputs, %d outputs\n",
+                    id,sn_name_get(&design->names, original_name),Mini_AigAndNum(aig),Mini_AigPiNum(aig),Mini_AigPoNum(aig));
+                fprintf(progress,"@map_cell module %u reuses mapper result from m%u\n",id,order[index].representative);
+            }
+        }
+        else
+        {
+            if (network) Abc_NtkDelete(network);
+            network = map(context, id, sn_name_get(&design->names, original_name), aig);
+        }
         abctime mapped = profile ? Abc_ClockHr() : 0;
         Mini_AigStop(aig);
         bool ports = network && (size_t)Abc_NtkCiNum(network) == boundary.cis.size &&
@@ -267,8 +380,12 @@ static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_
                                                             true, reason);
         }
         else *reason = "mapping failed or changed partition port correspondence";
-        if (network) Abc_NtkDelete(network);
         sn_blast_boundary_destroy(&boundary);
+        if (!reuse || index + 1 == count || order[index].representative != order[index+1].representative)
+        {
+            if (network) Abc_NtkDelete(network);
+            network = NULL;
+        }
         if (replacement == SN_INVALID_ID) goto cleanup;
         stats->output_cells += sn_design_get_module_const(design, replacement)->type_objects[SN_GATE].size;
         sn_design_replace_appended_module(design, id, original_name, replacement);
@@ -288,9 +405,19 @@ static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_
     *reason = NULL;
     success = true;
 cleanup:
+    if (network) Abc_NtkDelete(network);
+    free(order);
+    sn_port_facts_free(&facts);
     sn_vec_destroy(&pending);
     free(reachable);
     return success;
+}
+
+static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_module_id_t root,
+    Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
+    sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile)
+{
+    return sn_design_map_cell_hierarchy_options(design,root,mio,map,context,stats,reason,profile,false,false,NULL);
 }
 
 static inline bool sn_design_map_cell_hierarchy(sn_design_t* design, sn_module_id_t root,

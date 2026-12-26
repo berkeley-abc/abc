@@ -18,6 +18,7 @@
 
 ***********************************************************************/
 #include "snAigCost.h"
+#include "snAigClass.h"
 #include "snBlast.h"
 #include "snCheck.h"
 #include "aig/gia/gia.h"
@@ -25,8 +26,6 @@
 #include <stdarg.h>
 
 ABC_NAMESPACE_IMPL_START
-
-extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
 
 typedef struct Snac_Output_t_
 {
@@ -42,6 +41,7 @@ typedef struct Snac_Observer_t_
     size_t Capacity;
     Snac_Output_t * pOutputs;
     size_t nOutputs, nOutputCapacity;
+    unsigned * pConstBits; // local two-state constant literals of each evaluated word
     int Failed;
 } Snac_Observer_t;
 
@@ -167,7 +167,7 @@ static void Snac_Observe( void * pUser, const sn_module_t * pModule, sn_obj_id_t
     Mini_Aig_t * pAig, const int * pBits, uint32_t Width )
 {
     Snac_Observer_t * p = (Snac_Observer_t *)pUser;
-    unsigned i, nStack = 0;
+    unsigned i, nStack = 0, nConst = 0;
     int Node, Fanin, k;
     if ( p->Failed ) return;
     if ( pModule != p->pModule || Object >= pModule->obj_types.size ||
@@ -176,6 +176,7 @@ static void Snac_Observe( void * pUser, const sn_module_t * pModule, sn_obj_id_t
     for ( i = 0; i < Width; ++i )
     {
         Node = Mini_AigLit2Var(pBits[i]);
+        nConst += Node == 0;
         if ( !Mini_AigNodeIsAnd(pAig,Node) || p->pOwners[Node] != SN_INVALID_ID ) continue;
         p->pOwners[Node] = Object;
         p->pStack[nStack++] = Node;
@@ -191,6 +192,7 @@ static void Snac_Observe( void * pUser, const sn_module_t * pModule, sn_obj_id_t
             }
         }
     }
+    if ( p->pConstBits ) p->pConstBits[Object] = nConst;
 }
 
 /**Function*************************************************************
@@ -340,13 +342,111 @@ static int Snac_Storage( const sn_module_t * pModule, Sn_AigCostModule_t * pResu
     return 1;
 }
 
+typedef struct Snac_Shift_t_
+{
+    unsigned Type, Data, Amount, Width, Used, DataConst, AmountConst;
+    uint64_t Ands;
+} Snac_Shift_t;
+
+typedef struct Snac_Profile_t_
+{
+    st__table * pClasses;
+    unsigned * pSizes;
+    sn_vec_t Shifts;
+} Snac_Profile_t;
+
+static int Snac_ShiftCompare( const void * a, const void * b )
+{
+    const Snac_Shift_t * x = (const Snac_Shift_t *)a, * y = (const Snac_Shift_t *)b;
+    if ( x->Type != y->Type ) return x->Type < y->Type ? -1 : 1;
+    if ( x->Data != y->Data ) return x->Data < y->Data ? -1 : 1;
+    if ( x->Amount != y->Amount ) return x->Amount < y->Amount ? -1 : 1;
+    if ( x->Width != y->Width ) return x->Width < y->Width ? -1 : 1;
+    return (x->Used > y->Used) - (x->Used < y->Used);
+}
+
+static int Snac_ProfileModule( Snac_Profile_t * p, const sn_module_t * m, Gia_Man_t * pGia,
+    const unsigned * pConstBits, const double * pAreas )
+{
+    Sn_AigKey_t * key = Sn_AigClassAdd(p->pClasses,pGia,m->id);
+    if ( !key ) return 0;
+    ++p->pSizes[key->Representative];
+    if ( !pConstBits ) return 1;
+    sn_shift_use_t * uses = sn_shift_uses(m);
+    if ( !uses ) return 0;
+    for ( unsigned type = SN_SHL; type <= SN_ASHR; ++type )
+        for ( size_t i = 0; i < m->type_objects[type].size; ++i )
+        {
+            sn_obj_id_t id = sn_vec_at(sn_obj_id_t,&m->type_objects[type],i);
+            if ( pConstBits[id] == UINT_MAX ) continue;
+            sn_obj_id_t data = sn_obj_fanin(m,id,0), amount = sn_obj_fanin(m,id,1);
+            if ( p->Shifts.size == SIZE_MAX || !sn_vec_try_reserve_raw(&p->Shifts,sizeof(Snac_Shift_t),p->Shifts.size+1) )
+            { sn_shift_uses_free(uses,m->obj_types.size); return 0; }
+            Snac_Shift_t * row = sn_vec_push(Snac_Shift_t,&p->Shifts);
+            row->Type = type;
+            row->Data = sn_obj_width(m,data);
+            row->Amount = sn_obj_width(m,amount);
+            row->Width = sn_obj_width(m,id);
+            row->Used = uses[id].count;
+            row->DataConst = pConstBits[data];
+            row->AmountConst = pConstBits[amount];
+            row->Ands = (uint64_t)pAreas[id];
+        }
+    sn_shift_uses_free(uses,m->obj_types.size);
+    return 1;
+}
+
+static void Snac_PrintProfile( Snac_Profile_t * p, Sn_AigCost_t * cost, FILE * out )
+{
+    uint64_t redundant = 0, grouped = 0;
+    unsigned repeated = 0, classes = st__count(p->pClasses);
+    for ( unsigned i = 0; i < cost->nModules; ++i )
+    {
+        unsigned n = p->pSizes[i];
+        if ( n < 2 ) continue;
+        uint64_t ands = cost->pModules[i].Ands;
+        redundant += (n - 1) * ands;
+        grouped += n * ands;
+        ++repeated;
+        fprintf(out,"@aig_cost profile   duplicate class m%u: %u definitions, %llu local ANDs each\n",
+            i,n,(unsigned long long)ands);
+    }
+    fprintf(out,"@aig_cost profile   structural classes: %u distinct in %u characterized definitions, "
+        "%u repeated classes, %u duplicate definitions, %llu ANDs in repeated classes, %llu ANDs in extra copies\n",
+        classes,cost->nCharacterized,repeated,cost->nCharacterized-classes,
+        (unsigned long long)grouped,(unsigned long long)redundant);
+    if ( !p->Shifts.size ) return;
+    Snac_Shift_t * rows = sn_vec_data(Snac_Shift_t,&p->Shifts);
+    qsort(rows,p->Shifts.size,sizeof(*rows),Snac_ShiftCompare);
+    fprintf(out,"@aig_cost profile   shift op data_bits amount_bits result_bits used_bits operators "
+                "constant_data_words constant_amount_words constant_data_bits constant_amount_bits local_ANDs\n");
+    const char * const names[] = {"<<", ">>", "<<<", ">>>"};
+    for ( size_t i = 0, j; i < p->Shifts.size; i = j )
+    {
+        uint64_t dataBits = 0, amountBits = 0, ands = 0;
+        size_t dataConst = 0, amountConst = 0;
+        for ( j = i; j < p->Shifts.size && !Snac_ShiftCompare(rows+i,rows+j); ++j )
+        {
+            dataBits += rows[j].DataConst;
+            amountBits += rows[j].AmountConst;
+            dataConst += rows[j].DataConst == rows[j].Data;
+            amountConst += rows[j].AmountConst == rows[j].Amount;
+            ands += rows[j].Ands;
+        }
+        fprintf(out,"@aig_cost profile   shift %s %u %u %u %u %zu %zu %zu %llu %llu %llu\n",
+            names[rows[i].Type-SN_SHL],rows[i].Data,rows[i].Amount,rows[i].Width,rows[i].Used,
+            j-i,dataConst,amountConst,(unsigned long long)dataBits,(unsigned long long)amountBits,
+            (unsigned long long)ands);
+    }
+}
+
 /**Function*************************************************************
 
   Synopsis    [Characterizes one shared definition and its object ownership.]
 
 ***********************************************************************/
 static int Snac_Module( const sn_module_t * pModule, Sn_AigCostModule_t * pResult,
-    double FlopArea, double SramArea, char * pError, unsigned nError )
+    double FlopArea, double SramArea, char * pError, unsigned nError, Snac_Profile_t * pProfile )
 {
     sn_blast_options_t Options = sn_blast_default_options();
     sn_blast_boundary_t Boundary;
@@ -372,6 +472,13 @@ static int Snac_Module( const sn_module_t * pModule, Sn_AigCostModule_t * pResul
     pResult->pObjectAreas = (double *)Snac_Alloc(pResult->nObjects,sizeof(double));
     pResult->pObjectLevels = (unsigned *)Snac_Alloc(pResult->nObjects,sizeof(unsigned));
     if ( !pResult->pObjectAreas || !pResult->pObjectLevels ) goto memory;
+    if ( pProfile && (pModule->type_objects[SN_SHL].size || pModule->type_objects[SN_SHR].size ||
+                      pModule->type_objects[SN_ASHL].size || pModule->type_objects[SN_ASHR].size) )
+    {
+        Observer.pConstBits = (unsigned *)Snac_Alloc(pResult->nObjects,sizeof(unsigned));
+        if ( !Observer.pConstBits ) goto memory;
+        for ( unsigned k = 0; k < pResult->nObjects; ++k ) Observer.pConstBits[k] = UINT_MAX;
+    }
     Options.abstract_instances = true;
     Options.opaque_sequential_gates = true;
     Options.probe_all_register_controls = true;
@@ -405,13 +512,15 @@ static int Snac_Module( const sn_module_t * pModule, Sn_AigCostModule_t * pResul
     if ( !Snac_Storage(pModule,pResult,FlopArea,SramArea) )
     { Snac_Error(pError,nError,"AIG storage area/count overflow"); goto done; }
     Snac_OutputLevels(pResult,&Observer,pGia,vCopies);
+    if ( pProfile && !Snac_ProfileModule(pProfile,pModule,pGia,Observer.pConstBits,pResult->pObjectAreas) )
+        goto memory;
     pResult->Known = 1;
     ok = 1;
     goto done;
 memory:
     Snac_Error(pError,nError,"AIG characterization allocation failed");
 done:
-    free(pAssigned); free(Observer.pOwners); free(Observer.pStack); free(Observer.pOutputs);
+    free(Observer.pConstBits); free(pAssigned); free(Observer.pOwners); free(Observer.pStack); free(Observer.pOutputs);
     if ( vCopies ) Vec_IntFree(vCopies);
     if ( pGia ) Gia_ManStop(pGia);
     if ( pMini ) Mini_AigStop(pMini);
@@ -469,7 +578,7 @@ static int Snac_ComputeModule( const sn_design_t * pDesign, int fLocal, unsigned
         return Snac_Error(pError,nError,"Liberty function compilation failed");
     p = (Sn_AigCostModule_t *)calloc(1,sizeof(*p));
     if ( !p ) return Snac_Error(pError,nError,"AIG characterization allocation failed");
-    if ( !Snac_Module(sn_design_get_module_const(pDesign,Module),p,FlopArea,SramArea,pError,nError) )
+    if ( !Snac_Module(sn_design_get_module_const(pDesign,Module),p,FlopArea,SramArea,pError,nError,NULL) )
     { Sn_AigCostModuleFree(p); return 0; }
     p->Occurrences = 1;
     *ppResult = p;
@@ -503,9 +612,11 @@ int Sn_AigCostComputeModuleLocal( const sn_design_t * pDesign, unsigned Module,
   Synopsis    [Collects exact local costs and checked hierarchy totals.]
 
 ***********************************************************************/
-int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
+int Sn_AigCostComputeProfile( const sn_design_t * pDesign, unsigned Top, int fAll, FILE * out,
     double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError )
 {
+    Snac_Profile_t Profile;
+    memset(&Profile,0,sizeof(Profile));
     Sn_AigCost_t * p = NULL;
     Snac_Frame_t * pStack = NULL;
     uint8_t * pState = NULL;
@@ -529,6 +640,12 @@ int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
     pStack = (Snac_Frame_t *)Snac_Alloc(p->nModules,sizeof(*pStack));
     pOrder = (unsigned *)Snac_Alloc(p->nModules,sizeof(*pOrder));
     if ( !p->pModules || !pState || !pStack || !pOrder ) goto memory;
+    if ( out )
+    {
+        Profile.pClasses = st__init_table(Sn_AigKeyCompare,Sn_AigKeyHash);
+        Profile.pSizes = (unsigned *)Snac_Alloc(p->nModules,sizeof(unsigned));
+        if ( !Profile.pClasses || !Profile.pSizes ) goto memory;
+    }
     if ( !Snac_Order(pDesign,Top,pState,pStack,pOrder,&nOrder) ) goto hierarchy;
     if ( fAll ) for ( i = 0; i < p->nModules; ++i )
         if ( !Snac_Order(pDesign,i,pState,pStack,pOrder,&nOrder) ) goto hierarchy;
@@ -536,7 +653,7 @@ int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
     {
         unsigned Id = pOrder[i];
         Sn_AigCostModule_t * pModule = p->pModules+Id;
-        if ( !Snac_Module(sn_design_get_module_const(pDesign,Id),pModule,FlopArea,SramArea,pError,nError) ) goto done;
+        if ( !Snac_Module(sn_design_get_module_const(pDesign,Id),pModule,FlopArea,SramArea,pError,nError,out ? &Profile : NULL) ) goto done;
         if ( pModule->Known ) ++p->nCharacterized; else ++p->nOpaque;
         if ( p->MaxLevels < pModule->Levels ) p->MaxLevels = pModule->Levels;
         if ( !Snac_Add(&p->Ands,pModule->Ands) || !Snac_Add(&p->FlopBits,pModule->FlopBits) ||
@@ -564,6 +681,7 @@ int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
             if ( !Snac_Add(&p->pModules[Child].Occurrences,Count) ) goto overflow;
         }
     }
+    if ( out ) Snac_PrintProfile(&Profile,p,out);
     *ppResult = p; p = NULL; ok = 1;
     goto done;
 memory:
@@ -573,8 +691,15 @@ hierarchy:
 overflow:
     Snac_Error(pError,nError,"AIG characterization occurrence/area overflow");
 done:
+    Sn_AigClassesFree(Profile.pClasses); free(Profile.pSizes); sn_vec_destroy(&Profile.Shifts);
     free(pOrder); free(pStack); free(pState); Sn_AigCostFree(p);
     return ok;
+}
+
+int Sn_AigCostCompute( const sn_design_t * pDesign, unsigned Top, int fAll,
+    double FlopArea, double SramArea, Sn_AigCost_t ** ppResult, char * pError, unsigned nError )
+{
+    return Sn_AigCostComputeProfile(pDesign,Top,fAll,NULL,FlopArea,SramArea,ppResult,pError,nError);
 }
 
 ABC_NAMESPACE_IMPL_END

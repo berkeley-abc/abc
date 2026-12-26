@@ -4122,6 +4122,13 @@ struct ModuleImporter
                     }
                     return lower_sparse_selection(selector, alternatives, zero);
                 }
+                if (!constant_minus_selector && adjustment == 0)
+                {
+                    if (selector_bits < 31 && (uint32_t(1) << selector_bits) == sn_obj_width(module, value))
+                        return sn_module_add_bmux(module, selector, value, 1, false, nullptr);
+                    sn_obj_id_t fanins[2] = {value, selector};
+                    return sn_module_add_operator(module, SN_SHR, 1, false, 2, fanins, nullptr);
+                }
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
                 sn_obj_id_t constant_offset =
@@ -4132,19 +4139,11 @@ struct ModuleImporter
                     sn_module_add_operator(module, SN_GE, 1, false, 2, compare_fanins, nullptr);
                 sn_obj_id_t right_offset = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2,
                                                                    compare_fanins, nullptr);
-                sn_obj_id_t left_fanins[2] = {compare_fanins[1], compare_fanins[0]};
-                sn_obj_id_t left_offset =
-                    sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, left_fanins, nullptr);
                 sn_obj_id_t right_fanins[2] = {value, right_offset};
-                sn_obj_id_t shifted_right = sn_module_add_operator(module, SN_SHR, sn_obj_width(module, value),
-                                                                    false, 2, right_fanins, nullptr);
-                sn_obj_id_t left_shift_fanins[2] = {value, left_offset};
-                sn_obj_id_t shifted_left = sn_module_add_operator(module, SN_SHL, sn_obj_width(module, value), false,
-                                                                   2, left_shift_fanins, nullptr);
-                sn_obj_id_t mux_fanins[SN_MUX_FANIN_COUNT] = {nonnegative, shifted_right, shifted_left};
-                sn_obj_id_t shifted = sn_module_add_operator(module, SN_MUX, sn_obj_width(module, value), false,
-                                                              SN_MUX_FANIN_COUNT, mux_fanins, nullptr);
-                return sn_module_add_slice(module, shifted, 0, 0, nullptr);
+                sn_obj_id_t selected_bit = sn_module_add_operator(module, SN_SHR, 1, false, 2, right_fanins, nullptr);
+                // A negative physical offset selects outside the packed value.
+                sn_obj_id_t gate[2] = {nonnegative, selected_bit};
+                return sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, gate, nullptr);
             }
             // An unsigned elaborated expression such as 0 - 1 can arrive as 32'hffffffff. It is simply an
             // out-of-range select (and therefore X in SystemVerilog, concretized to zero by SN), not an oversized
@@ -4236,39 +4235,31 @@ struct ModuleImporter
                         ++selector_bits;
                     base = sn_module_add_operator(module, SN_CAST, selector_bits, false, 1, &base, nullptr);
                 }
+                auto shift_selected = [&](sn_obj_type_t direction, sn_obj_id_t distance) {
+                    if (selected_element_bits > 1)
+                    {
+                        std::vector<uint32_t> scale_words(sn_const_word_count(selector_bits));
+                        scale_words[0] = selected_element_bits;
+                        sn_obj_id_t scale = sn_module_add_const(module, selector_bits, false, scale_words.data(), nullptr);
+                        sn_obj_id_t factors[2] = {distance, scale};
+                        distance = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, factors, nullptr);
+                    }
+                    sn_obj_id_t args[2] = {value, distance};
+                    return sn_module_add_operator(module, direction, selected_bits, false, 2, args, nullptr);
+                };
+                if (!constant_minus_base && adjustment == 0)
+                    return extend_result(shift_selected(SN_SHR, base));
                 std::vector<uint32_t> words(sn_const_word_count(selector_bits));
                 words[0] = uint32_t(adjustment);
-                sn_obj_id_t constant_offset =
-                    sn_module_add_const(module, selector_bits, false, words.data(), nullptr);
-                sn_obj_id_t compare_fanins[2] = {constant_minus_base ? constant_offset : base,
-                                                  constant_minus_base ? base : constant_offset};
-                sn_obj_id_t nonnegative =
-                    sn_module_add_operator(module, SN_GE, 1, false, 2, compare_fanins, nullptr);
-                sn_obj_id_t right_offset = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2,
-                                                                   compare_fanins, nullptr);
-                sn_obj_id_t left_fanins[2] = {compare_fanins[1], compare_fanins[0]};
-                sn_obj_id_t left_offset =
-                    sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, left_fanins, nullptr);
-                if (selected_element_bits > 1)
-                {
-                    std::vector<uint32_t> scale_words(sn_const_word_count(selector_bits));
-                    scale_words[0] = selected_element_bits;
-                    sn_obj_id_t scale = sn_module_add_const(module, selector_bits, false, scale_words.data(), nullptr);
-                    sn_obj_id_t right_scale[2] = {right_offset, scale};
-                    right_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, right_scale, nullptr);
-                    sn_obj_id_t left_scale[2] = {left_offset, scale};
-                    left_offset = sn_module_add_operator(module, SN_MUL, selector_bits, false, 2, left_scale, nullptr);
-                }
-                sn_obj_id_t right_shift_fanins[2] = {value, right_offset};
-                sn_obj_id_t shifted_right = sn_module_add_operator(module, SN_SHR, sn_obj_width(module, value),
-                                                                    false, 2, right_shift_fanins, nullptr);
-                sn_obj_id_t left_shift_fanins[2] = {value, left_offset};
-                sn_obj_id_t shifted_left = sn_module_add_operator(module, SN_SHL, sn_obj_width(module, value), false,
-                                                                   2, left_shift_fanins, nullptr);
-                sn_obj_id_t mux_fanins[SN_MUX_FANIN_COUNT] = {nonnegative, shifted_right, shifted_left};
-                sn_obj_id_t shifted = sn_module_add_operator(module, SN_MUX, sn_obj_width(module, value), false,
-                                                              SN_MUX_FANIN_COUNT, mux_fanins, nullptr);
-                return extend_result(sn_module_add_slice(module, shifted, int32_t(selected_bits - 1), 0, nullptr));
+                sn_obj_id_t offset = sn_module_add_const(module, selector_bits, false, words.data(), nullptr);
+                sn_obj_id_t forward[2] = {constant_minus_base ? offset : base, constant_minus_base ? base : offset};
+                sn_obj_id_t reverse[2] = {forward[1], forward[0]};
+                sn_obj_id_t nonnegative = sn_module_add_operator(module, SN_GE, 1, false, 2, forward, nullptr);
+                sn_obj_id_t right = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, forward, nullptr);
+                sn_obj_id_t left = sn_module_add_operator(module, SN_SUB, selector_bits, false, 2, reverse, nullptr);
+                sn_obj_id_t mux[SN_MUX_FANIN_COUNT] = {nonnegative, shift_selected(SN_SHR, right),
+                                                       shift_selected(SN_SHL, left)};
+                return extend_result(sn_module_add_operator(module, SN_MUX, selected_bits, false, 3, mux, nullptr));
             }
             if (!left || !right || *left < INT32_MIN || *left > INT32_MAX || *right < INT32_MIN ||
                 *right > INT32_MAX)

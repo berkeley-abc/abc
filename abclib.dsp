@@ -1258,6 +1258,10 @@ SOURCE=.\src\base\sn\snBlast2.h
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snBlastConst.h
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snBoundary.h
 # End Source File
 # Begin Source File
@@ -1311,6 +1315,18 @@ SOURCE=.\src\base\sn\snMapCell.h
 # Begin Source File
 
 SOURCE=.\src\base\sn\snWireConst.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\sn\snAigClass.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\sn\snShift.h
+# End Source File
+# Begin Source File
+
+SOURCE=.\src\base\sn\snPortConst.h
 # End Source File
 # Begin Source File
 

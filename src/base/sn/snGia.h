@@ -32,6 +32,8 @@ typedef struct Sn_GiaResult_t_
     // and MiniAnds counts GIA ANDs before dangling logic is removed.
     abctime BlastTime, ImportTime;
     uint64_t MiniAnds;
+    uint32_t Definitions, Templates, Specializations;
+    uint64_t Instances, Replays, Matches;
 } Sn_GiaResult_t;
 
 // Optional per-type statistics for one extraction. SN_NONE collects ANDs
@@ -62,6 +64,9 @@ Gia_Man_t * Sn_DesignExtractGia( const sn_design_t * pDesign, sn_module_id_t Top
     const Sn_GiaOptions_t * pOptions, Vec_Int_t * vDescriptor, FILE * pError );
 
 Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult );
+// Bottom-up construction with extraction-local GIAs for shared definitions.
+Gia_Man_t * Sn_DesignToGiaCached( const sn_design_t * pDesign, sn_module_id_t Top,
     const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult );
 // Context-aware extraction. Both pResult and pReport are optional.
 Gia_Man_t * Sn_DesignToGia2( const sn_design_t * pDesign, sn_module_id_t Top,

@@ -165,25 +165,26 @@ static inline void sn_vec_destroy(sn_vec_t* vec)
     sn_vec_init(vec);
 }
 
-static inline void sn_vec_reserve_raw(sn_vec_t* vec, size_t size, size_t cap)
+// Checked growth for optional analyses whose working set depends on the
+// design. On failure the caller still owns the original contents.
+static inline bool sn_vec_try_reserve_raw(sn_vec_t* vec, size_t size, size_t cap)
 {
-    assert(vec);
-    assert(size);
-    if (cap <= vec->cap)
-        return;
-
+    assert(vec && size);
+    if (cap <= vec->cap) return true;
+    if (cap > SIZE_MAX / size) return false;
     size_t new_cap = vec->cap ? vec->cap : 8;
-    while (new_cap < cap)
-    {
-        assert(new_cap <= SIZE_MAX / 2);
-        new_cap *= 2;
-    }
-    assert(new_cap <= SIZE_MAX / size);
-
+    while (new_cap < cap && new_cap <= SIZE_MAX / size / 2) new_cap *= 2;
+    if (new_cap < cap || new_cap > SIZE_MAX / size) new_cap = cap;
     void* data = realloc(vec->data, new_cap * size);
-    assert(data);
+    if (!data) return false;
     vec->data = data;
     vec->cap = new_cap;
+    return true;
+}
+
+static inline void sn_vec_reserve_raw(sn_vec_t* vec, size_t size, size_t cap)
+{
+    if (!sn_vec_try_reserve_raw(vec,size,cap)) abort();
 }
 
 static inline void sn_vec_resize_raw(sn_vec_t* vec, size_t size, size_t count)

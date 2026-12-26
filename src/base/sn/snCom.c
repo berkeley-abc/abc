@@ -333,7 +333,8 @@ static int Sn_CommandAigCost( Abc_Frame_t * pAbc, int argc, char ** argv )
     top = name ? Sn_CommandModuleId(p->pDesign,name) : p->Top;
     if ( top == SN_INVALID_ID )
     { fprintf(Abc_FrameReadErr(pAbc),"Unknown module: %s\n",name); return 1; }
-    if ( !Sn_AigCostCompute(p->pDesign,top,all,flop,sram,&cost,error,sizeof(error)) )
+    if ( !Sn_AigCostComputeProfile(p->pDesign,top,all,verbose ? Abc_FrameReadOut(pAbc) : NULL,
+                                 flop,sram,&cost,error,sizeof(error)) )
     { fprintf(Abc_FrameReadErr(pAbc),"AIG characterization: %s\n",error); return 1; }
     Sn_AigCostPrint(p->pDesign,cost,verbose,Abc_FrameReadOut(pAbc));
     fprintf(Abc_FrameReadOut(pAbc),"AIG characterization time: %.6f s. Levels are local to each master, with child and storage boundaries cut.\n",
@@ -347,7 +348,7 @@ usage:
     Abc_Print(-2,"\t-a     : characterize all definitions; expanded totals still use the current top\n");
     Abc_Print(-2,"\t-D num : positive area per flop bit [default = 8]\n");
     Abc_Print(-2,"\t-R num : positive area per SRAM bit [default = 0.5]\n");
-    Abc_Print(-2,"\t-v     : show each master's local costs, occurrences and the operator profile\n");
+    Abc_Print(-2,"\t-v     : report local costs, occurrences, operator costs, structural duplicates and shift bit use\n");
     Abc_Print(-2,"\t         local levels are not full-hierarchy delay; unsupported or opaque areas remain unknown\n");
     return 1;
 }
@@ -2540,7 +2541,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     char * pModuleName = NULL, * pConstraints = NULL;
     sn_module_id_t BlastModule;
     int c, fVerbose = 0, nNonCanonical = 0, nDuplicates = 0, fAbstract = 0, fStateActions = 0, fZero = 0, fMacros = 0, fNamedStates = 0, fOrdinaryOptions = 0;
-    int ResetMode = 0;
+    int ResetMode = 0, fReuse = 0;
     // Header-level blast diagnostics go to stderr. Finish buffered @ps output
     // before any such diagnostic so redirected logs do not interleave mid-line.
     fflush( pAbc->Out );
@@ -2548,7 +2549,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         fflush( stdout );
     Options.mode = SN_BLAST_SEQ;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfnvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, fContext ? "Mctpfsvh" : "MABIVRENaqzuctdbrpfngvh")) != EOF )
     {
         if ( strchr("cdbrpfn", c) ) fOrdinaryOptions = 1;
         switch ( c )
@@ -2625,6 +2626,9 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'n':
             Options.simple_aig = !Options.simple_aig;
             break;
+        case 'g':
+            fReuse ^= 1;
+            break;
         case 'v':
             fVerbose ^= 1;
             break;
@@ -2635,6 +2639,12 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( argc != globalUtilOptind )
         goto usage;
+    if (fReuse && (fVerification || fAbstract || fStateActions || Options.simple_aig))
+    {
+        Abc_Print( -1, "@blast -g cannot be combined with %s.\n", Options.simple_aig ? "-n" :
+                   fAbstract ? "-a" : fStateActions ? "-q" : "verification extraction (-V, -A, -B or -I)" );
+        goto usage;
+    }
     if (fVerification)
     {
         if (fOrdinaryOptions || fAbstract || fStateActions || ResetMode || fZero || fMacros || fNamedStates ||
@@ -2675,6 +2685,7 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_blast_boundary_init(&Boundary);
     if ( fVerbose ) Sn_GiaProfileStart( &Options, &Profile );
     pGia = fContext ? Sn_DesignToGia2(p->pDesign, BlastModule, &Options, &Boundary, &Result, &Report)
+                    : fReuse ? Sn_DesignToGiaCached(p->pDesign, BlastModule, &Options, &Boundary, &Result)
                     : Sn_DesignToGia(p->pDesign, BlastModule, &Options, &Boundary, &Result);
     if ( fVerbose ) Sn_GiaProfileStop( &Options );
     if ( pGia == NULL )
@@ -2728,6 +2739,11 @@ static int Sn_CommandBlast( Abc_Frame_t * pAbc, int argc, char ** argv )
             fprintf( pAbc->Out, "@blast hash   %llu lookups, %llu hits, %llu new ANDs.\n",
                      (unsigned long long)(Profile.HashHits + Profile.HashMisses),
                      (unsigned long long)Profile.HashHits, (unsigned long long)Profile.HashMisses );
+        if ( fReuse )
+            fprintf( pAbc->Out, "@blast cache  %u reachable definitions, %u cached GIAs, %llu instances, "
+                     "%llu replays, %llu identical bindings, %u constant-specialized GIAs. Operator profile covers the final GIA only.\n",
+                     Result.Definitions, Result.Templates, (unsigned long long)Result.Instances,
+                     (unsigned long long)Result.Replays, (unsigned long long)Result.Matches, Result.Specializations );
         Sn_BlastPrintProfile( pAbc->Out, argv[0], &Profile );
         if ( nNonCanonical || nDuplicates )
             Abc_Print( 1, "%s names: %d boundary bit(s) have non-canonical names and %d received a #n suffix; "
@@ -2753,9 +2769,9 @@ usage:
         Abc_Print( -2, "\t-h       : print the command usage\n" );
         return 1;
     }
-    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfnaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
+    Abc_Print( -2, "usage: @blast [-M module] [-ctdbrpfngaqNuzvh] [-R pin=0,pin=1] [-E reset|asserted]\n" );
     Abc_Print( -2, "\t         derives a flat AIG directly from the hierarchical SN design\n" );
-    Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfnv]\n" );
+    Abc_Print( -2, "       ordinary extraction: @blast [-M module] [-ctdbrpfv] [-n | -g]\n" );
     Abc_Print( -2, "       positional CEC: @blast [-M module] [-V] [-B module]... [-I top/path]... [-A mem|mul]...\n" );
     Abc_Print( -2, "\t-V      : verification extraction, retaining raw state polarity; implied by -A/-B/-I\n" );
     Abc_Print( -2, "       @blast -a [-M module] [-t | -z] [-uNv] [-R pin=0,pin=1]\n" );
@@ -2781,6 +2797,7 @@ usage:
     Abc_Print( -2, "\t-p      : expand mapped memory, DSP, and carry primitives for verification\n" );
     Abc_Print( -2, "\t-f      : cut Liberty FFs, multi-state cells, state tables and cells missing output functions\n" );
     Abc_Print( -2, "\t-n      : toggle building an AIG without structural hashing or constant propagation [default = no]\n" );
+    Abc_Print( -2, "\t-g      : toggle bottom-up GIA reuse for repeated module definitions [default = no]\n" );
     Abc_Print( -2, "\t-v      : print operator ANDs and runtime in ordinary mode, per-bit identity/phase in analysis modes\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
     return 1;
@@ -3201,7 +3218,6 @@ typedef struct Sn_MapCellContext_t_
 
 static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, const char * pName, Mini_Aig_t * pMini )
 {
-    extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t *, Vec_Int_t **, int );
     extern void Nf_ManSetDefaultPars( Jf_Par_t * );
     extern Gia_Man_t * Nf_ManPerformMapping( Gia_Man_t *, Jf_Par_t * );
     Sn_MapCellContext_t * pCtx = (Sn_MapCellContext_t *)pContext;
@@ -3305,11 +3321,13 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Sn_MapCellContext_t Context = {0};
     sn_map_cell_profile_t Profile;
     const char * pReason = NULL;
-    int c, fVerbose = 0, Mapper = 1, fOk;
+    int c, fVerbose = 0, fConstants = 0, fReuse = 0, Mapper = 1, fOk;
     abctime Started, Begin, Prepared, Checked;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "Nvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "Ncrvh")) != EOF )
         if (c == 'v') fVerbose ^= 1;
+        else if ( c == 'c' ) fConstants ^= 1;
+        else if ( c == 'r' ) fReuse ^= 1;
         else if ( c == 'N' )
         {
             const char * pArg = globalUtilOptind < argc ? argv[globalUtilOptind++] : "";
@@ -3336,8 +3354,8 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Context.Mapper = Mapper;
     Started = Abc_Clock();
     Prepared = fVerbose ? Abc_ClockHr() : 0;
-    fOk = sn_design_map_cell_hierarchy_profile(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
-            Sn_MapCellPartition, &Context, &Stats, &pReason, fVerbose ? &Profile : NULL);
+    fOk = sn_design_map_cell_hierarchy_options(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
+            Sn_MapCellPartition, &Context, &Stats, &pReason, fVerbose ? &Profile : NULL, fConstants, fReuse, Context.pProgress);
     Checked = fVerbose ? Abc_ClockHr() : 0;
     if ( !fOk || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
     {
@@ -3358,12 +3376,22 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
                  (Prepared-Begin)*1e-9, Profile.blast*1e-9, Profile.fold*1e-9, Context.Import*1e-9,
                  Context.Map*1e-9, Context.Network*1e-9, Profile.rebuild*1e-9, Other*1e-9,
                  (End-Checked)*1e-9, (End-Begin)*1e-9 );
+        if ( fConstants || fReuse )
+            fprintf( pAbc->Out, "@map_cell profile   time within other (s): port_constants=%.6f structural_classes=%.6f\n",
+                     Profile.constants*1e-9, Profile.classes*1e-9 );
         fprintf( pAbc->Out, "@map_cell profile   %llu cleaned GIA ANDs over %u mapped definitions.\n",
-                 (unsigned long long)Context.nGiaAnds, Stats.mapped_modules );
+                 (unsigned long long)(Context.nGiaAnds + Stats.reused_ands), Stats.mapped_modules );
         if ( Stats.mapped_modules )
             fprintf( pAbc->Out, "@map_cell profile   slowest definition m%u took %.6f s including reconstruction.\n",
                      Profile.slowest_module, Profile.slowest*1e-9 );
     }
+    if ( fConstants )
+        Abc_Print(1, "@map_cell profile   hierarchy constants: %llu input bits, %llu output bits.\n",
+                  (unsigned long long)Stats.constant_inputs, (unsigned long long)Stats.constant_outputs);
+    if ( fReuse )
+        Abc_Print(1, "@map_cell profile   %u mapper calls, %u reused definitions (%llu cleaned ANDs).\n",
+                  Stats.mapped_modules - Stats.reused_modules, Stats.reused_modules,
+                  (unsigned long long)Stats.reused_ands);
     Abc_Print(1, "Cell hierarchy: %u mapped definitions, %u primitives, %u empty; %llu input ANDs, "
                 "%llu cell owners. Time = %.2f s. Mapping ANDs = %llu; constant loop bits = %llu.\n", Stats.mapped_modules, Stats.primitive_modules,
                 Stats.empty_modules, (unsigned long long)Stats.input_ands,
@@ -3371,11 +3399,13 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
                 (unsigned long long)Stats.mapping_ands, (unsigned long long)Stats.constant_loop_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_cell [-N <num>] [-vh]\n"
+    Abc_Print(-2, "usage: @map_cell [-N <num>] [-crvh]\n"
                  "  Maps each reachable module definition with nf, preserving hierarchy and state/macro cuts.\n"
                  "  Proves wiring-constant loop inputs before mapping; retains all boundary slots.\n"
                  "  Serial in-process mapping; requires @read_lib; leaves ABC workspaces unchanged.\n"
                  "  -N <num> maps with &nf2, &nf3 or &nf4 and its default settings for <num> = 2, 3 or 4 [default = 1, nf].\n"
+                 "  -c propagates proved constants across hierarchy ports [default = no].\n"
+                 "  -r reuses mapping of structurally identical partitions with ordered ports [default = no].\n"
                  "  -v prints per-definition progress, phase times and cleaned GIA ANDs.\n");
     return 1;
 }

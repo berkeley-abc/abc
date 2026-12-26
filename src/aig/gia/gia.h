@@ -1753,6 +1753,8 @@ extern Gia_Man_t *         Mf_ManPerformMappingWithStop( Gia_Man_t * pGia, Jf_Pa
                               int (*pFuncStop)(void *), void * pStopData );
 extern void *              Mf_ManGenerateCnf( Gia_Man_t * pGia, int nLutSize, int fCnfObjIds, int fAddOrCla, int fMapping, int fVerbose );
 /*=== giaMini.c ===========================================================*/
+struct Mini_Aig_t_;
+extern Gia_Man_t *         Gia_ManFromMiniAig( struct Mini_Aig_t_ * p, Vec_Int_t ** pvCopies, int fGiaSimple );
 extern Gia_Man_t *         Gia_ManReadMiniAig( char * pFileName, int fGiaSimple );
 extern void                Gia_ManWriteMiniAig( Gia_Man_t * pGia, char * pFileName );
 extern Gia_Man_t *         Gia_ManReadMiniLut( char * pFileName );

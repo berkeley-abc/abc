@@ -21,9 +21,8 @@
 #define SN_BLAST2_USE_GIA
 #include "snBlast2.h"
 #include "snStitch.h"
+#include "snWireConst.h"
 ABC_NAMESPACE_IMPL_START
-
-extern Gia_Man_t * Gia_ManFromMiniAig( Mini_Aig_t * p, Vec_Int_t ** pvCopies, int fGiaSimple );
 
 /**Function*************************************************************
 
@@ -369,12 +368,12 @@ static int Sn_GiaAppendCo( void * p, int Lit )
 
 static Gia_Man_t * Sn_GiaBlastDirect( const sn_design_t * pDesign, sn_module_id_t Top,
     sn_blast_options_t Options, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult,
-    int fContext, sn_blast2_stats_t * pReport )
+    int fContext, sn_blast2_stats_t * pReport, sn_blast_cache_t * pCache )
 {
     abctime Start = Abc_Clock();
     // @blast2 uses its own reversible hash during both passes.
     sn_blast_target_t Target = { NULL, fContext ? Sn_GiaStart : Sn_GiaStartHashed, Sn_GiaAppendCi,
-        fContext ? sn_blast2_hash_and : Sn_GiaHashAnd, Sn_GiaAppendCo };
+        fContext ? sn_blast2_hash_and : Sn_GiaHashAnd, Sn_GiaAppendCo, pCache };
     int fOk = fContext ? sn_design_blast2_hier_into(pDesign, Top, Options, &pResult->Stats, pBoundary, pReport, NULL, &Target)
                        : sn_design_blast_hier_into(pDesign, Top, Options, &pResult->Stats, pBoundary, NULL, &Target);
     Gia_Man_t * pGia = (Gia_Man_t *)Target.data, * pClean;
@@ -434,7 +433,7 @@ static Gia_Man_t * Sn_DesignToGiaImpl( const sn_design_t * pDesign, sn_module_id
     Options = *pOptions;
     // Raw operators, user-supplied lowering and observers can inspect MiniAIG nodes.
     if ( !Options.simple_aig && !Options.lower_operator && !Options.observe_object )
-        return Sn_GiaBlastDirect(pDesign, Top, Options, pBoundary, pResult ? pResult : &Result, fContext, pReport);
+        return Sn_GiaBlastDirect(pDesign, Top, Options, pBoundary, pResult ? pResult : &Result, fContext, pReport, NULL);
     if ( Options.simple_aig && !fContext && !Options.lower_operator && !Options.observe_object )
     {
         Options.lower_operator = Sn_GiaSimpleOperator;
@@ -476,6 +475,760 @@ Gia_Man_t * Sn_DesignToGia( const sn_design_t * pDesign, sn_module_id_t Top,
     const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
 {
     return Sn_DesignToGiaImpl(pDesign, Top, pOptions, pBoundary, pResult, 0, NULL);
+}
+
+// Key the extraction-local cache by module ID and proven constant PI bits.
+// Inline single-use variants into their nearest shared ancestor to avoid
+// copying the accumulated logic at every level of a chain.
+typedef struct Sn_GiaTemplate_t_
+{
+    Gia_Man_t * pGia;
+    sn_blast_boundary_t Boundary;
+    sn_blast_hier_stats_t Stats;
+    int * pPoStarts;
+    int First[SN_BLAST_BOUNDARY_GATE_NEXT + 1];
+    int Count[SN_BLAST_BOUNDARY_GATE_NEXT + 1];
+    uint32_t Reads, ReadInputs;
+} Sn_GiaTemplate_t;
+
+typedef struct Sn_GiaDef_t_
+{
+    sn_blast_plan_t Plan;
+    Sn_GiaTemplate_t * pTemplate;
+    struct Sn_GiaDef_t_ * pNext;
+    // Topological SN modules have PI object IDs 0..nPins-1.
+    uint8_t ** ppPins; // 0, 1, or 2 for an unknown bit. NULL for the generic plan.
+    sn_vec_t Sites; // Constant bindings from the already planned parents.
+    sn_module_id_t Id;
+    uint64_t Refs;
+} Sn_GiaDef_t;
+
+typedef struct Sn_GiaCache_t_
+{
+    sn_blast_cache_t Driver;
+    Sn_GiaDef_t * pDefs;
+    Vec_Int_t * vModules;
+    Vec_Ptr_t * vFinished;
+    Vec_Str_t * vKey;
+    struct Sn_GiaUse_t_ ** ppBins; // Borrowed frames in the current destination GIA only.
+    uint32_t nBins;
+    Sn_GiaResult_t * pResult;
+} Sn_GiaCache_t;
+
+typedef struct Sn_GiaUse_t_
+{
+    sn_blast_hier_frame_t Frame; // No per-SN-object arrays for this occurrence.
+    Sn_GiaTemplate_t * pTemplate;
+    struct Sn_GiaUse_t_ * pNext;
+    uint32_t RegBase, LoopBase, PrimBase, ReadBase, GateBase;
+    int * pSide, * pOuts;
+    int fReady;
+} Sn_GiaUse_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Substitutes only primary inputs of the selected template.]
+
+  Description [Primary inputs are first in a topologically ordered SN module.
+               Each still has a CI slot, even when its value is known.]
+
+***********************************************************************/
+static int Sn_GiaFixedInput( void * pData, const sn_module_t * m, sn_obj_id_t Obj, uint32_t Bit )
+{
+    Sn_GiaDef_t * d = (Sn_GiaDef_t *)pData;
+    if ( m->id != d->Id || sn_obj_type(m, Obj) != SN_PI ) return -1;
+    return d->ppPins[Obj][Bit] == 2 ? -1 : d->ppPins[Obj][Bit];
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Traces a constant through wiring and enclosing template inputs.]
+
+  Description [Stop at explicit loop cuts. Their values are independent
+               terminals in the extracted GIA, even with constant drivers.]
+
+***********************************************************************/
+static int Sn_GiaBoundBit( const Sn_GiaDef_t * d, const sn_module_t * m, sn_obj_id_t Obj, uint32_t Bit )
+{
+    for ( ;; )
+    {
+        sn_obj_type_t Type = sn_obj_type(m, Obj);
+        int Value;
+        if ( Type == SN_PI ) return d->ppPins ? d->ppPins[Obj][Bit] : 2;
+        if ( Type == SN_LOOP_OUT || Type == SN_LOOP_IN ) return 2;
+        Value = sn_wire_constant_step(m, &Obj, &Bit);
+        if ( Value != 2 ) return Value < 0 ? 2 : Value;
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collects the constant input bits of one instance.]
+
+  Description [The key stores no GIA literals from the parent. Skip whole
+               unknown words and leave a fully variable key empty.]
+
+***********************************************************************/
+static int Sn_GiaKey( Vec_Str_t * vKey, const Sn_GiaDef_t * d, const sn_module_t * m, sn_obj_id_t Inst )
+{
+    uint32_t i, k, nPins = sn_obj_fanin_count(m, Inst);
+    int n = 0;
+    Vec_StrClear( vKey );
+    for ( i = 0; i < nPins; ++i )
+    {
+        sn_obj_id_t Fan = sn_obj_fanin(m, Inst, i);
+        uint32_t Width = sn_obj_width(m, Fan);
+        if ( Width > (uint32_t)(GIA_NONE - n) ) return 0;
+        if ( d->ppPins || sn_obj_type(m, Fan) != SN_PI )
+            for ( k = 0; k < Width; ++k )
+            {
+                int Value = Sn_GiaBoundBit(d, m, Fan, k);
+                if ( Value == 2 ) continue;
+                Vec_StrFillExtra( vKey, n+(int)k, 2 );
+                Vec_StrPush( vKey, (char)Value );
+            }
+        n += (int)Width;
+    }
+    if ( !Vec_StrSize(vKey) ) return 0;
+    Vec_StrFillExtra( vKey, n, 2 );
+    return n;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Creates a plan with the selected constant inputs.]
+
+***********************************************************************/
+static Sn_GiaDef_t * Sn_GiaVariant( Sn_GiaDef_t * base, const sn_module_t * m, Vec_Str_t * vKey )
+{
+    size_t i, nPins = m->type_objects[SN_PI].size;
+    Sn_GiaDef_t * v = ABC_CALLOC( Sn_GiaDef_t, 1 );
+    if ( !v ) return NULL;
+    v->ppPins = ABC_ALLOC( uint8_t *, nPins );
+    if ( !v->ppPins || !(v->ppPins[0] = ABC_ALLOC(uint8_t, Vec_StrSize(vKey))) )
+    {
+        ABC_FREE(v->ppPins);
+        ABC_FREE(v);
+        return NULL;
+    }
+    memcpy( v->ppPins[0], Vec_StrArray(vKey), Vec_StrSize(vKey) );
+    for ( i = 1; i < nPins; ++i )
+        v->ppPins[i] = v->ppPins[i-1] + sn_obj_width(m, (sn_obj_id_t)(i-1));
+    v->Id = m->id;
+    v->pNext = base->pNext;
+    return base->pNext = v;
+}
+
+typedef struct Sn_GiaSite_t_
+{
+    Sn_GiaDef_t * pParent;
+    size_t Index;
+    uint64_t Hash;
+} Sn_GiaSite_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Groups instance sites by the fingerprint of their bindings.]
+
+***********************************************************************/
+static int Sn_GiaSiteCompare( const void * a, const void * b )
+{
+    uint64_t x = ((const Sn_GiaSite_t *)a)->Hash, y = ((const Sn_GiaSite_t *)b)->Hash;
+    return (x > y) - (x < y);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Gives the four most frequent repeated bindings priority.]
+
+  Description [All callers have been planned. Rank by frequency with a
+               deterministic tie break. Keep only a fingerprint per site
+               and check every bit before assigning a specialized plan.
+               A collision can only lose an opportunity for reuse.]
+
+***********************************************************************/
+static void Sn_GiaSelect( sn_blast_hier_t * p, Sn_GiaDef_t * base, const sn_module_t * m )
+{
+    Sn_GiaCache_t * c = (Sn_GiaCache_t *)p->cache;
+    Sn_GiaSite_t * a = sn_vec_data(Sn_GiaSite_t, &base->Sites);
+    struct { size_t Start, Count; } Best[4] = {{0, 0}};
+    size_t n = base->Sites.size, i, j, k;
+    if ( !n ) return;
+    if ( n > 1 ) qsort(a, n, sizeof(*a), Sn_GiaSiteCompare);
+    for ( i = 0; i < n; i = j )
+    {
+        for ( j = i+1; j < n && a[j].Hash == a[i].Hash; ++j ) {}
+        // A single use needs no template. With a spare plan we can still
+        // pass its constants to children of an inlined wrapper.
+        if ( j-i == 1 && !m->type_objects[SN_INST].size ) continue;
+        for ( k = 4; k && j-i > Best[k-1].Count; --k )
+            if ( k < 4 ) Best[k] = Best[k-1];
+        if ( k < 4 ) { Best[k].Start = i; Best[k].Count = j-i; }
+    }
+    for ( k = 0; k < 4 && Best[k].Count; ++k )
+    {
+        Sn_GiaDef_t * v = NULL;
+        for ( i = Best[k].Start; i < Best[k].Start + Best[k].Count; ++i )
+        {
+            Sn_GiaDef_t * d = a[i].pParent;
+            const sn_module_t * parent = sn_design_get_module_const(p->design, d->Id);
+            sn_obj_id_t Inst = sn_vec_at(sn_obj_id_t, &parent->type_objects[SN_INST], a[i].Index);
+            int Size = Sn_GiaKey(c->vKey, d, parent, Inst);
+            if ( !Size ) continue;
+            if ( !v && !(v = Sn_GiaVariant(base, m, c->vKey)) ) break;
+            if ( memcmp(v->ppPins[0], Vec_StrArray(c->vKey), Size) ) continue;
+            d->Plan.children[a[i].Index] = &v->Plan;
+            ++v->Refs;
+            --base->Refs;
+        }
+    }
+    // Inline occasional overflow bindings to retain the arithmetic rules.
+    // Bound the number of full frames and never expand a subtree this way.
+    if ( !m->type_objects[SN_INST].size && n <= 32 )
+        for ( i = 0; i < n; ++i )
+        {
+            sn_blast_plan_t ** pp = &a[i].pParent->Plan.children[a[i].Index];
+            if ( *pp != &base->Plan ) continue;
+            *pp = NULL;
+            --base->Refs;
+        }
+    sn_vec_destroy(&base->Sites);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Orders reachable definitions with children before parents.]
+
+***********************************************************************/
+static int Sn_GiaOrder( sn_blast_hier_t * p, sn_module_id_t Id )
+{
+    Sn_GiaCache_t * c = (Sn_GiaCache_t *)p->cache;
+    const sn_module_t * m = sn_design_get_module_const(p->design, Id);
+    size_t i;
+    if ( p->cache->active[Id] ) return p->cache->active[Id] == 2;
+    p->cache->active[Id] = 1;
+    for ( i = 0; i < m->type_objects[SN_INST].size; ++i )
+    {
+        sn_obj_id_t Inst = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_INST], i);
+        if ( !sn_blast_hier_is_abstract_inst(p, m, Inst) && !Sn_GiaOrder(p, sn_inst_module_id(m, Inst)) )
+            return 0;
+    }
+    p->cache->active[Id] = 2;
+    Vec_IntPush(c->vModules, (int)Id);
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Propagates constant bindings from all parents to each child.]
+
+***********************************************************************/
+static int Sn_GiaPlan( sn_blast_hier_t * p, sn_module_id_t Top, Vec_Ptr_t * vOrder )
+{
+    Sn_GiaCache_t * c = (Sn_GiaCache_t *)p->cache;
+    int Id, j;
+    if ( !Sn_GiaOrder(p, Top) ) return 0;
+    c->pDefs[Top].Refs = 1;
+    Vec_IntForEachEntryReverse( c->vModules, Id, j )
+    {
+        const sn_module_t * m = sn_design_get_module_const(p->design, Id);
+        Sn_GiaDef_t * d = c->pDefs + Id;
+        p->cache->active[Id] = 0;
+        d->Id = Id;
+        Sn_GiaSelect(p, d, m);
+        for ( ; d; d = d->pNext )
+        {
+            size_t i;
+            if ( !d->Refs ) continue;
+            if ( d->Refs > 1 ) Vec_PtrPush(vOrder, d);
+            if ( !m->type_objects[SN_INST].size ) continue;
+            d->Plan.children = ABC_CALLOC( sn_blast_plan_t *, m->type_objects[SN_INST].size );
+            if ( !d->Plan.children ) return 0;
+            for ( i = 0; i < m->type_objects[SN_INST].size; ++i )
+            {
+                sn_obj_id_t Inst = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_INST], i);
+                Sn_GiaDef_t * v = c->pDefs + sn_inst_module_id(m, Inst);
+                Sn_GiaSite_t * s;
+                int k, Size;
+                if ( sn_blast_hier_is_abstract_inst(p, m, Inst) ) continue;
+                d->Plan.children[i] = &v->Plan;
+                ++v->Refs;
+                Size = Sn_GiaKey(c->vKey, d, m, Inst);
+                if ( !Size ) continue;
+                if ( !sn_vec_try_reserve_raw(&v->Sites, sizeof(*s), v->Sites.size+1) ) return 0;
+                s = sn_vec_push(Sn_GiaSite_t, &v->Sites);
+                s->pParent = d;
+                s->Index = i;
+                s->Hash = UINT64_C(14695981039346656037);
+                for ( k = 0; k < Size; ++k )
+                    s->Hash = (s->Hash ^ (unsigned)Vec_StrEntry(c->vKey, k)) * UINT64_C(1099511628211);
+            }
+        }
+    }
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Records the consecutive terminal groups in a collapsed child.]
+
+***********************************************************************/
+static int Sn_GiaTemplateIndex( Sn_GiaTemplate_t * p, const sn_module_t * m )
+{
+    sn_blast_boundary_t * b = &p->Boundary;
+    size_t i, k;
+    int Offset = 0;
+    p->pPoStarts = ABC_ALLOC( int, m->type_objects[SN_PO].size + 1 );
+    if ( !p->pPoStarts ) return 0;
+    for ( i = 0; i < m->type_objects[SN_PO].size; ++i )
+    {
+        p->pPoStarts[i] = Offset;
+        Offset += sn_obj_width(m, sn_vec_at(sn_obj_id_t, &m->type_objects[SN_PO], i));
+    }
+    p->pPoStarts[i] = Offset;
+    for ( k = 0; k < 2; ++k )
+    {
+        sn_vec_t * v = k ? &b->cos : &b->cis;
+        for ( i = 0; i < v->size; ++i )
+        {
+            int Kind = sn_vec_at(sn_blast_boundary_bit_t, v, i).kind;
+            if ( !p->Count[Kind] ) p->First[Kind] = (int)i;
+            if ( (size_t)(p->First[Kind] + p->Count[Kind]) != i ) return 0;
+            ++p->Count[Kind];
+        }
+    }
+    // An opaque instance may have no inputs or no outputs. Its empty
+    // range still starts just after the preceding class of terminals.
+    p->First[SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT] = (int)p->Stats.primary_input_bits
+        + p->Count[SN_BLAST_BOUNDARY_MEMORY_OUTPUT];
+    p->First[SN_BLAST_BOUNDARY_PRIMITIVE_INPUT] = Offset + (int)p->Stats.register_control_bits
+        + p->Count[SN_BLAST_BOUNDARY_MEMORY_INPUT];
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Splices occurrence descriptors at the original instance position.]
+
+  Description [Every use gets fresh boundary owners and state. Marker entries
+               defer the final terminal indices until the ordinary driver
+               reaches each class of inputs or outputs.]
+
+***********************************************************************/
+static sn_blast_hier_frame_t * Sn_GiaAttach( sn_blast_hier_frame_t * pParent, sn_obj_id_t Inst, sn_blast_plan_t * pPlan )
+{
+    sn_blast_hier_t * h = pParent->hierarchy;
+    Sn_GiaCache_t * p = (Sn_GiaCache_t *)h->cache;
+    Sn_GiaDef_t * d = (Sn_GiaDef_t *)pPlan;
+    Sn_GiaTemplate_t * t = d->pTemplate;
+    Sn_GiaUse_t * u;
+    sn_blast_boundary_t * b = h->boundary;
+    size_t i, nSide, nWords;
+    if ( !t || h->hash.failed ) return NULL;
+    nSide = t->Boundary.cis.size - t->Stats.primary_input_bits;
+    nWords = nSide + t->Boundary.cos.size;
+    if ( t->Boundary.occurrences.size >= SN_INVALID_ID - b->occurrences.size ||
+         t->Boundary.primitives.size >= SN_INVALID_ID - b->primitives.size ||
+         t->Boundary.registers.size >= SN_INVALID_ID - b->registers.size ||
+         t->Boundary.loops.size >= SN_INVALID_ID - b->loops.size ||
+         nWords > (SIZE_MAX - sizeof(*u))/sizeof(int) ||
+         !(u = (Sn_GiaUse_t *)calloc(1, sizeof(*u) + sizeof(int) * nWords)) )
+    {
+        h->hash.failed = true;
+        return NULL;
+    }
+    ++p->pResult->Instances;
+    if ( !nSide ) ++p->nBins;
+    if ( --d->Refs == 0 )
+        Vec_PtrPush( p->vFinished, d );
+    u->pTemplate = t;
+    u->Frame.hierarchy = h;
+    u->Frame.parent = pParent;
+    u->Frame.parent_inst = Inst;
+    u->Frame.occurrence = h->occurrence_count;
+    u->pSide = (int *)(u + 1);
+    u->pOuts = u->pSide + nSide;
+    u->RegBase = (uint32_t)b->registers.size;
+    u->LoopBase = (uint32_t)b->loops.size;
+    u->PrimBase = (uint32_t)b->primitives.size;
+    u->ReadBase = p->Driver.reads;
+    u->GateBase = p->Driver.cells;
+    p->Driver.reads += t->Reads;
+    p->Driver.read_inputs += t->ReadInputs;
+    p->Driver.cells += t->Count[SN_BLAST_BOUNDARY_GATE_STATE] / 3;
+    for ( i = 0; i < t->Boundary.occurrences.size; ++i )
+    {
+        sn_blast_occurrence_t * e = sn_vec_push(sn_blast_occurrence_t, &b->occurrences);
+        *e = sn_vec_at(sn_blast_occurrence_t, &t->Boundary.occurrences, i);
+        e->parent_occurrence = i ? e->parent_occurrence + u->Frame.occurrence : pParent->occurrence;
+        if ( !i ) e->parent_inst = Inst;
+    }
+    h->occurrence_count = (uint32_t)b->occurrences.size;
+    for ( i = 0; i < t->Boundary.primitives.size; ++i )
+    {
+        sn_blast_primitive_t * e = sn_vec_push(sn_blast_primitive_t, &b->primitives);
+        *e = sn_vec_at(sn_blast_primitive_t, &t->Boundary.primitives, i);
+        e->occurrence += u->Frame.occurrence;
+    }
+    for ( i = 0; i < t->Boundary.registers.size; ++i )
+    {
+        sn_blast_register_t * e = sn_vec_push(sn_blast_register_t, &b->registers);
+        *e = sn_vec_at(sn_blast_register_t, &t->Boundary.registers, i);
+        e->occurrence += u->Frame.occurrence;
+    }
+    for ( i = 0; i < t->Boundary.loops.size; ++i )
+    {
+        sn_blast_loop_t * e = sn_vec_push(sn_blast_loop_t, &b->loops);
+        *e = sn_vec_at(sn_blast_loop_t, &t->Boundary.loops, i);
+        e->occurrence += u->Frame.occurrence;
+    }
+    if ( t->Boundary.primitives.size )
+        sn_blast_hier_add_object(&h->abstract_insts, &u->Frame, SN_INVALID_ID);
+    if ( t->Boundary.registers.size )
+        sn_blast_hier_add_object(&h->registers, &u->Frame, SN_INVALID_ID);
+    if ( t->Boundary.loops.size )
+        sn_blast_hier_add_object(&h->loops, &u->Frame, SN_INVALID_ID);
+    if ( t->Reads )
+        sn_blast_hier_add_object(&h->memory_reads, &u->Frame, SN_INVALID_ID);
+    if ( (uint32_t)t->Count[SN_BLAST_BOUNDARY_MEMORY_INPUT] > t->ReadInputs )
+        sn_blast_hier_add_object(&h->memory_writes, &u->Frame, SN_INVALID_ID)->port_order = 1;
+    if ( t->Count[SN_BLAST_BOUNDARY_GATE_STATE] )
+        sn_blast_hier_add_object(&h->sequential_gates, &u->Frame, SN_INVALID_ID);
+    h->stats.flop_bits += t->Stats.flop_bits;
+    h->stats.register_control_bits += t->Stats.register_control_bits;
+    h->stats.memory_count += t->Stats.memory_count;
+    h->stats.multiplier_count += t->Stats.multiplier_count;
+    h->stats.abstraction_input_bits += t->Stats.abstraction_input_bits;
+    h->stats.abstraction_output_bits += t->Stats.abstraction_output_bits;
+    return &u->Frame;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Binds the side terminals of a cached occurrence in native order.]
+
+***********************************************************************/
+static void Sn_GiaTerminals( sn_blast_hier_object_t Entry, sn_blast_boundary_kind_t Kind )
+{
+    sn_blast_hier_frame_t * f = Entry.frame;
+    Sn_GiaUse_t * u = (Sn_GiaUse_t *)f;
+    Sn_GiaTemplate_t * t = u->pTemplate;
+    sn_blast_hier_t * h = f->hierarchy;
+    sn_blast_boundary_t * b = h->boundary;
+    int fCi = Kind == SN_BLAST_BOUNDARY_MEMORY_OUTPUT || Kind == SN_BLAST_BOUNDARY_GATE_STATE ||
+              Kind == SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT ||
+              Kind == SN_BLAST_BOUNDARY_LOOP_OUTPUT || Kind == SN_BLAST_BOUNDARY_REG_OUTPUT;
+    sn_vec_t * v = fCi ? &b->cis : &b->cos;
+    sn_vec_t * w = fCi ? &t->Boundary.cis : &t->Boundary.cos;
+    uint32_t Owner, Shift = (uint32_t)v->size - t->First[Kind];
+    size_t i, k, First = t->First[Kind], Count = t->Count[Kind];
+    if ( Kind == SN_BLAST_BOUNDARY_MEMORY_INPUT || Kind == SN_BLAST_BOUNDARY_MEMORY_OUTPUT )
+    {
+        // All memory reads precede all writes, even across sibling subtrees.
+        Owner = 0;
+        if ( !fCi && Entry.port_order )
+            First += t->ReadInputs, Count -= t->ReadInputs;
+        else if ( !fCi )
+            Count = t->ReadInputs;
+    }
+    else if ( Kind == SN_BLAST_BOUNDARY_GATE_STATE || Kind == SN_BLAST_BOUNDARY_GATE_NEXT )
+        Owner = u->GateBase;
+    else if ( Kind == SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT || Kind == SN_BLAST_BOUNDARY_PRIMITIVE_INPUT )
+    {
+        Owner = u->PrimBase;
+        for ( i = 0; i < t->Boundary.primitives.size; ++i )
+        {
+            sn_blast_primitive_t * e = &sn_vec_at(sn_blast_primitive_t, &b->primitives, Owner+i);
+            if ( fCi ) e->ci_begin += Shift;
+            else e->co_begin += Shift;
+        }
+    }
+    else if ( Kind == SN_BLAST_BOUNDARY_LOOP_OUTPUT || Kind == SN_BLAST_BOUNDARY_LOOP_INPUT )
+    {
+        Owner = u->LoopBase;
+        if ( !fCi )
+            for ( i = 0; i < t->Boundary.loops.size; ++i )
+                sn_vec_at(sn_blast_loop_t, &b->loops, Owner+i).co_begin += Shift;
+    }
+    else
+    {
+        Owner = u->RegBase;
+        for ( i = 0; i < t->Boundary.registers.size; ++i )
+        {
+            sn_blast_register_t * e = &sn_vec_at(sn_blast_register_t, &b->registers, Owner+i);
+            if ( fCi ) e->ci_begin += Shift;
+            else if ( Kind == SN_BLAST_BOUNDARY_REG_INPUT ) e->co_begin += Shift;
+            else
+                for ( k = 0; k < SN_REG_FANIN_COUNT; ++k )
+                    if ( e->control_co_begin[k] != SN_INVALID_ID ) e->control_co_begin[k] += Shift;
+        }
+    }
+    for ( i = 0; i < Count; ++i )
+    {
+        size_t j = First + i;
+        sn_blast_boundary_bit_t * e = sn_vec_push(sn_blast_boundary_bit_t, v);
+        *e = sn_vec_at(sn_blast_boundary_bit_t, w, j);
+        e->signal.occurrence += f->occurrence;
+        e->owner += Owner;
+        if ( Kind == SN_BLAST_BOUNDARY_MEMORY_OUTPUT ) e->port += u->ReadBase;
+        if ( fCi )
+            u->pSide[j - t->Stats.primary_input_bits] = sn_blast_hier_ci(h);
+        else
+            sn_blast_hier_co(h, u->pOuts[j]);
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Finds an earlier use with the same template and ordered inputs.]
+
+  Description [All frames are attached before evaluation. The parent fanin
+               words and each use's output array stay valid until this GIA
+               is finished, so the table needs no copies of either vector.
+               Fresh side CIs always distinguish state, cuts and boxes.]
+
+***********************************************************************/
+static Sn_GiaUse_t * Sn_GiaMatch( Sn_GiaCache_t * p, Sn_GiaUse_t * u )
+{
+    sn_blast_ctx_t * c = &u->Frame.parent->blast;
+    sn_obj_id_t Inst = u->Frame.parent_inst;
+    uint32_t i, k, n = sn_obj_fanin_count(c->module, Inst);
+    unsigned Key = sn_inst_module_id(c->module, Inst);
+    Sn_GiaUse_t * v;
+    if ( p->nBins < 2 || u->pTemplate->Boundary.cis.size != u->pTemplate->Stats.primary_input_bits )
+        return NULL;
+    if ( !p->ppBins && !(p->ppBins = ABC_CALLOC(Sn_GiaUse_t *, p->nBins)) )
+    {
+        p->nBins = 0;
+        return NULL;
+    }
+    for ( i = 0; i < n; ++i )
+    {
+        sn_obj_id_t Fan = sn_obj_fanin(c->module, Inst, i);
+        for ( k = 0; k < sn_obj_width(c->module, Fan); ++k )
+            Key = (Key ^ (unsigned)c->bits[Fan][k]) * 16777619u;
+    }
+    Key = (Key ^ (Key >> 16)) % p->nBins;
+    for ( v = p->ppBins[Key]; v; v = v->pNext )
+    {
+        sn_blast_ctx_t * b = &v->Frame.parent->blast;
+        if ( v->pTemplate != u->pTemplate ) continue;
+        for ( i = 0; i < n; ++i )
+        {
+            sn_obj_id_t Fan = sn_obj_fanin(c->module, Inst, i);
+            sn_obj_id_t Other = sn_obj_fanin(b->module, v->Frame.parent_inst, i);
+            if ( memcmp(c->bits[Fan], b->bits[Other], sizeof(int) * sn_obj_width(c->module, Fan)) ) break;
+        }
+        if ( i == n ) return v;
+    }
+    u->pNext = p->ppBins[Key];
+    p->ppBins[Key] = u;
+    return NULL;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Replays a child once per distinct binding in the destination GIA.]
+
+  Description [Evaluate all fanins before touching the template's Value fields.
+               Another instance of the same definition may be upstream. Only
+               reuse saved literals with equal bindings in the very same GIA.]
+
+***********************************************************************/
+static void Sn_GiaExpand( sn_blast_hier_frame_t * f )
+{
+    Sn_GiaUse_t * u = (Sn_GiaUse_t *)f;
+    Sn_GiaTemplate_t * t = u->pTemplate;
+    Sn_GiaCache_t * p = (Sn_GiaCache_t *)f->hierarchy->cache;
+    sn_blast_ctx_t * c = &f->parent->blast;
+    Gia_Man_t * g = t->pGia;
+    Gia_Obj_t * o;
+    uint32_t i, k, n = sn_obj_fanin_count(c->module, f->parent_inst);
+    Sn_GiaUse_t * v;
+    int j, Index = 0;
+    sn_obj_type_t Prev = SN_NONE;
+    if ( u->fReady || *c->failed ) return;
+    if ( c->options.profile ) Prev = c->options.profile(c, SN_INST, true);
+    for ( i = 0; i < n; ++i )
+        sn_blast_eval(c, sn_obj_fanin(c->module, f->parent_inst, i));
+    if ( *c->failed ) goto done;
+    v = Sn_GiaMatch(p, u);
+    if ( v )
+    {
+        ++p->pResult->Matches;
+        u->pOuts = v->pOuts;
+        u->fReady = 1;
+        goto done;
+    }
+    ++p->pResult->Replays;
+    for ( i = 0; i < n; ++i )
+    {
+        sn_obj_id_t Fan = sn_obj_fanin(c->module, f->parent_inst, i);
+        for ( k = 0; k < sn_obj_width(c->module, Fan); ++k )
+            Gia_ManCi(g, Index++)->Value = c->bits[Fan][k];
+    }
+    assert( Index == (int)t->Stats.primary_input_bits );
+    for ( j = Index; j < Gia_ManCiNum(g); ++j )
+        Gia_ManCi(g, j)->Value = u->pSide[j-Index];
+    Gia_ManConst0(g)->Value = 0;
+    Gia_ManForEachAnd( g, o, j )
+    {
+        Gia_Man_t * pDest = (Gia_Man_t *)c->hash->target->data;
+        if ( Gia_ManObjNum(pDest) >= GIA_NONE )
+        {
+            *c->failed = true;
+            goto done;
+        }
+        o->Value = Gia_ManHashAnd(pDest, Gia_ObjFanin0Copy(o), Gia_ObjFanin1Copy(o));
+    }
+    Gia_ManForEachCo( g, o, j )
+        u->pOuts[j] = Gia_ObjFanin0Copy(o);
+    u->fReady = 1;
+done:
+    if ( c->options.profile ) c->options.profile(c, Prev, false);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Returns the requested word of a cached multi-output instance.]
+
+***********************************************************************/
+static int * Sn_GiaOutput( sn_blast_hier_frame_t * f, uint32_t Port )
+{
+    Sn_GiaUse_t * u = (Sn_GiaUse_t *)f;
+    int * pStarts = u->pTemplate->pPoStarts;
+    int Width = pStarts[Port+1] - pStarts[Port];
+    int * pBits = sn_blast_alloc_bits(Width);
+    Sn_GiaExpand(f);
+    sn_blast_copy(pBits, u->pOuts + pStarts[Port], Width);
+    return pBits;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Drops a template after its last parent has consumed it.]
+
+***********************************************************************/
+static void Sn_GiaTemplateFree( Sn_GiaDef_t * d )
+{
+    Sn_GiaTemplate_t * t = d->pTemplate;
+    if ( !t ) return;
+    sn_blast_boundary_destroy(&t->Boundary);
+    Gia_ManStopP(&t->pGia);
+    ABC_FREE(t->pPoStarts);
+    ABC_FREE(d->pTemplate);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Collapses a selected hierarchy from shared children to root.]
+
+***********************************************************************/
+Gia_Man_t * Sn_DesignToGiaCached( const sn_design_t * pDesign, sn_module_id_t Top,
+    const sn_blast_options_t * pOptions, sn_blast_boundary_t * pBoundary, Sn_GiaResult_t * pResult )
+{
+    Sn_GiaResult_t Result = {{0}};
+    Sn_GiaCache_t Cache;
+    sn_blast_hier_t Plan;
+    sn_blast_options_t Options;
+    Vec_Ptr_t * vOrder;
+    Sn_GiaDef_t * d;
+    Gia_Man_t * pGia = NULL;
+    abctime Start = Abc_Clock();
+    size_t n;
+    int i, Id;
+    if ( !pResult ) pResult = &Result;
+    memset(pResult, 0, sizeof(*pResult));
+    // Keep latch modules opaque. Flattening can split register terminals
+    // around loop cuts, violating the contiguous ranges in Sn_GiaTemplateIndex.
+    if ( !pDesign || Top >= pDesign->modules.size || !pBoundary || !pOptions ||
+         pBoundary->occurrences.size || pBoundary->cis.size || pBoundary->cos.size ||
+         pOptions->simple_aig || pOptions->lower_operator || pOptions->observe_object ||
+         pOptions->cut_instance || pOptions->raw_state || pOptions->abstract_instances ||
+         pOptions->verification_modules || pOptions->flatten_latch_modules ||
+         pOptions->port_constant || pOptions->abstract_mul_operators )
+        return NULL;
+    memset(&Cache, 0, sizeof(Cache));
+    Cache.Driver.attach = Sn_GiaAttach;
+    Cache.Driver.output = Sn_GiaOutput;
+    Cache.Driver.expand = Sn_GiaExpand;
+    Cache.Driver.terminals = Sn_GiaTerminals;
+    Cache.pResult = pResult;
+    if ( !sn_blast_hier_preflight(pDesign, Top, *pOptions, &Cache.Driver.sampled_cells) )
+        return NULL;
+    memset(&Plan, 0, sizeof(Plan));
+    Plan.design = pDesign;
+    Plan.options = *pOptions;
+    Plan.cache = &Cache.Driver;
+    n = pDesign->modules.size;
+    Cache.Driver.active = ABC_CALLOC( uint8_t, n );
+    Cache.Driver.shifts = ABC_CALLOC( sn_shift_use_t *, n );
+    Cache.pDefs = ABC_CALLOC( Sn_GiaDef_t, n );
+    Cache.vModules = Vec_IntAlloc( 32 );
+    Cache.vFinished = Vec_PtrAlloc( 16 );
+    Cache.vKey = Vec_StrAlloc( 64 );
+    vOrder = Vec_PtrAlloc( 32 );
+    if ( !Cache.Driver.active || !Cache.Driver.shifts || !Cache.pDefs ) goto cleanup;
+    if ( !Sn_GiaPlan(&Plan, Top, vOrder) ) goto cleanup;
+    pResult->Definitions = Vec_IntSize(Cache.vModules);
+    Options = *pOptions;
+    Options.profile = NULL;
+    Options.profile_context = NULL;
+    Vec_PtrForEachEntryReverse( Sn_GiaDef_t *, vOrder, d, i )
+    {
+        Sn_GiaTemplate_t * t;
+        Sn_GiaResult_t Local = {{0}};
+        assert( d->Refs >= 2 );
+        Cache.Driver.root = &d->Plan;
+        Options.port_constant = d->ppPins ? Sn_GiaFixedInput : NULL;
+        Options.port_context = d;
+        t = d->pTemplate = ABC_CALLOC( Sn_GiaTemplate_t, 1 );
+        if ( !t ) goto cleanup;
+        sn_blast_boundary_init(&t->Boundary);
+        t->pGia = Sn_GiaBlastDirect(pDesign, d->Id, Options, &t->Boundary, &Local, 0, NULL, &Cache.Driver);
+        ABC_FREE(Cache.ppBins);
+        Cache.nBins = 0;
+        while ( Vec_PtrSize(Cache.vFinished) )
+            Sn_GiaTemplateFree((Sn_GiaDef_t *)Vec_PtrPop(Cache.vFinished));
+        t->Stats = Local.Stats;
+        t->Reads = Cache.Driver.reads;
+        t->ReadInputs = (uint32_t)Cache.Driver.read_inputs;
+        if ( !t->pGia || !Sn_GiaTemplateIndex(t, sn_design_get_module_const(pDesign, d->Id)) ) goto cleanup;
+        ++pResult->Templates;
+        if ( d->ppPins ) ++pResult->Specializations;
+    }
+    Cache.Driver.root = &Cache.pDefs[Top].Plan;
+    pGia = Sn_GiaBlastDirect(pDesign, Top, *pOptions, pBoundary, pResult, 0, NULL, &Cache.Driver);
+cleanup:
+    ABC_FREE(Cache.ppBins);
+    Vec_IntForEachEntry( Cache.vModules, Id, i )
+    {
+        Sn_GiaDef_t * pNext;
+        for ( d = Cache.pDefs + Id; d; d = pNext )
+        {
+            pNext = d->pNext;
+            Sn_GiaTemplateFree(d);
+            sn_vec_destroy(&d->Sites);
+            ABC_FREE(d->Plan.children);
+            if ( d->ppPins )
+            {
+                ABC_FREE(d->ppPins[0]);
+                ABC_FREE(d->ppPins);
+                ABC_FREE(d);
+            }
+        }
+        if ( Cache.Driver.shifts[Id] )
+            sn_shift_uses_free(Cache.Driver.shifts[Id], sn_design_get_module_const(pDesign, Id)->obj_types.size);
+    }
+    Vec_PtrFree(vOrder);
+    Vec_IntFree(Cache.vModules);
+    Vec_PtrFree(Cache.vFinished);
+    Vec_StrFree(Cache.vKey);
+    ABC_FREE(Cache.pDefs);
+    ABC_FREE(Cache.Driver.active);
+    ABC_FREE(Cache.Driver.shifts);
+    pResult->BlastTime = Abc_Clock() - Start - pResult->ImportTime;
+    return pGia;
 }
 
 /**Function*************************************************************
