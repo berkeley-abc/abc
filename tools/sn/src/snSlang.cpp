@@ -5827,7 +5827,7 @@ struct ModuleImporter
 
         /**Function*************************************************************
 
-          Synopsis    [Checks that no read can see unwritten state in a split-clock bank.]
+          Synopsis    [Checks whether a split-clock bank can use per-word registers.]
 
         ***********************************************************************/
         bool split_sparse(const ValueSymbol* symbol, const Type& element) const
@@ -5838,12 +5838,25 @@ struct ModuleImporter
             const auto& access = it->second;
             if (access.unsupported || !access.split_clocks || access.reads.empty())
                 return false;
+            bool incomplete = false;
             for (const auto& [index, word] : access.members)
-                if (word.bits != width(element) || whole_writers.contains(SelectedValue{symbol, index}))
+            {
+                if (whole_writers.contains(SelectedValue{symbol, index}))
                     return false;
+                if (word.bits != width(element))
+                    incomplete = true;
+            }
             for (int64_t index : access.reads)
                 if (!access.members.contains(index) && !whole_writers.contains(SelectedValue{symbol, index}))
+                    incomplete = true;
+            if (incomplete)
+            {
+                if (!importer.approximate)
                     return false;
+                std::fprintf(stderr, "sn-slang: warning: approximating split-clock memory '%.*s' as registers; "
+                                     "unwritten bits may read as zero\n",
+                             int(symbol->name.size()), symbol->name.data());
+            }
             return true;
         }
 
@@ -6291,12 +6304,12 @@ struct ModuleImporter
             const Type* element_type = array_type.getArrayElementType();
             ConstantRange range = array_type.getFixedRange();
             // Give fixed banks independent register drivers for their fields.
-            // Preserve unwritten state unless no read can observe it.
+            // Only -c -x may approximate observable unwritten state.
             auto fixed = eligibility.fixed_words.find(symbol);
             if (element_type && !element_type->isUnpackedArray() && !memory_hints.contains(symbol) &&
-                fixed != eligibility.fixed_words.end() &&
-                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type)) &&
-                !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
+                fixed != eligibility.fixed_words.end() && !eligibility.keep_memory.contains(symbol) &&
+                !eligibility.initial.symbols.contains(symbol) &&
+                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type)))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
             if (!element_type || !bits || range.fullWidth() > UINT32_MAX)
