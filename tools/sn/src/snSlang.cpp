@@ -13325,6 +13325,58 @@ static std::string_view blackbox_reason(const Compilation& compilation, const In
     return {};
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Checks the header types discarded by AllowMergingAnsiPorts.]
+
+***********************************************************************/
+static bool check_merged_ansi_ports(const InstanceBodySymbol& body)
+{
+    auto& compilation = body.getCompilation();
+    const syntax::DataTypeSyntax* previous = nullptr;
+    for (const Symbol* symbol : body.getPortList())
+    {
+        const auto* inherited = previous;
+        previous = nullptr;
+        const auto* port = symbol->as_if<PortSymbol>();
+        if (!port || !port->isAnsiPort)
+            continue;
+        const auto* declarator = port->getSyntax() ? port->getSyntax()->as_if<syntax::DeclaratorSyntax>() : nullptr;
+        if (!declarator || !declarator->parent || declarator->parent->kind != syntax::SyntaxKind::ImplicitAnsiPort)
+            continue;
+        const auto& header = *declarator->parent->as<syntax::ImplicitAnsiPortSyntax>().header;
+        if (header.kind == syntax::SyntaxKind::VariablePortHeader)
+        {
+            const auto& variable = header.as<syntax::VariablePortHeaderSyntax>();
+            previous = variable.dataType;
+            // In "output logic [3:0] a, b", b inherits the type, not a's unpacked dimensions.
+            const auto* implicit = previous->as_if<syntax::ImplicitTypeSyntax>();
+            if (!variable.direction && !variable.varKeyword && implicit && !implicit->signing &&
+                implicit->dimensions.empty())
+                previous = inherited;
+        }
+        else if (header.kind == syntax::SyntaxKind::NetPortHeader)
+            previous = header.as<syntax::NetPortHeaderSyntax>().dataType;
+        if (!port->internalSymbol || port->internalSymbol->getSyntax() == declarator)
+            continue;
+        const auto* value = port->internalSymbol->as_if<ValueSymbol>();
+        if (previous && value)
+        {
+            // A later typedef or import in the body must not change the header type.
+            ASTContext context(body, port->getParentScope() == &body ? LookupLocation::after(*port) : LookupLocation::max);
+            const Type& element = Type::fromSyntax(compilation, *previous, context, nullptr);
+            const Type& declared = Type::fromSyntax(compilation, element, declarator->dimensions, context);
+            if (!element.isError() && !declared.isError() && declared.isMatching(value->getType()))
+                continue;
+        }
+        std::fprintf(stderr, "sn-slang: error: port '%.*s' is redeclared in the body of '%.*s' with a different type\n",
+                     int(port->name.size()), port->name.data(), int(body.getDefinition().name.size()),
+                     body.getDefinition().name.data());
+        return false;
+    }
+    return true;
+}
+
 static bool discover_body(const Compilation& compilation, const InstanceBodySymbol& candidate,
                           std::vector<const InstanceBodySymbol*>& postorder,
                           std::unordered_set<const InstanceBodySymbol*>& active,
@@ -13679,6 +13731,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 #else
         std::fprintf(stderr, "sn-slang: warning: -c has limited support without the current SN Slang patch\n");
 #endif
+        // Legacy RTL often redeclares an ANSI port as a body variable ("output logic x; ... logic x;").
+        driver.options.compilationFlags.at(CompilationFlags::AllowMergingAnsiPorts) = true;
     }
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
@@ -13805,6 +13859,8 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
 
     for (const InstanceBodySymbol* body : bodies)
     {
+        if (legacy && !check_merged_ansi_ports(*body))
+            return nullptr;
         std::string_view name = body->getDefinition().name;
         // Report once per reachable model, even with multiple specializations.
         if (!supplied_models.empty() && supplied_models.erase(name) && !named_blackboxes.contains(std::string(name)))
