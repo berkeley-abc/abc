@@ -332,10 +332,10 @@ nextrun:
             if ( fGetCex )
             {
                 int VarNum, iBit = 0;
-                Abc_Cex_t * pCex = Abc_CexAlloc( Aig_ManRegNum(p)-1, Saig_ManPiNum(p), 1 );
+                Abc_Cex_t * pCex = Abc_CexAlloc( Aig_ManRegNum(p), Saig_ManPiNum(p), 1 );
                 pCex->iFrame = 0;
                 pCex->iPo = 0;
-                Vec_IntForEachEntryStart( vTopVarIds, VarNum, i, 1 )
+                Vec_IntForEachEntry( vTopVarIds, VarNum, i )
                 {
                     if ( VarNum >= 0 && sat_solver_var_value( pSat, VarNum ) )
                         Abc_InfoSetBit( pCex->pData, iBit );
