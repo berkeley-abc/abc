@@ -5828,12 +5828,17 @@ struct ModuleImporter
           Synopsis    [Checks that no read can see unwritten state in a split-clock bank.]
 
         ***********************************************************************/
-        bool split_sparse(const ValueSymbol* symbol, const Type& element) const
+        bool split_sparse(const ValueSymbol* symbol, const Type& element, bool legacy = false) const
         {
             auto it = sparse.find(symbol);
             if (it == sparse.end() || importer.preserve_state)
                 return false;
             const auto& access = it->second;
+            if (legacy && access.split_clocks)
+            {
+                importer.warn_legacy_split_memory(*symbol);
+                return true;
+            }
             if (access.unsupported || !access.split_clocks || access.reads.empty())
                 return false;
             for (const auto& [index, word] : access.members)
@@ -6271,6 +6276,14 @@ struct ModuleImporter
         return count;
     }
 
+    void warn_legacy_split_memory(const ValueSymbol& symbol) const
+    {
+        std::fprintf(stderr,
+                     "sn-slang: warning: legacy mode imports split-clock memory '%.*s' as registers even if unwritten "
+                     "or partially written words are observable\n",
+                     int(symbol.name.size()), symbol.name.data());
+    }
+
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -6293,7 +6306,7 @@ struct ModuleImporter
             auto fixed = eligibility.fixed_words.find(symbol);
             if (element_type && !element_type->isUnpackedArray() && !memory_hints.contains(symbol) &&
                 fixed != eligibility.fixed_words.end() &&
-                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type)) &&
+                (fixed->second.size() == range.width() || eligibility.split_sparse(symbol, *element_type, legacy)) &&
                 !eligibility.keep_memory.contains(symbol) && !eligibility.initial.symbols.contains(symbol))
                 continue;
             uint32_t bits = element_type ? width(*element_type) : 0;
