@@ -2530,6 +2530,26 @@ struct ModuleImporter
                 if (lowering_structured.contains(assignment) && driver_offset != offset &&
                     bits == lvalue->width && shifted_slice_driver(*assignment, symbol, offset, bits))
                     continue;
+                if (approximate && lowering_structured.contains(assignment))
+                {
+                    // -x approximation: bits the in-flight assignment drives are read through a temporary
+                    // LOOP that is closed with the final word, even when the bits read and driven are disjoint.
+                    if (!continuous_loops.contains(&symbol))
+                    {
+                        uint32_t symbol_bits = width(symbol.getType());
+                        if (!symbol_bits)
+                            return false;
+                        std::string name(symbol.name);
+                        sn_obj_pair_t pair = sn_module_add_loop_pair(module, symbol_bits, symbol.getType().isSigned(),
+                                                                      name.c_str(), nullptr);
+                        continuous_loops.emplace(&symbol, pair);
+                        values.emplace(&symbol, pair.out);
+                        std::fprintf(stderr, "sn-slang: warning: approximating a self-referencing structured assignment "
+                                             "of '%.*s' with a combinational loop\n",
+                                     int(symbol.name.size()), symbol.name.data());
+                    }
+                    continue;
+                }
                 if (!lower_structured_assignment(*assignment))
                     return false;
             }
