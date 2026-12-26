@@ -968,6 +968,9 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> partial_value_drivers;
     std::unordered_map<SelectedValue, std::vector<PartialDriver>, SelectedValueHash> partial_selected_drivers;
     std::unordered_set<const AssignmentExpression*> lowering_structured;
+    // The field of a static aggregate that a member select is reading while its whole parent is lowered.
+    struct FieldRead { const ValueSymbol* root; uint32_t offset; uint32_t bits; };
+    std::optional<FieldRead> active_field_read;
     std::unordered_set<const AssignmentExpression*> lowered_structured;
     std::vector<std::pair<const ValueSymbol*, const Expression*>> variable_initializers;
     std::unordered_set<const ValueSymbol*> collected_declaration_initializers;
@@ -2588,12 +2591,23 @@ struct ModuleImporter
                     continue;
                 bool lane_shifted = false;
                 int64_t lane_shift = 0;
-                if (approximate && lowering_structured.contains(assignment) && bits == lvalue->width &&
-                    lane_shifted_reads(assignment->right(), symbol, driver_offset, lvalue->width, lane_shifted,
-                                       lane_shift) && lane_shifted)
+                // The parent of a field being read is lowered whole, but only the field is used, so it must not
+                // depend on bits that the in-flight assignment drives.
+                bool disjoint_field_read =
+                    active_field_read && active_field_read->root == &symbol &&
+                    active_field_read->offset >= offset &&
+                    uint64_t(active_field_read->offset) + active_field_read->bits <= uint64_t(offset) + bits &&
+                    (uint64_t(active_field_read->offset) + active_field_read->bits <= driver_offset ||
+                     uint64_t(driver_offset) + lvalue->width <= active_field_read->offset);
+                if (approximate && lowering_structured.contains(assignment) &&
+                    (disjoint_field_read ||
+                     (bits == lvalue->width &&
+                      lane_shifted_reads(assignment->right(), symbol, driver_offset, lvalue->width, lane_shifted,
+                                         lane_shift) && lane_shifted)))
                 {
-                    // -x approximation: the in-flight assignment reads its own bits lane by lane with a common
-                    // shift (acyclic per bit); read them through a temporary LOOP closed with the final word.
+                    // -x approximation: read the in-flight bits through a temporary LOOP closed with the final word.
+                    // Either the field read does not use them, or the assignment reads its own bits lane by lane
+                    // with a common shift (acyclic per bit).
                     if (!continuous_loops.contains(&symbol))
                     {
                         uint32_t symbol_bits = width(symbol.getType());
@@ -4497,7 +4511,11 @@ struct ModuleImporter
                 if (partial != SN_INVALID_ID)
                     return partial;
             }
+            std::optional<FieldRead> saved_field_read = active_field_read;
+            if (lvalue && root && bits)
+                active_field_read = FieldRead{root, root_offset, bits};
             sn_obj_id_t value = lower_expression(member->value());
+            active_field_read = saved_field_read;
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
                 offset + bits > sn_obj_width(module, value) || offset + bits > uint64_t(INT32_MAX) + 1)
                 return SN_INVALID_ID;
