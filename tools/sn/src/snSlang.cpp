@@ -929,6 +929,15 @@ struct ModuleImporter
         sn_obj_id_t object;
     };
 
+    struct InternalInout
+    {
+        size_t instance;
+        uint32_t slot;
+        const Type* type;
+        std::string_view port;
+        bool read; // the child reads the pin
+    };
+
     struct SequentialBlock
     {
         const ProceduralBlockSymbol* procedural;
@@ -958,6 +967,7 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<const Expression*>> additional_value_assignments;
     std::unordered_map<const ValueSymbol*, std::vector<sn_obj_id_t>> additional_value_drivers;
     std::unordered_set<const ValueSymbol*> inout_symbols;
+    std::unordered_set<sn_obj_id_t> internal_inout_drivers;
     std::unordered_map<const ValueSymbol*, const Expression*> inout_assignments;
     std::unordered_map<const ValueSymbol*, sn_obj_id_t> inout_drivers;
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> inout_parts;
@@ -1010,6 +1020,7 @@ struct ModuleImporter
     std::unordered_map<const InstanceSymbol*, sn_obj_id_t> xmr_instances;
     std::unordered_map<const HierarchicalValueExpression*, sn_obj_id_t> xmr_placeholders;
     std::vector<PendingInstance> pending_insts;
+    std::vector<InternalInout> internal_inouts;
     bool preserve_state = false;
     std::unordered_set<std::string> warned_unknown_modules;
     const ProceduralValues* active_procedural_values = nullptr;
@@ -1573,7 +1584,8 @@ struct ModuleImporter
         };
         if (legacy && first_z_it == constant_z_masks.end() && second_z_it == constant_z_masks.end() &&
             ((is_macro_output(first) && is_macro_output(second)) ||
-             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first))))
+             (is_pad_input(first) && is_macro_output(second)) || (is_pad_input(second) && is_macro_output(first)) ||
+             (approximate && internal_inout_drivers.contains(first) && internal_inout_drivers.contains(second))))
         {
             // Analog or pad-like nets joined by opaque macros cannot be resolved logically.
             std::fprintf(stderr, "sn-slang: warning: approximating shared pad net '%.*s' with its first driver\n",
@@ -12318,6 +12330,7 @@ struct ModuleImporter
             const Expression* expression;
             uint32_t index;
             uint32_t inout_slot;
+            std::string_view port;
         };
         std::vector<InstanceOutput> outputs;
         struct InterfaceOutput
@@ -12367,7 +12380,8 @@ struct ModuleImporter
                 if (expression)
                     outputs.push_back({expression, cell == SN_LIB_NONE ? output_index :
                                        cell_pin_index(cell, *port, output_index),
-                                       port->direction == ArgumentDirection::InOut ? input_count - 1 : SN_INVALID_ID});
+                                       port->direction == ArgumentDirection::InOut ? input_count - 1 : SN_INVALID_ID,
+                                       port->name});
                 else if (port->direction == ArgumentDirection::InOut && cell == SN_LIB_NONE &&
                          output_index < child_output_count)
                 {
@@ -12476,7 +12490,7 @@ struct ModuleImporter
                     sn_module_add_attribute_record(module, object, "sn_state_name", logical_name.c_str());
                 }
             }
-        for (auto [expression, index, inout_slot] : outputs)
+        for (auto [expression, index, inout_slot, port_name] : outputs)
         {
             if (index >= child_output_count)
             {
@@ -12504,8 +12518,15 @@ struct ModuleImporter
             sn_obj_id_t value = sn_owner_output(module, object, index);
             uint32_t target_width = width(*expression->type);
             const ValueSymbol* root = AssignedSymbols::root_symbol(expression);
+            bool internal_net = false;
             if (inout_slot != SN_INVALID_ID && !inout_symbols.contains(root))
             {
+                // Only actual inout pins qualify. An implicit wire has the same resolution as tri.
+                const auto* net = root ? root->as_if<NetSymbol>() : nullptr;
+                internal_net = approximate && net &&
+                               (net->netType.netKind == NetType::Tri || net->netType.netKind == NetType::Wire) &&
+                               !net->getFirstPortBackref() && expression->as_if<NamedValueExpression>() &&
+                               target_width == sn_obj_width(module, value);
                 // Preserve ordinary lvalue binding for output-only RTL and
                 // opaque macros. Never lose a pad hidden in a concatenation.
                 const sn_module_t* child = sn_design_get_module_const(module->design, module_it->second);
@@ -12515,7 +12536,17 @@ struct ModuleImporter
                         if (auto value = symbol.as_if<ValueSymbol>(); value && inout_symbols.contains(value))
                             touches_inout = true;
                     });
-                if (!touches_inout && sn_module_output_only_inout(child, inout_slot))
+                if (internal_net && !sn_module_is_blackbox(child))
+                {
+                    // Resolve even a sole reader. Output-only pins also need the feedback check.
+                    bool read = !sn_module_output_only_inout(child, inout_slot);
+                    internal_inouts.push_back({pending_insts.size(), inout_slot, expression->type, port_name, read});
+                    if (read)
+                        std::fprintf(stderr, "sn-slang: warning: approximating inout pin of '%s' on internal net '%.*s'\n",
+                                     name.c_str(), int(net->name.size()), net->name.data());
+                    inout_slot = SN_INVALID_ID;
+                }
+                else if (!touches_inout && sn_module_output_only_inout(child, inout_slot))
                     inout_slot = SN_INVALID_ID;
                 else if (!touches_inout && sn_module_is_blackbox(child) && (legacy || lib_cell == SN_LIB_NONE))
                 {
@@ -12595,6 +12626,8 @@ struct ModuleImporter
             if (target_width && expression->type->isSigned() != sn_obj_is_signed(module, value))
                 value = sn_module_add_operator(module, SN_CAST, target_width, expression->type->isSigned(),
                                                 1, &value, nullptr);
+            if (internal_net)
+                internal_inout_drivers.insert(value);
             // A one-way output cannot share a selected pad bus.
             if (root && inout_symbols.contains(root))
             {
@@ -12923,11 +12956,19 @@ struct ModuleImporter
             return true;
         };
 
+        // Preserve ordinary inputs first. The optional reads were recorded in instance and port order.
+        auto next_inout = internal_inouts.begin();
         for (size_t index = 0; index < inst_count; index++)
         {
             const PendingInstance& pending = pending_insts[index];
             uint32_t input_index = 0;
             auto classify_input = [&](sn_obj_id_t input, std::string_view port_name) {
+                if (next_inout != internal_inouts.end() && next_inout->instance == index && next_inout->slot == input_index)
+                {
+                    ++next_inout;
+                    ++input_index;
+                    return;
+                }
                 const uint64_t* dependencies =
                     &direct_dependencies[(size_t(input_offsets[index]) + input_index) * word_count];
                 if (!add_dependencies(index, dependencies))
@@ -12965,6 +13006,30 @@ struct ModuleImporter
                 classify_input(input, port->name);
             }
             assert(input_index == sn_obj_fanin_count(module, pending.object));
+        }
+        assert(next_inout == internal_inouts.end());
+        for (const auto& pin : internal_inouts)
+        {
+            // Read the resolved driver unless the net carries this instance's own drive.
+            size_t offset = size_t(input_offsets[pin.instance]) + pin.slot;
+            const uint64_t* dependencies = &direct_dependencies[offset * word_count];
+            if (add_dependencies(pin.instance, dependencies))
+                continue;
+            const auto& pending = pending_insts[pin.instance];
+            if (!(dependencies[pin.instance / 64] >> (pin.instance % 64) & 1))
+            {
+                // A path back through another instance is cut like any other instance input.
+                sn_obj_id_t input = sn_obj_fanin(module, pending.object, pin.slot);
+                sn_obj_connect(module, pending.object, pin.slot, cut_inst_cycle(pending.object, input, pin.port));
+                continue;
+            }
+            sn_obj_id_t zero = lower_zero(*pin.type);
+            if (zero == SN_INVALID_ID)
+                return false;
+            sn_obj_connect(module, pending.object, pin.slot, zero);
+            if (pin.read)
+                std::fprintf(stderr, "sn-slang: warning: inout pin '%.*s' of '%s' reads zero instead of its own drive\n",
+                             int(pin.port.size()), pin.port.data(), pending.symbol->getHierarchicalPath().c_str());
         }
         if (has_inst_combinational_cycle())
         {
