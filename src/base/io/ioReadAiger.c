@@ -322,6 +322,7 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
     int nBad = 0, nConstr = 0, nJust = 0, nFair = 0;
     int nFileSize = -1, iTerm, nDigits, i;
     int fBadExt = 0;
+    int fHasDc;
     char * pContents, * pDrivers = NULL, * pSymbols, * pCur, * pName, * pType;
     unsigned uLit0, uLit1, uLit;
     int RetValue;
@@ -818,6 +819,20 @@ Abc_Ntk_t * Io_ReadAiger( char * pFileName, int fCheck )
         printf( "Io_ReadAiger: The network check has failed.\n" );
         Abc_NtkDelete( pNtkNew );
         return NULL;
+    }
+    // a latch whose reset value is its own literal may start at either value: as "&r" does,
+    // replace its first-frame value by a free input (this adds one input per such latch)
+    fHasDc = 0;
+    Abc_NtkForEachLatch( pNtkNew, pObj, i )
+        if ( Abc_LatchIsInitDc( pObj ) )
+            fHasDc = 1;
+    if ( fHasDc )
+    {
+        Abc_Ntk_t * pNtkLogic = Abc_NtkToLogic( pNtkNew );
+        Abc_NtkDelete( pNtkNew );
+        Abc_NtkConvertDcLatches( pNtkLogic );
+        pNtkNew = Abc_NtkStrash( pNtkLogic, 0, 1, 0 );
+        Abc_NtkDelete( pNtkLogic );
     }
     return pNtkNew;
 fail:
