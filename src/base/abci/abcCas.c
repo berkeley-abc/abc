@@ -655,20 +655,19 @@ void Abc_TtPermuteMask( word * p, int nVars, int Mask, Vec_Int_t * vPerm )
 }
 
 
-// checks if the given function exists in storage
-// if the function does not exist, adds it to storage
-// returns the number of the function in storage
-int Abc_LutCascadeLookup( word * pStore, int nFuncs, word * pFunc, int nWords )
+// returns the index of an existing or newly added column, or -1 if a new column would not fit
+int Abc_LutCascadeLookup( word * pStore, int nFuncs, int nFuncsMax, word * pFunc, int nWords )
 {
     int i;
     for ( i = 0; i < nFuncs; i++ )
         if ( Abc_TtEqual( pStore+i*nWords, pFunc, nWords ) )
             return i;
+    if ( nFuncs >= nFuncsMax )
+        return -1;
     Abc_TtCopy( pStore+i*nWords, pFunc, nWords, 0 );
-    assert( i == nFuncs );
     return i;
 }
-void Abc_LutCascadeDerive( word * p, int nVars, int nBVars, int Myu, word * pRem, word * pDec, int nStep )
+int Abc_LutCascadeDerive( word * p, int nVars, int nBVars, int Myu, word * pRem, word * pDec, int nStep )
 {
     int nFVars  = nVars-nBVars;  assert( nFVars >= 6 );
     int nEVars  = Abc_Base2Log(Myu);
@@ -676,7 +675,9 @@ void Abc_LutCascadeDerive( word * p, int nVars, int nBVars, int Myu, word * pRem
     int m, e, iFunc, nFuncs = 0;
     //printf( "Decomposition pattern with %d BS vars and %d FS vars: ", nBVars, nFVars );
     for ( m = 0; m < (1 << nBVars); m++ ) {
-        iFunc = Abc_LutCascadeLookup( pRem, nFuncs, p+m*nFWords, nFWords );
+        iFunc = Abc_LutCascadeLookup( pRem, nFuncs, Myu, p+m*nFWords, nFWords );
+        if ( iFunc < 0 )
+            return 0;
         //printf( "%x", iFunc );
         nFuncs = Abc_MaxInt( nFuncs, iFunc+1 );
         for ( e = 0; e < nEVars; e++ )
@@ -684,13 +685,13 @@ void Abc_LutCascadeDerive( word * p, int nVars, int nBVars, int Myu, word * pRem
                 Abc_TtSetBit(pDec+e*nStep, m); 
     }
     //printf( "\n" );
-    //assert( nFuncs <= Myu );
     iFunc = nFuncs-1;
     for ( m = nFuncs; m < (1 << nEVars); m++ )
         Abc_TtCopy( pRem+m*nFWords, pRem+iFunc*nFWords, nFWords, 0 );
     if ( nBVars < 6 )
         for ( e = 0; e < nEVars; e++ )
             pDec[e*nStep] = Abc_Tt6Stretch( pDec[e*nStep], nBVars );
+    return 1;
 }
 
 // performs decomposition of one stage
@@ -729,9 +730,13 @@ static inline int Abc_LutCascadeDecStage( word Guide0, char * pGuide, int Iter, 
     Vec_WrdFill( vFuncs[2], nWordsDec*nEVars, 0 );
     word * pDec = Vec_WrdArray(vFuncs[2]);
     int nSMints = 1 << nSVars;
-    for ( m = 0; m < nSMints; m++ ) 
-        Abc_LutCascadeDerive(pFunc+m*nWordsNew/nSMints, nVars+nAVars-nSVars, nBVars-nSVars, Myu, 
-            pRem+m*nWordsRem/nSMints, pDec+m*nWordsStep, nWordsDec );
+    for ( m = 0; m < nSMints; m++ )
+        if ( !Abc_LutCascadeDerive( pFunc+m*nWordsNew/nSMints, nVars+nAVars-nSVars, nBVars-nSVars, Myu,
+            pRem+m*nWordsRem/nSMints, pDec+m*nWordsStep, nWordsDec ) ) {
+            if ( fVerbose )
+                printf( "Stage %d cofactor %d requires more than %d distinct columns.\n", Iter, m, Myu );
+            return -1;
+        }
     Abc_TtPermuteMask( pRem, nAVars+nFVars+nEVars+nSVars, (1 << nAVars)-1, NULL );
     Abc_TtPermuteMask( pRem, nFVars+nEVars+nSVars, ((1 << nEVars)-1) << nFVars, NULL );
     for ( m = 0; m < nEVars; m++ )
@@ -767,6 +772,9 @@ word * Abc_LutCascadeDec( Abc_BSEval_t * p, char * pGuide, word * pTruth, int nV
             int iEntry = fUseRand ? Abc_Random(0) % Vec_WrdSize(vGuides) : 0;
             nRVars = Abc_LutCascadeDecStage( Vec_WrdEntry(vGuides, iEntry), pGuide, i, vFuncs, vVarIDs, nRVarsOld, nRails, nLutSize, nZParam, fVerbose, vCas, i ? NULL : pMyu );
             Vec_WrdFree( vGuides );
+            // A failed stage has already modified the inputs, so it cannot be retried with an extra rail.
+            if ( nRVars == -1 )
+                break;
         }
         else
             nRVars = -1;
@@ -781,6 +789,8 @@ word * Abc_LutCascadeDec( Abc_BSEval_t * p, char * pGuide, word * pTruth, int nV
                 int iEntry = fUseRand ? Abc_Random(0) % Vec_WrdSize(vGuides) : 0;
                 nRVars = Abc_LutCascadeDecStage( Vec_WrdEntry(vGuides, iEntry), pGuide, i, vFuncs, vVarIDs, nRVarsOld, nRails+1, nLutSize-1, nZParam, fVerbose, vCas, NULL );
                 Vec_WrdFree( vGuides );
+                if ( nRVars == -1 )
+                    break;
             }
             else
                 nRVars = -1;
@@ -791,13 +801,14 @@ word * Abc_LutCascadeDec( Abc_BSEval_t * p, char * pGuide, word * pTruth, int nV
             }
         }
         if ( nRVars == -1 ) {
-            Vec_IntClear( vVarIDs );
             if ( fVerbose )
                 printf( "The function is not decomposable with %d rails.\n", nRails );
             break;
         }
     }
-    if ( nRVars != -1 && Vec_IntSize(vVarIDs) > 0 ) {
+    if ( nRVars == -1 )
+        Vec_IntClear( vVarIDs );
+    else if ( Vec_IntSize(vVarIDs) > 0 ) {
         Abc_LutCascadeGenOne( vCas, Vec_IntSize(vVarIDs), Vec_IntArray(vVarIDs), Vec_WrdEntry(vCas, 0), Vec_WrdArray(vFuncs[0]) );
         Vec_WrdAddToEntry( vCas, 0, -nVarsOrig );
         pRes = Vec_WrdReleaseArray(vCas);

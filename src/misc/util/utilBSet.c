@@ -1004,10 +1004,18 @@ word Abc_BSEvalEncode( int * pPermBest, int nVars, int nLutSize, int Shared, int
     word mBVars = 0;
     for ( v = 0; v < nLutSize; v++ )
         mBVars |= (word)1 << pPermBest[nVars-nLutSize+v];
+    // Shared is given for the bound-set places in the order of pPermBest,
+    // while the decomposition moves the bound-set variables to these places
+    // in the increasing order of their numbers (Abc_TtPermuteMask);
+    // each shared variable is recorded at the place it will have then
     word mSVars = 0;
     for ( v = 0; v < nLutSize; v++ )
-        if ( (Shared >> v) & 1 )
-            mSVars |= (word)1 << (nVars-nLutSize+v);
+        if ( (Shared >> v) & 1 ) {
+            int u, iPlace = 0;
+            for ( u = 0; u < nLutSize; u++ )
+                iPlace += pPermBest[nVars-nLutSize+u] < pPermBest[nVars-nLutSize+v];
+            mSVars |= (word)1 << (nVars-nLutSize+iPlace);
+        }
     return ((word)MyuMin << 48) | (mSVars << 24) | mBVars;
 }
 
