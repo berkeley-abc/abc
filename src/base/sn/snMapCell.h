@@ -168,6 +168,7 @@ static inline Mini_Aig_t* sn_map_cell_partition(const sn_design_t* d, sn_module_
     sn_blast_options_t options = sn_blast_default_options();
     options.abstract_instances = true;
     options.opaque_sequential_gates = true;
+    options.opaque_multistate_gates = true;
     if (facts)
     {
         options.port_constant = sn_port_constant;
