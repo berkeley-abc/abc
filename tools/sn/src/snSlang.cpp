@@ -8555,9 +8555,11 @@ struct ModuleImporter
             if (has_direct_selected_driver(word) || selected_assignments.contains(outer) ||
                 selected_values.contains(outer) || values.contains(word.symbol) || assignments.contains(word.symbol))
             {
-                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s[%lld][%lld]'\n",
-                             int(word.symbol->name.size()), word.symbol->name.data(),
-                             static_cast<long long>(word.index), static_cast<long long>(word.bit));
+                std::string selection = "[" + std::to_string(word.index) + "]";
+                if (word.has_bit())
+                    selection += "[" + std::to_string(word.bit) + "]";
+                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s%s'\n",
+                             int(word.symbol->name.size()), word.symbol->name.data(), selection.c_str());
                 return false;
             }
         }
