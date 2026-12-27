@@ -887,6 +887,82 @@ void Abc_SclWriteLiberty( char * pFileName, SC_Lib * p )
 
 /**Function*************************************************************
 
+  Synopsis    [Collects one normalized library for an ordered merge.]
+
+  Description [The caller owns a private first library and a zero-initialized
+  merge record. Count its valid cells once, using the writer's filter.
+  The caller can free each additional library immediately.]
+
+***********************************************************************/
+int Abc_SclMergeCollect( SC_Lib * pFirst, SC_Lib * pNext, SC_LibMerge * pMerge )
+{
+    int nCells = Abc_SclCountValidCells( pNext );
+    Vec_Str_t * vPart;
+    char Name[64];
+    int i;
+    if ( !pMerge->vCells )
+    {
+        pMerge->nFirst = Abc_SclCountValidCells( pFirst );
+        pMerge->nExtra = 0;
+        pMerge->vCells = Vec_StrAlloc( 10000 );
+    }
+    if ( nCells > ABC_INT_MAX - pMerge->nFirst - pMerge->nExtra )
+        return 0;
+    vPart = Vec_StrAlloc( 10000 );
+    Abc_SclWriteLibraryCellsOnly( vPart, pNext, 0 );
+    if ( Vec_StrSize(vPart) > ABC_INT_MAX - Vec_StrSize(pMerge->vCells) )
+    {
+        Vec_StrFree( vPart );
+        return 0;
+    }
+    for ( i = 0; i < Vec_StrSize(vPart); ++i )
+        Vec_StrPush( pMerge->vCells, Vec_StrEntry(vPart, i) );
+    Vec_StrFree( vPart );
+    pMerge->nExtra += nCells;
+    Mio_SeqCopy( &pFirst->pSeq, pNext->pSeq, "" );
+    printf( "Updated library \"%s\" with additional %d cells from library \"%s\".\n", pFirst->pName, nCells, pNext->pName );
+    snprintf( Name, sizeof(Name), "merged_lib_size_%d", pMerge->nFirst + pMerge->nExtra );
+    ABC_FREE( pFirst->pName );
+    pFirst->pName = Abc_UtilStrsav( Name );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Decodes and links all collected cells once.]
+
+  Description [Consumes the cell buffer and transfers sequential data on
+  success. The caller retains ownership of the first library.]
+
+***********************************************************************/
+SC_Lib * Abc_SclMergeFinish( SC_Lib * pFirst, SC_LibMerge * pMerge )
+{
+    SC_Lib * p = NULL;
+    Vec_Str_t * vCells = pMerge->vCells;
+    Vec_Str_t * vOut = Vec_StrAlloc( 10000 );
+    pMerge->vCells = NULL;
+    Abc_SclWriteLibrary( vOut, pFirst, pMerge->nExtra, 0 );
+    if ( Vec_StrSize(vCells) <= ABC_INT_MAX - Vec_StrSize(vOut) )
+    {
+        Vec_StrGrow( vOut, Vec_StrSize(vOut) + Vec_StrSize(vCells) );
+        Vec_StrPushBuffer( vOut, Vec_StrArray(vCells), Vec_StrSize(vCells) );
+        Vec_StrFree( vCells );
+        p = Abc_SclReadFromStr( vOut );
+        if ( p )
+        {
+            p->pFileName = Abc_UtilStrsav( pFirst->pFileName );
+            p->pSeq = pFirst->pSeq;
+            pFirst->pSeq = NULL;
+        }
+    }
+    else
+        Vec_StrFree( vCells );
+    Vec_StrFree( vOut );
+    return p;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Appends cells of pLib2 to those of pLib1.]
 
   Description []

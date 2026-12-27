@@ -37,15 +37,23 @@ typedef struct Sn_ManExtraHooks_t_
     void (*destroy)( void * );
 } Sn_ManExtraHooks_t;
 
+enum { SN_WRAP_MUL = 1, SN_WRAP_ADD = 2, SN_WRAP_MOD = 4 };
+
 typedef struct Sn_Man_t_ Sn_Man_t;
 struct Sn_Man_t_
 {
     sn_design_t *      pDesign;
+    int                fCecSave; // @cec -S requested before synthesis
+    sn_design_t *      pCecSpec; // original SN, retained only on request
+    sn_module_id_t     CecTop;
+    Vec_Ptr_t *        vCecLower; // memory normalization steps in command order
+    int                CecWrap; // SN_WRAP_* operator hierarchy for @cec -H
     void *             pExtra;
     const Sn_ManExtraHooks_t * pExtraHooks;
     sn_module_id_t     Top;
     sn_name_id_t       Name;
     unsigned long long Revision;
+    unsigned long long CecReadRevision; // last revision known to equal the original read
     int                Technology;
     sn_module_id_t     BlastModule;
     sn_name_id_t       BlastName;
@@ -68,6 +76,13 @@ struct Sn_Man_t_
     ABC_UINT64_T       TargetGenlibSignature;
 };
 
+extern int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv );
+extern int Sn_CecWrapArith( sn_design_t * pDesign, sn_module_id_t * pTop, int Mode, FILE * pOut, FILE * pErr );
+extern void Sn_CecLowerFree( Vec_Ptr_t * vLower );
+extern void Sn_CecLowerSave( Sn_Man_t * p, const char * pModule, Vec_Ptr_t * vPaths, uint64_t MaxBits, int fAll, int fMulti );
+extern Sn_Man_t * Sn_ManReadBinary( const char * pFileName, const char * pTopName, FILE * pError );
+extern void Sn_ManFree( Sn_Man_t * p );
+extern int Sn_ReadLibList( Vec_Ptr_t * vPaths, const char * pName );
 extern Sn_Man_t * Sn_AbcGetMan( Abc_Frame_t * pAbc );
 extern void Sn_ManAdvanceRevision( Sn_Man_t * p );
 extern int Sn_CommandCheckDesign( Abc_Frame_t * pAbc );

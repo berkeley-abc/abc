@@ -264,21 +264,55 @@ static int Abc_SclCompareCells( SC_Cell ** pp1, SC_Cell ** pp2 )
         return 1;
     return strcmp( (*pp1)->pName, (*pp2)->pName );
 }
+
+/**Function*************************************************************
+
+  Synopsis    [Groups cells by pin counts and the first output function.]
+
+  Description [Hashing only selects candidate representatives. The exact
+  comparison, insertion order, class sort and ring order remain unchanged.]
+
+***********************************************************************/
+static int Abc_SclSameClass( SC_Cell * pCell, SC_Cell * pRepr )
+{
+    return pCell->n_inputs == pRepr->n_inputs && pCell->n_outputs == pRepr->n_outputs &&
+           Vec_WrdEqual(SC_CellFunc(pCell), SC_CellFunc(pRepr));
+}
+static size_t Abc_SclClassHash( SC_Cell * pCell, size_t nBins )
+{
+    word Entry, Key = 1291 * (word)pCell->n_inputs + pCell->n_outputs;
+    int i;
+    if ( pCell->n_outputs )
+        Vec_WrdForEachEntry( SC_CellFunc(pCell), Entry, i )
+            Key = (Key ^ Entry) * ABC_CONST(0x9E3779B97F4A7C15);
+    return (size_t)((Key ^ (Key >> 32)) % nBins);
+}
 void Abc_SclLinkCells( SC_Lib * p )
 {
     Vec_Ptr_t * vList;
     SC_Cell * pCell, * pRepr = NULL;
+    size_t nBins = 2 * (size_t)SC_LibCellNum(p) + 1;
+    SC_Cell ** pBins = ABC_CALLOC( SC_Cell *, nBins );
     int i, k;
     assert( Vec_PtrSize(&p->vCellClasses) == 0 );
     SC_LibForEachCell( p, pCell, i )
     {
-        // find gate with the same function
-        SC_LibForEachCellClass( p, pRepr, k )
-            if ( pCell->n_inputs  == pRepr->n_inputs && 
-                 pCell->n_outputs == pRepr->n_outputs && 
-                 Vec_WrdEqual(SC_CellFunc(pCell), SC_CellFunc(pRepr)) )
-                break;
-        if ( k == Vec_PtrSize(&p->vCellClasses) )
+        if ( pBins )
+        {
+            size_t Slot = Abc_SclClassHash( pCell, nBins );
+            while ( pBins[Slot] && !Abc_SclSameClass(pCell, pBins[Slot]) )
+                Slot = Slot + 1 == nBins ? 0 : Slot + 1;
+            pRepr = pBins[Slot];
+            if ( !pRepr ) pBins[Slot] = pCell;
+        }
+        else
+        {
+            SC_LibForEachCellClass( p, pRepr, k )
+                if ( Abc_SclSameClass(pCell, pRepr) )
+                    break;
+            if ( k == Vec_PtrSize(&p->vCellClasses) ) pRepr = NULL;
+        }
+        if ( !pRepr )
         {
             Vec_PtrPush( &p->vCellClasses, pCell );
             pCell->pNext = pCell->pPrev = pCell;
@@ -288,6 +322,7 @@ void Abc_SclLinkCells( SC_Lib * p )
         pRepr->pPrev->pNext = pCell; pCell->pNext = pRepr;
         pCell->pPrev = pRepr->pPrev; pRepr->pPrev = pCell;
     }
+    ABC_FREE( pBins );
     // sort cells by size then by name
     qsort( (void *)Vec_PtrArray(&p->vCellClasses), Vec_PtrSize(&p->vCellClasses), sizeof(void *), (int(*)(const void *,const void *))Abc_SclCompareCells );
     // sort cell lists

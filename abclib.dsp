@@ -1310,6 +1310,10 @@ SOURCE=.\src\base\sn\snClock.h
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snCec.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snCom.c
 # End Source File
 # Begin Source File

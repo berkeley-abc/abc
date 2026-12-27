@@ -65,26 +65,140 @@ static inline sn_obj_id_t sn_ff_bit(sn_module_t* module, sn_obj_id_t word, uint3
     return sn_obj_width(module, word) == 1 ? word : sn_module_add_slice(module, word, (int32_t)bit, (int32_t)bit, NULL);
 }
 
+typedef struct sn_ff_copy_t
+{
+    sn_module_id_t first, next;
+} sn_ff_copy_t;
+
+typedef struct sn_ff_name_t
+{
+    sn_module_id_t stamp;
+    bool used, port, reg, definition;
+} sn_ff_name_t;
+
+// Only the definition flag survives a change of module.
+static inline sn_ff_name_t* sn_ff_module_name_entry(sn_vec_t* names, sn_name_id_t id, sn_module_id_t module_id)
+{
+    sn_ff_name_t* entry = &sn_vec_at(sn_ff_name_t, names, id);
+    if (entry->stamp != module_id + 1)
+    {
+        entry->stamp = module_id + 1;
+        entry->used = entry->port = entry->reg = false;
+    }
+    return entry;
+}
+
+typedef struct sn_ff_annotations_t
+{
+    size_t *sources, *attributes;
+} sn_ff_annotations_t;
+
+typedef struct sn_ff_latch_t
+{
+    sn_obj_id_t copy, stack, stamp;
+    uint32_t resume;
+} sn_ff_latch_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Replaces an FF definition and invalidates only its incoming copies.]
+
+  Description [Each original ID is replaced at most once. The only new map
+               points from the definition being destroyed to the scratch
+               slot. Older sources may themselves have been replaced.]
+
+***********************************************************************/
+static inline void sn_ff_replace_module(sn_design_t* design, sn_module_t* old, sn_module_id_t temporary,
+                                        const sn_ff_copy_t* copies)
+{
+    sn_module_t* replacement = sn_design_get_module(design, temporary);
+    assert(temporary + 1 == design->modules.size && old->copy_module == temporary);
+    assert(replacement->copy_module == SN_INVALID_ID);
+    sn_place_notify_remap(design, old, replacement, old->id);
+    for (sn_module_id_t id = copies[old->id].first; id != SN_INVALID_ID; id = copies[id].next)
+    {
+        sn_module_t* source = sn_design_get_module(design, id);
+        if (source->copy_module != old->id)
+            continue;
+        sn_vec_destroy(&source->copy_ids);
+        sn_vec_init(&source->copy_ids);
+        source->copy_module = SN_INVALID_ID;
+    }
+    sn_design_install_replacement(design, old, replacement);
+    design->modules.size--;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Indexes original annotations in their original order.]
+
+  Description [Each array starts with one head per object, followed by
+               one link per record. Links are one-based so zero ends a list.
+               Appending records can move the vectors but keeps indices.]
+
+***********************************************************************/
+static inline bool sn_ff_index_annotations(sn_ff_annotations_t* index, const sn_module_t* module)
+{
+    size_t count = module->obj_types.size;
+    if (module->source_records.size)
+    {
+        index->sources = (size_t*)calloc(count + module->source_records.size, sizeof(size_t));
+        if (!index->sources) return false;
+        for (size_t i = module->source_records.size; i-- > 0;)
+        {
+            sn_obj_id_t obj = sn_vec_at(sn_source_record_t, &module->source_records, i).object;
+            if (obj >= count) continue;
+            index->sources[count + i] = index->sources[obj];
+            index->sources[obj] = i + 1;
+        }
+    }
+    if (module->attribute_records.size)
+    {
+        index->attributes = (size_t*)calloc(count + module->attribute_records.size, sizeof(size_t));
+        if (!index->attributes) return false;
+        for (size_t i = module->attribute_records.size; i-- > 0;)
+        {
+            sn_obj_id_t obj = sn_vec_at(sn_attribute_record_t, &module->attribute_records, i).object;
+            if (obj >= count) continue;
+            index->attributes[count + i] = index->attributes[obj];
+            index->attributes[obj] = i + 1;
+        }
+    }
+    return true;
+}
+
+static inline void sn_ff_dup_annotations(sn_module_t* module, const sn_ff_annotations_t* index, size_t count,
+                                          sn_obj_id_t target, sn_obj_id_t source)
+{
+    assert(source < count && target >= count);
+    for (size_t i = index->sources ? index->sources[source] : 0; i; i = index->sources[count + i - 1])
+    {
+        sn_source_record_t record = sn_vec_at(sn_source_record_t, &module->source_records, i - 1);
+        record.object = target;
+        *sn_vec_push(sn_source_record_t, &module->source_records) = record;
+    }
+    for (size_t i = index->attributes ? index->attributes[source] : 0; i; i = index->attributes[count + i - 1])
+    {
+        sn_attribute_record_t record = sn_vec_at(sn_attribute_record_t, &module->attribute_records, i - 1);
+        record.object = target;
+        *sn_vec_push(sn_attribute_record_t, &module->attribute_records) = record;
+    }
+}
+
 // Native latch data is observable only while its active-high gate is open.
 // Cofactor its RTL-operator cone by gate=1 before physical-cell emission. In
 // particular, do not carry the frontend's masked default-zero data into a cell:
 // it needlessly makes D switch on the closing gate edge. State/instance/gate
 // objects are boundaries, never expanded or duplicated as elementary logic.
-static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data, sn_obj_id_t gate)
+static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data, sn_obj_id_t gate,
+                                            sn_ff_latch_t* work, sn_obj_id_t stamp, size_t count,
+                                            const sn_ff_annotations_t* annotations)
 {
-    size_t count = module->obj_types.size;
-    sn_obj_id_t* copies = (sn_obj_id_t*)malloc(count * sizeof(*copies));
-    sn_obj_id_t* stack = (sn_obj_id_t*)malloc(count * sizeof(*stack));
-    uint32_t* resume = (uint32_t*)calloc(count, sizeof(*resume));
-    if (!copies || !stack || !resume)
-    {
-        free(copies); free(stack); free(resume);
-        return SN_INVALID_ID;
-    }
-    for (size_t object = 0; object < count; ++object)
-        copies[object] = SN_INVALID_ID;
+    // Fanins of original objects are unchanged until all registers have
+    // been mapped. Only these objects are visited, even as the module grows.
     uint32_t one = 1;
-    copies[gate] = sn_module_add_const(module, 1, false, &one, NULL);
+    work[gate].stamp = stamp;
+    work[gate].copy = sn_module_add_const(module, 1, false, &one, NULL);
     // The frontend may express a Boolean enable as sel ? 1 : 0, while
     // the data mux uses sel directly. Follow this exact identity (and its
     // complement) so the cofactor reaches the actual shared predicate.
@@ -118,34 +232,38 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
         if (next == SN_INVALID_ID)
             break;
         predicate = next;
-        copies[predicate] = sn_module_add_const(module, 1, false, &active_value, NULL);
+        work[predicate].stamp = stamp;
+        work[predicate].copy = sn_module_add_const(module, 1, false, &active_value, NULL);
     }
     size_t depth = 0;
-    stack[depth++] = data;
+    work[data].resume = 0;
+    work[depth++].stack = data;
     while (depth)
     {
-        sn_obj_id_t object = stack[depth - 1];
-        if (copies[object] != SN_INVALID_ID)
+        sn_obj_id_t object = work[depth - 1].stack;
+        if (work[object].stamp == stamp)
         {
             --depth;
             continue;
         }
         if (!sn_obj_type_is_operator(sn_obj_type(module, object)))
         {
-            copies[object] = object;
+            work[object].stamp = stamp;
+            work[object].copy = object;
             --depth;
             continue;
         }
         bool changed = false, pending = false;
         uint32_t fanins = sn_obj_fanin_count(module, object);
         // resume where the previous visit stopped, so wide operators are scanned once, not once per pending input
-        for (uint32_t pin = resume[object]; pin < fanins; ++pin)
+        for (uint32_t pin = work[object].resume; pin < fanins; ++pin)
         {
             sn_obj_id_t input = sn_obj_fanin(module, object, pin);
-            if (copies[input] == SN_INVALID_ID)
+            if (work[input].stamp != stamp)
             {
-                resume[object] = pin;
-                stack[depth++] = input;
+                work[object].resume = pin;
+                work[input].resume = 0;
+                work[depth++].stack = input;
                 pending = true;
                 break;
             }
@@ -155,21 +273,21 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
         for (uint32_t pin = 0; pin < fanins; ++pin)
         {
             sn_obj_id_t input = sn_obj_fanin(module, object, pin);
-            changed |= copies[input] != input;
+            changed |= work[input].copy != input;
         }
-        copies[object] = object;
+        work[object].stamp = stamp;
+        work[object].copy = object;
         if (changed)
         {
-            copies[object] = sn_module_dup_obj_skeleton(module, module, object);
-            sn_module_dup_obj_metadata(module, copies[object], module, object);
+            work[object].copy = sn_module_dup_obj_skeleton(module, module, object);
+            sn_module_dup_obj_data(module, work[object].copy, module, object);
+            sn_ff_dup_annotations(module, annotations, count, work[object].copy, object);
             for (uint32_t pin = 0; pin < fanins; ++pin)
-                sn_obj_connect(module, copies[object], pin, copies[sn_obj_fanin(module, object, pin)]);
+                sn_obj_connect(module, work[object].copy, pin, work[sn_obj_fanin(module, object, pin)].copy);
         }
         --depth;
     }
-    sn_obj_id_t result = copies[data];
-    free(copies); free(stack); free(resume);
-    return result;
+    return work[data].copy;
 }
 
 /**Function*************************************************************
@@ -201,6 +319,10 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
     sn_name_id_t* state_names = NULL;
     uint8_t* remove = NULL;
     sn_vec_t pending, used_names;
+    sn_ff_copy_t* copies = NULL;
+    sn_ff_annotations_t annotations = {NULL, NULL};
+    sn_ff_latch_t* latch_work = NULL;
+    sn_name_id_t scratch = SN_INVALID_ID;
     const char* reason = NULL;
     sn_module_id_t module_id = root;
     sn_obj_id_t reg = SN_INVALID_ID;
@@ -266,7 +388,30 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
             *sn_vec_push(sn_module_id_t, &pending) = sn_inst_module_id(module,
                 sn_vec_at(sn_obj_id_t, &module->type_objects[SN_INST], instance));
     }
-    sn_design_begin_rebuild(design);
+    // IDs and definition names stay fixed throughout the pass. Index the
+    // copy maps left by memory lowering before any source can be rebuilt.
+    copies = (sn_ff_copy_t*)malloc(module_count * sizeof(*copies));
+    if (!copies)
+    {
+        reason = "allocation failure in copy index";
+        goto cleanup;
+    }
+    sn_vec_resize(sn_ff_name_t, &used_names, design->names.names.size);
+    for (size_t i = 0; i < module_count; ++i)
+        copies[i].first = SN_INVALID_ID;
+    for (sn_module_id_t id = 0; id < module_count; ++id)
+    {
+        const sn_module_t* module = sn_design_get_module_const(design, id);
+        if (module->name != SN_INVALID_ID)
+            sn_vec_at(sn_ff_name_t, &used_names, module->name).definition = true;
+        // No original map can point at the temporary slot appended below.
+        assert(module->copy_module == SN_INVALID_ID || module->copy_module < module_count);
+        if (module->copy_module < module_count)
+        {
+            copies[id].next = copies[module->copy_module].first;
+            copies[module->copy_module].first = id;
+        }
+    }
     if (profile) profile->traversal = sn_ff_map_elapsed(profile);
     for (module_id = 0; module_id < module_count; ++module_id)
     {
@@ -280,7 +425,7 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
         replacement = (sn_obj_id_t*)malloc(object_count * sizeof(*replacement));
         inverted = (sn_obj_id_t*)malloc(object_count * sizeof(*inverted));
         state_names = sn_module_state_name_map(module);
-        if (!replacement || !inverted || !state_names)
+        if (!replacement || !inverted || !state_names || !sn_ff_index_annotations(&annotations, module))
         {
             reason = "allocation failure in register replacement";
             goto cleanup;
@@ -288,14 +433,17 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
         // Reserve surviving names, including escaped identifiers that
         // already look like register bits. A module stamp avoids clearing
         // a design-wide table for every definition.
-        sn_vec_resize(sn_module_id_t, &used_names, design->names.names.size);
+        sn_vec_resize(sn_ff_name_t, &used_names, design->names.names.size);
         for (sn_obj_id_t object = 0; object < object_count; ++object)
         {
             replacement[object] = inverted[object] = SN_INVALID_ID;
             sn_name_id_t id = sn_obj_name_id(module, object);
-            if (id != SN_INVALID_ID && sn_obj_type(module, object) != SN_REG_OUT &&
-                sn_obj_type(module, object) != SN_REG_IN)
-                sn_vec_at(sn_module_id_t, &used_names, id) = module_id + 1;
+            if (id == SN_INVALID_ID) continue;
+            sn_ff_name_t* entry = sn_ff_module_name_entry(&used_names, id, module_id);
+            sn_obj_type_t type = sn_obj_type(module, object);
+            if (type != SN_REG_OUT && type != SN_REG_IN) entry->used = true;
+            if (type == SN_PO) entry->port = true;
+            if (type == SN_REG_OUT) entry->reg = true;
         }
         // The REG vector never grows or shrinks in this loop. Removal is one
         // filtered topological copy after every consumer has been redirected.
@@ -360,17 +508,19 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
                 stats->async_load_bits += width;
             if (latch)
             {
-                data = sn_ff_latch_data(module, data, clock);
-                if (data == SN_INVALID_ID)
+                if (!latch_work)
+                    latch_work = (sn_ff_latch_t*)calloc(object_count, sizeof(*latch_work));
+                if (!latch_work)
                 {
                     reason = "allocation failure while cofactoring latch data";
                     goto cleanup;
                 }
+                data = sn_ff_latch_data(module, data, clock, latch_work, reg + 1, object_count, &annotations);
             }
             sn_obj_pair_t feedback = sn_module_add_loop_pair(module, width, sn_obj_is_signed(module, reg), NULL, NULL);
             sn_vec_at(sn_name_id_t, &module->name_ids, feedback.out) = sn_obj_name_id(module, reg);
-            sn_module_dup_obj_annotations(module, feedback.out, module, reg);
-            sn_module_dup_obj_annotations(module, feedback.in, module, sn_obj_pair_in(module, reg));
+            sn_ff_dup_annotations(module, &annotations, object_count, feedback.out, reg);
+            sn_ff_dup_annotations(module, &annotations, object_count, feedback.in, sn_obj_pair_in(module, reg));
             replacement[reg] = feedback.out;
             bit_outputs = (sn_obj_id_t*)malloc(width * sizeof(*bit_outputs));
             if (!bit_outputs)
@@ -529,18 +679,17 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
                 // requires a distinct instance identifier in that scope.
                 sn_name_id_t reg_name = sn_obj_name_id(module, reg);
                 bool port_alias = state_name && width == 1 &&
-                    sn_vec_at(sn_module_id_t, &used_names, reg_name) == module_id + 1 &&
-                    !strcmp(state_name, sn_obj_name(module, reg)) &&
-                    sn_module_find_named_type_object(module, SN_PO, reg_name) != SN_INVALID_ID;
+                    sn_vec_at(sn_ff_name_t, &used_names, reg_name).port &&
+                    !strcmp(state_name, sn_obj_name(module, reg));
                 if (port_alias) strcpy(physical + length, "_reg");
                 unsigned suffix = 0;
                 sn_name_id_t id;
                 // Even if a later scalar has not been mapped yet, it owns
                 // its exact RTL name ahead of any synthesized alias.
                 while ((id = sn_name_find(&design->names, physical)) < used_names.size &&
-                       (sn_vec_at(sn_module_id_t, &used_names, id) == module_id + 1 ||
-                        ((port_alias || suffix) &&
-                         sn_module_find_named_type_object(module, SN_REG_OUT, id) != SN_INVALID_ID)))
+                       sn_vec_at(sn_ff_name_t, &used_names, id).stamp == module_id + 1 &&
+                       (sn_vec_at(sn_ff_name_t, &used_names, id).used ||
+                        ((port_alias || suffix) && sn_vec_at(sn_ff_name_t, &used_names, id).reg)))
                     snprintf(physical + length, 32, "__sn%u", ++suffix);
                 sn_obj_id_t gate = sn_module_add_library_gate(module, chosen, pins, physical, NULL);
                 id = sn_obj_name_id(module, gate);
@@ -549,8 +698,8 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
                 if (port_alias || id == sn_obj_name_id(module, feedback.out))
                     sn_vec_at(sn_name_id_t, &module->name_ids, feedback.out) = SN_INVALID_ID;
                 if (id >= used_names.size)
-                    sn_vec_resize(sn_module_id_t, &used_names, (size_t)id + 1);
-                sn_vec_at(sn_module_id_t, &used_names, id) = module_id + 1;
+                    sn_vec_resize(sn_ff_name_t, &used_names, (size_t)id + 1);
+                sn_ff_module_name_entry(&used_names, id, module_id)->used = true;
                 physical[length] = 0;
                 // Proof correspondence only: logical source Q = cell IQ XOR
                 // phase. This survives SN round trips and combinational @put;
@@ -574,6 +723,9 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
             bit_outputs = NULL;
             ++stats->registers;
         }
+        free(latch_work); latch_work = NULL;
+        free(annotations.sources); annotations.sources = NULL;
+        free(annotations.attributes); annotations.attributes = NULL;
         if (profile) profile->construct += sn_ff_map_elapsed(profile);
         remove = (uint8_t*)calloc(module->obj_types.size, 1);
         if (!remove)
@@ -595,14 +747,22 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
                         sn_obj_connect(module, object, pin, replacement[fanin]);
                 }
         if (profile) profile->reconnect += sn_ff_map_elapsed(profile);
-        sn_name_id_t name = module->name;
-        char temporary[80];
-        uint32_t suffix = (uint32_t)design->modules.size;
-        do { snprintf(temporary, sizeof(temporary), "sn_ff_module_%u", suffix++); }
-        while (sn_design_find_module(design, temporary) != SN_INVALID_ID);
-        sn_module_id_t rebuilt = sn_boundary_dup_filtered_topo(design, module_id, remove, temporary);
+        // Intern at first use to preserve name order in the serialized design.
+        // The temporary slot is removed before processing the next definition.
+        if (scratch == SN_INVALID_ID)
+        {
+            char temporary[80];
+            uint32_t suffix = (uint32_t)module_count;
+            do {
+                snprintf(temporary, sizeof(temporary), "sn_ff_module_%u", suffix++);
+                scratch = sn_name_find(&design->names, temporary);
+            } while (scratch < used_names.size && sn_vec_at(sn_ff_name_t, &used_names, scratch).definition);
+            scratch = sn_name_intern(&design->names, temporary);
+        }
+        sn_module_id_t rebuilt = sn_design_add_module_name_id(design, scratch);
+        sn_boundary_dup_filtered_into(design, module_id, remove, rebuilt);
         if (profile) profile->compact += sn_ff_map_elapsed(profile);
-        sn_design_replace_appended_module(design, module_id, name, rebuilt);
+        sn_ff_replace_module(design, module, rebuilt, copies);
         free(remove); remove = NULL;
         free(state_names); state_names = NULL;
         free(replacement); replacement = NULL;
@@ -619,7 +779,10 @@ static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id
         ++stats->modules;
     }
 cleanup:
-    sn_design_end_rebuild(design);
+    free(copies);
+    free(latch_work);
+    free(annotations.sources);
+    free(annotations.attributes);
     if (reason && diagnostics)
         fprintf(diagnostics, "Cannot map FF: module %u, register %u, bit %u: %s.\n", module_id, reg, bit, reason);
     if (candidates)

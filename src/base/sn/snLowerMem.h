@@ -590,5 +590,40 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
     free(children);
     return result;
 }
+/**Function*************************************************************
+
+  Synopsis    [Applies the same checked memory normalization to SN and its CEC reference.]
+
+***********************************************************************/
+static inline bool sn_lower_mem_commit(sn_lower_mem_t* ctx, sn_module_id_t root, sn_module_id_t* top)
+{
+    sn_module_id_t mapped;
+    ctx->preview = false;
+    ctx->visits = 0;
+    sn_profile_phase(ctx->profile,"traversal");
+    ctx->cache = ABC_ALLOC(sn_module_id_t, ctx->design->modules.size);
+    for (size_t i = 0; i < ctx->design->modules.size; i++) ctx->cache[i] = SN_INVALID_ID;
+    mapped = sn_lower_mem_visit(ctx, root, "");
+    if (!ctx->valid) return false;
+    sn_profile_phase(ctx->profile,"replace");
+    // Replace the selected definition, preserving its public name and all
+    // callers. The old body is discarded in both top and non-top modes.
+    if (mapped != root)
+    {
+        sn_module_t * old = sn_design_get_module(ctx->design, root);
+        sn_design_replace_appended_module(ctx->design, root, old->name, mapped);
+        // Binary SN defaults to the last definition. Keep the actual top
+        // last even when specialization appended definitions below it.
+        sn_module_id_t last = (sn_module_id_t)ctx->design->modules.size - 1;
+        sn_module_id_t previous = *top;
+        if (previous != last)
+        {
+            sn_design_swap_modules(ctx->design, previous, last);
+            *top = last;
+        }
+    }
+    return true;
+}
+
 ABC_NAMESPACE_HEADER_END
 #endif

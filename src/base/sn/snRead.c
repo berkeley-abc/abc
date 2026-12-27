@@ -208,6 +208,9 @@ sn_design_t * Sn_ReadHdl( int nFiles, char ** ppFiles, const Sn_ReadOptions_t * 
     if ( pOptions->vBlackboxes )
         Vec_PtrForEachEntry(char *, pOptions->vBlackboxes, pDefine, i)
         { Vec_PtrPush(vArgs, (void *)"-B"); Vec_PtrPush(vArgs, pDefine); }
+    if ( pOptions->vLibraries )
+        Vec_PtrForEachEntry(char *, pOptions->vLibraries, pDefine, i)
+        { Vec_PtrPush(vArgs, (void *)"-L"); Vec_PtrPush(vArgs, pDefine); }
     if ( pOptions->fPreserveState ) Vec_PtrPush(vArgs, (void *)"-p");
     if ( pOptions->fStrictModules ) Vec_PtrPush(vArgs, (void *)"-s");
     if ( pOptions->fVerbose ) Vec_PtrPush(vArgs, (void *)"-t");

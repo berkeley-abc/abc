@@ -5209,7 +5209,12 @@ Gia_Man_t * Gia_ManDemiterToDual( Gia_Man_t * p )
 {
     Gia_Man_t * pNew; Gia_Obj_t * pObj; int i;
     Vec_Int_t * vNodes;
-    Vec_Int_t * vOrder = Gia_ManCollectTopXors( p );
+    Vec_Int_t * vOrder;
+    // A constant first output says nothing about later miter outputs.
+    // Keep all pairs and their indices, including the constant ones.
+    if ( !Gia_ManRegNum(p) && Gia_ManPoNum(p) > 1 && Gia_ObjFanin0(Gia_ManPo(p, 0)) == Gia_ManConst0(p) )
+        return Gia_ManTransformToDual( p );
+    vOrder = Gia_ManCollectTopXors( p );
     if ( vOrder == NULL )
     {
         printf( "Cannot demiter because the top-most gate is an AND-gate.\n" );

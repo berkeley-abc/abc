@@ -33,6 +33,7 @@ typedef struct Sn_ReadOptions_t_
     const char * pTop;
     Vec_Ptr_t * vDefines;
     Vec_Ptr_t * vBlackboxes;
+    Vec_Ptr_t * vLibraries; // functional cell models for mapped HDL operands
     int fVerbose;
     int fPreserveState;
     int fStrictModules; // Reject undeclared modules instead of dropping their instances.

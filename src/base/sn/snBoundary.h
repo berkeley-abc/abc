@@ -219,9 +219,11 @@ static inline sn_obj_id_t sn_boundary_resolve_external(sn_boundary_regs_t* regs,
             sn_obj_id_t* dependency_copies = sn_boundary_external_copies(regs, frame->dependency, NULL);
             if (dependency_copies[frame->dependency.object] == SN_INVALID_ID)
             {
+                // Growing the stack may move it, so copy the entry first.
+                sn_blast_hier_ref_t dependency = frame->dependency;
                 sn_boundary_external_frame_t* child = sn_vec_push(sn_boundary_external_frame_t, &stack);
                 memset(child, 0, sizeof(*child));
-                child->ref = frame->dependency;
+                child->ref = dependency;
             }
             continue;
         }
@@ -285,10 +287,12 @@ static inline sn_obj_id_t sn_boundary_resolve_external(sn_boundary_regs_t* regs,
                 sn_obj_id_t* dependency_copies = sn_boundary_external_copies(regs, frame->dependency, NULL);
                 if (dependency_copies[child_fanin] == SN_INVALID_ID)
                 {
+                    // Growing the stack may move it, so copy the entry first.
+                    sn_blast_hier_ref_t dependency = frame->dependency;
                     sn_boundary_external_frame_t* child_frame =
                         sn_vec_push(sn_boundary_external_frame_t, &stack);
                     memset(child_frame, 0, sizeof(*child_frame));
-                    child_frame->ref = frame->dependency;
+                    child_frame->ref = dependency;
                 }
                 continue;
             }
@@ -689,8 +693,8 @@ static inline void sn_boundary_mark_feedback_pairs(sn_module_t* module, const sn
 
 // Duplicates a module in topological order while omitting an explicitly unreferenced set of objects. This is used
 // to remove temporary primitive-output loop pairs after their consumers have been redirected to the real outputs.
-static inline sn_module_id_t sn_boundary_dup_filtered_topo(sn_design_t* design, sn_module_id_t source_id,
-                                                            const uint8_t* remove, const char* name)
+static inline sn_module_id_t sn_boundary_dup_filtered_into(sn_design_t* design, sn_module_id_t source_id,
+                                                            const uint8_t* remove, sn_module_id_t target_id)
 {
     sn_module_t* source = sn_design_get_module(design, source_id);
     size_t object_count = source->obj_types.size;
@@ -739,7 +743,6 @@ static inline sn_module_id_t sn_boundary_dup_filtered_topo(sn_design_t* design, 
         *sn_vec_push(sn_obj_id_t, &order) = output;
     }
 
-    sn_module_id_t target_id = sn_design_add_module(design, name);
     sn_module_t* target = sn_design_get_module(design, target_id);
     target->flags = source->flags;
     sn_module_dup_module_metadata(target, source);
@@ -775,6 +778,12 @@ static inline sn_module_id_t sn_boundary_dup_filtered_topo(sn_design_t* design, 
     free(marks);
     assert(sn_module_is_topo(target));
     return target_id;
+}
+
+static inline sn_module_id_t sn_boundary_dup_filtered_topo(sn_design_t* design, sn_module_id_t source_id,
+                                                            const uint8_t* remove, const char* name)
+{
+    return sn_boundary_dup_filtered_into(design, source_id, remove, sn_design_add_module(design, name));
 }
 
 static inline void sn_boundary_prune_primitive_pairs(sn_boundary_regs_t* regs)

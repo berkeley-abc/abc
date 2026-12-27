@@ -2773,9 +2773,8 @@ static inline sn_obj_id_t sn_obj_dup(const sn_module_t* source, sn_obj_id_t old_
 }
 
 // Only for passes that replace definitions in place, preserving names and
-// leaving no new copy maps in the original slots. The filtered FF copy sets
-// a map on its source just before destroying that source. If a caller retains
-// older maps, keep the general invalidation path for the entire pass.
+// leaving no new copy maps in the original slots. If a caller retains older
+// maps, keep the general invalidation path for the entire pass.
 static inline void sn_design_begin_rebuild(sn_design_t* design)
 {
     assert(!design->rebuild_modules);
@@ -2816,6 +2815,18 @@ static inline void sn_design_invalidate_copies_to_module(sn_design_t* design, sn
     sn_design_invalidate_copies_to_module_except(design, module_id, NULL);
 }
 
+// Complete a replacement after placement notification and copy invalidation.
+static inline void sn_design_install_replacement(sn_design_t* design, sn_module_t* old, sn_module_t* replacement)
+{
+    sn_module_id_t id = old->id;
+    replacement->id = id;
+    replacement->name = old->name;
+    replacement->interface_locked = old->interface_locked;
+    sn_vec_at(sn_module_t*, &design->modules, id) = replacement;
+    sn_module_destroy(old);
+    free(old);
+}
+
 // Install a prepared definition at a stable ID while the original is available
 // to the observer. The caller owns any append-only slot used for the replacement.
 static inline void sn_design_replace_module(sn_design_t* design, sn_module_id_t id,
@@ -2827,12 +2838,7 @@ static inline void sn_design_replace_module(sn_design_t* design, sn_module_id_t 
     sn_design_invalidate_copies_to_module(design, id);
     if (replacement->id != id)
         sn_design_invalidate_copies_to_module(design, replacement->id);
-    replacement->id = id;
-    replacement->name = old->name;
-    replacement->interface_locked = old->interface_locked;
-    sn_vec_at(sn_module_t*, &design->modules, id) = replacement;
-    sn_module_destroy(old);
-    free(old);
+    sn_design_install_replacement(design, old, replacement);
 }
 
 // Install an append-only replacement at a stable definition ID. Callers must
@@ -3918,6 +3924,24 @@ static inline bool sn_collapse_obj_is_copied(sn_obj_type_t type, bool is_top)
 
 /**Function*************************************************************
 
+  Synopsis    [Keeps the signedness of a port that flattening removes.]
+
+  Description [Flattening connects the net on one side of a port directly
+               to the readers on the other side. Shifts, comparisons and
+               extensions depend on the signedness of the port they read.]
+
+***********************************************************************/
+static inline sn_obj_id_t sn_collapse_port_cast(sn_module_t* target, sn_obj_id_t value,
+                                                const sn_module_t* module, sn_obj_id_t port)
+{
+    if (sn_obj_is_signed(target, value) == sn_obj_is_signed(module, port))
+        return value;
+    return sn_module_add_operator(target, SN_CAST, sn_obj_width(target, value), sn_obj_is_signed(module, port), 1,
+                                  &value, NULL);
+}
+
+/**Function*************************************************************
+
   Synopsis    [Copies one occurrence and its descendants into the flat module.]
 
 ***********************************************************************/
@@ -3957,7 +3981,8 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
         {
             sn_obj_data_t port_index = sn_obj_data(source, old_object);
             assert(port_index < input_count);
-            sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = input_bindings[port_index];
+            sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) =
+                sn_collapse_port_cast(context->target, input_bindings[port_index], source, old_object);
             continue;
         }
         if (type == SN_PO && !is_top)
@@ -4040,13 +4065,15 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
             uint32_t output_count = sn_design_module_output_count(context->design, child_id);
             assert(child_outputs.size == output_count);
             if (output_count == 1)
-                sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = sn_vec_at(sn_obj_id_t, &child_outputs, 0);
+                sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = sn_collapse_port_cast(
+                    context->target, sn_vec_at(sn_obj_id_t, &child_outputs, 0), source, old_object);
             else
             {
                 for (uint32_t i = 0; i < output_count; i++)
                 {
                     sn_obj_id_t fan = sn_inst_output(source, old_object, i);
-                    sn_vec_at(sn_obj_id_t, &source->copy_ids, fan) = sn_vec_at(sn_obj_id_t, &child_outputs, i);
+                    sn_vec_at(sn_obj_id_t, &source->copy_ids, fan) = sn_collapse_port_cast(
+                        context->target, sn_vec_at(sn_obj_id_t, &child_outputs, i), source, fan);
                 }
             }
             sn_vec_destroy(&child_outputs);

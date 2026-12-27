@@ -288,7 +288,7 @@ static inline size_t sn_liberty_skip_string(sn_liberty_t* lib, size_t pos, size_
 
 // Finds the parenthesis or brace matching the one at pos, ignoring nested
 // pairs inside strings. Returns end when unmatched.
-static inline size_t sn_liberty_find_match(sn_liberty_t* lib, size_t pos, size_t end)
+static inline size_t sn_liberty_find_match(sn_liberty_t* lib, size_t pos, size_t end, bool simple)
 {
     char open = lib->text[pos];
     char close = open == '(' ? ')' : '}';
@@ -303,6 +303,8 @@ static inline size_t sn_liberty_find_match(sn_liberty_t* lib, size_t pos, size_t
         }
         if (c == '\n')
             lib->line++;
+        else if (simple && (c == '{' || c == '}'))
+            return end; // retry with explicit group bounds
         else if (c == open)
             depth++;
         else if (c == close && --depth == 0)
@@ -327,17 +329,25 @@ static inline sn_liberty_span_t sn_liberty_trim(const sn_liberty_t* lib, size_t 
 // ---------------------------------------------------------------------------
 // Parser
 
-// Parses the statements in [pos, end) as children of parent. Siblings are
-// linked in file order; groups recurse into their bodies.
-static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, size_t pos, size_t end)
+// In the common case each child consumes its own closing brace and returns
+// the next position. A NULL cursor requests explicit bounds for every group.
+static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, size_t pos, size_t end,
+                                         size_t* next, size_t depth)
 {
+    // Check explicit bounds before recursing deeply into unclosed groups.
+    if (next && depth > 128) return false;
     uint32_t last = SN_LIBERTY_INVALID;
     for (;;)
     {
         pos = sn_liberty_skip_space(lib, pos, end);
         if (pos >= end)
-            return true;
+            return !next || parent == lib->root;
         char c = lib->text[pos];
+        if (next && c == '}' && parent != lib->root)
+        {
+            *next = pos + 1;
+            return true;
+        }
         if (c == ';')
         {
             pos++; // stray statement terminator
@@ -372,6 +382,8 @@ static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, siz
                     pos = sn_liberty_skip_string(lib, pos, end);
                     continue;
                 }
+                if (next && v == '{')
+                    return false;
                 if (v == ';' || v == '\n' || v == '}')
                     break;
                 if (v == '\\' && pos + 1 < end && lib->text[pos + 1] == '\n')
@@ -391,7 +403,7 @@ static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, siz
         }
         else if (pos < end && lib->text[pos] == '(')
         {
-            size_t close = sn_liberty_find_match(lib, pos, end);
+            size_t close = sn_liberty_find_match(lib, pos, end, next != NULL);
             if (close >= end)
             {
                 sn_liberty_set_error(lib, line, "unmatched '(' in \"%.*s\"", (int)(key_end - key_begin),
@@ -402,11 +414,9 @@ static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, siz
             pos = sn_liberty_skip_space(lib, close + 1, end);
             if (pos < end && lib->text[pos] == '{')
             {
-                // The match search counts the body's lines; the recursive parse
-                // counts them again from the brace, so save and restore.
                 uint32_t line_at_brace = lib->line;
-                size_t body_close = sn_liberty_find_match(lib, pos, end);
-                if (body_close >= end)
+                size_t body_close = next ? end : sn_liberty_find_match(lib, pos, end, false);
+                if (!next && body_close >= end)
                 {
                     sn_liberty_set_error(lib, line, "unmatched '{' in group \"%.*s\"", (int)(key_end - key_begin),
                                          lib->text + key_begin);
@@ -416,12 +426,10 @@ static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, siz
                 if (item == SN_LIBERTY_INVALID)
                     return false;
                 lib->items[item].value = head;
-                uint32_t line_after_body = lib->line;
-                lib->line = line_at_brace;
-                if (!sn_liberty_parse_body(lib, item, pos + 1, body_close))
+                if (!next) lib->line = line_at_brace;
+                if (!sn_liberty_parse_body(lib, item, pos + 1, body_close, next, depth + 1))
                     return false;
-                lib->line = line_after_body;
-                pos = body_close + 1;
+                pos = next ? *next : body_close + 1;
             }
             else
             {
@@ -449,28 +457,25 @@ static inline bool sn_liberty_parse_body(sn_liberty_t* lib, uint32_t parent, siz
     }
 }
 
-// Parses a library held in memory. The text is copied. Returns NULL only
-// when the object itself cannot be allocated; every other failure, including
-// later allocation failures, is reported through sn_liberty_ok() and ->error.
-static inline sn_liberty_t* sn_liberty_parse_text(const char* name, const char* text, size_t size)
+// Takes ownership of a writable text buffer including its trailing NUL.
+static inline sn_liberty_t* sn_liberty_parse_buffer(const char* name, char* text, size_t size, uint64_t hash)
 {
     sn_liberty_t* lib = (sn_liberty_t*)calloc(1, sizeof(sn_liberty_t));
     if (!lib)
+    {
+        free(text);
         return NULL;
+    }
+    lib->text = text;
     lib->path = (char*)malloc(strlen(name) + 1);
-    if (lib->path)
-        strcpy(lib->path, name);
-    lib->text = (char*)malloc(size + 1);
+    if (lib->path) strcpy(lib->path, name);
     if (!lib->path || !lib->text)
     {
         sn_liberty_set_error(lib, 0, "out of memory");
         return lib;
     }
-    strcpy(lib->path, name);
-    memcpy(lib->text, text, size);
-    lib->text[size] = 0;
     lib->size = size;
-    lib->source_hash = sn_liberty_hash_bytes(text, size);
+    lib->source_hash = hash;
     if (size > UINT32_MAX - 1)
     {
         sn_liberty_set_error(lib, 0, "file larger than 4 GB");
@@ -487,9 +492,32 @@ static inline sn_liberty_t* sn_liberty_parse_text(const char* name, const char* 
     }
     lib->line = 1;
     lib->root = sn_liberty_new_item(lib, SN_LIBERTY_GROUP, 0);
-    if (lib->root != SN_LIBERTY_INVALID)
-        sn_liberty_parse_body(lib, lib->root, 0, size);
+    size_t next = 0;
+    if (lib->root != SN_LIBERTY_INVALID && !sn_liberty_parse_body(lib, lib->root, 0, size, &next, 0))
+    {
+        // Recover the original diagnostics and treatment of unusual unquoted
+        // braces by locating group boundaries before interpreting the body.
+        free(lib->error);
+        lib->error = NULL;
+        lib->failed = false;
+        lib->line = 1;
+        lib->count = 1;
+        lib->items[lib->root].child = SN_LIBERTY_INVALID;
+        sn_liberty_parse_body(lib, lib->root, 0, size, NULL, 0);
+    }
     return lib;
+}
+
+// In-memory callers retain ownership of the original text.
+static inline sn_liberty_t* sn_liberty_parse_text(const char* name, const char* text, size_t size)
+{
+    char* copy = size < SIZE_MAX ? (char*)malloc(size + 1) : NULL;
+    if (copy)
+    {
+        memcpy(copy, text, size);
+        copy[size] = 0;
+    }
+    return sn_liberty_parse_buffer(name, copy, size, copy ? sn_liberty_hash_bytes(copy, size) : 0);
 }
 
 // The parser and the cache must hash exactly the same uncompressed bytes.
@@ -576,7 +604,12 @@ static inline char* sn_liberty_read_text(const char* path, size_t* size, const c
     if (in && fclose(in))
         *error = "read error";
     if (!*error)
-        return text;
+    {
+        // EOF was reached by a short read, so there is room for the NUL.
+        text[*size] = 0;
+        char* trimmed = (char*)realloc(text, *size + 1);
+        return trimmed ? trimmed : text;
+    }
     free(text);
     return NULL;
 }
@@ -586,8 +619,8 @@ static inline sn_liberty_t* sn_liberty_read_file(const char* path)
     size_t size;
     const char* error;
     char* text = sn_liberty_read_text(path, &size, &error);
-    sn_liberty_t* lib = text ? sn_liberty_parse_text(path, text, size) : sn_liberty_parse_text(path, "", 0);
-    free(text);
+    sn_liberty_t* lib = text ? sn_liberty_parse_buffer(path, text, size, sn_liberty_hash_bytes(text, size))
+                             : sn_liberty_parse_text(path, "", 0);
     if (lib && error)
     {
         free(lib->error);
@@ -1626,7 +1659,7 @@ typedef struct sn_lib_t
     char* names;
     uint32_t names_size, names_cap;
     uint32_t* name_buckets;
-    uint32_t name_bucket_count;
+    uint32_t name_bucket_count, name_bucket_used;
     double* doubles;
     uint32_t doubles_count, doubles_cap;
     sn_liberty_expr_t* exprs;
@@ -1741,7 +1774,39 @@ static inline const char* sn_lib_name(const sn_lib_t* model, uint32_t name)
     return name == SN_LIB_NONE ? "" : model->names + name;
 }
 
-// Interns a string and returns its offset; equal strings share one offset.
+/**Function*************************************************************
+
+  Synopsis    [Rebuilds the transient name index from the ordered string pool.]
+
+  Description [A decoded model has the pool but no buckets. Reconstruct
+               the load count on first use. Leave the old table intact
+               when a larger allocation fails.]
+
+***********************************************************************/
+static inline bool sn_lib_rehash_names(sn_lib_t* model, size_t count)
+{
+    if (count > UINT32_MAX || count > SIZE_MAX / sizeof(uint32_t)) return false;
+    uint32_t* buckets = (uint32_t*)malloc(count * sizeof(uint32_t));
+    if (!buckets) return false;
+    memset(buckets, 0xff, count * sizeof(uint32_t));
+    uint32_t used = 0;
+    for (uint32_t offset = 0; offset < model->names_size;)
+    {
+        size_t length = strlen(model->names + offset);
+        size_t slot = (size_t)sn_lib_hash_string(model->names + offset, length) & (count - 1);
+        while (buckets[slot] != SN_LIB_NONE)
+            slot = (slot + 1) & (count - 1);
+        buckets[slot] = offset;
+        offset += (uint32_t)length + 1;
+        ++used;
+    }
+    free(model->name_buckets);
+    model->name_buckets = buckets;
+    model->name_bucket_count = (uint32_t)count;
+    model->name_bucket_used = used;
+    return true;
+}
+
 // Interns a string and returns its offset; equal strings share one offset.
 // The pool may move: keep offsets, not pointers, across calls that intern.
 static inline uint32_t sn_lib_intern(sn_lib_t* model, const char* text)
@@ -1751,15 +1816,15 @@ static inline uint32_t sn_lib_intern(sn_lib_t* model, const char* text)
     size_t length = strlen(text);
     if (!model->name_bucket_count)
     {
-        uint32_t count = 1024;
-        model->name_buckets = (uint32_t*)malloc(count * sizeof(uint32_t));
-        if (!model->name_buckets)
+        size_t count = 1024, used = 0;
+        for (uint32_t i = 0; i < model->names_size; ++i)
+            used += model->names[i] == 0;
+        while (count / 2 < used && count <= UINT32_MAX / 2) count *= 2;
+        if (used >= count || !sn_lib_rehash_names(model, count))
         {
             model->out_of_memory = true;
             return SN_LIB_NONE;
         }
-        memset(model->name_buckets, 0xff, count * sizeof(uint32_t));
-        model->name_bucket_count = count;
     }
     uint64_t hash = sn_lib_hash_string(text, length);
     uint32_t bucket = (uint32_t)(hash & (model->name_bucket_count - 1));
@@ -1769,11 +1834,16 @@ static inline uint32_t sn_lib_intern(sn_lib_t* model, const char* text)
         uint32_t offset = model->name_buckets[slot];
         if (offset == SN_LIB_NONE)
         {
+            if (length >= UINT32_MAX - model->names_size)
+            {
+                model->out_of_memory = true;
+                return SN_LIB_NONE;
+            }
             if (model->names_size + length + 1 > model->names_cap)
             {
-                uint32_t cap = model->names_cap ? model->names_cap * 2 : 4096;
+                uint32_t cap = model->names_cap ? model->names_cap : 4096;
                 while (cap < model->names_size + length + 1)
-                    cap *= 2;
+                    cap = cap <= UINT32_MAX / 2 ? cap * 2 : UINT32_MAX;
                 char* names = (char*)realloc(model->names, cap);
                 if (!names)
                 {
@@ -1789,30 +1859,9 @@ static inline uint32_t sn_lib_intern(sn_lib_t* model, const char* text)
             model->name_buckets[slot] = offset;
             // Grow the table at 50% load by rehashing the pool; when the new
             // table cannot be allocated the old one keeps working, only slower.
-            uint32_t used = 0;
-            for (uint32_t i = 0; i < model->name_bucket_count; i++)
-                used += model->name_buckets[i] != SN_LIB_NONE;
-            if (used * 2 > model->name_bucket_count)
-            {
-                uint32_t count = model->name_bucket_count * 2;
-                uint32_t* buckets = (uint32_t*)malloc(count * sizeof(uint32_t));
-                if (buckets)
-                {
-                    memset(buckets, 0xff, count * sizeof(uint32_t));
-                    for (uint32_t o = 0; o < model->names_size;)
-                    {
-                        size_t l = strlen(model->names + o);
-                        uint32_t b = (uint32_t)(sn_lib_hash_string(model->names + o, l) & (count - 1));
-                        while (buckets[b] != SN_LIB_NONE)
-                            b = (b + 1) & (count - 1);
-                        buckets[b] = o;
-                        o += (uint32_t)l + 1;
-                    }
-                    free(model->name_buckets);
-                    model->name_buckets = buckets;
-                    model->name_bucket_count = count;
-                }
-            }
+            if (++model->name_bucket_used > model->name_bucket_count / 2 &&
+                model->name_bucket_count <= UINT32_MAX / 2)
+                sn_lib_rehash_names(model, 2 * model->name_bucket_count);
             return offset;
         }
         if (strcmp(model->names + offset, text) == 0)

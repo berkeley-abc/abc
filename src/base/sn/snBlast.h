@@ -2510,8 +2510,10 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
                                                                 sn_blast_plan_t* plan)
 {
     assert(module_id < hierarchy->design->modules.size);
-    assert(!hierarchy->active_modules[module_id]);
-    hierarchy->active_modules[module_id] = 1;
+    // Without a cache, abstract instances leave one frame and one slot.
+    size_t active = hierarchy->cache || !hierarchy->options.abstract_instances ? module_id : 0;
+    assert(!hierarchy->active_modules[active]);
+    hierarchy->active_modules[active] = 1;
     const sn_module_t* module = sn_design_get_module_const(hierarchy->design, module_id);
     assert(sn_module_is_topo(module));
     for (size_t i = 0; i < module->type_objects[SN_LUT].size; i++)
@@ -2794,7 +2796,7 @@ static inline sn_blast_hier_frame_t* sn_blast_hier_build_frame(sn_blast_hier_t* 
                 for (uint32_t k = 0; k < sn_obj_fanin_count(module, object); ++k)
                     hierarchy->stats.abstraction_input_bits += sn_obj_width(module, sn_obj_fanin(module, object, k));
             }
-    hierarchy->active_modules[module_id] = 0;
+    hierarchy->active_modules[active] = 0;
     return frame;
 }
 
@@ -3486,8 +3488,10 @@ static inline bool sn_blast_hier_preflight(const sn_design_t* design, sn_module_
     // absent/unsupported semantics before emitting any nodes or boundary state.
     if (design->library && !sn_library_compile(design->library))
         return false;
-    uint8_t* gate_seen = (uint8_t*)calloc(design->modules.size, 1);
-    sn_module_id_t* gate_pending = (sn_module_id_t*)malloc(design->modules.size * sizeof(*gate_pending));
+    // Abstract instances are not entered, so only the selected module is seen.
+    size_t slots = options.abstract_instances ? 1 : design->modules.size;
+    uint8_t* gate_seen = (uint8_t*)calloc(slots, 1);
+    sn_module_id_t* gate_pending = (sn_module_id_t*)malloc(slots * sizeof(*gate_pending));
     if (!gate_seen || !gate_pending)
     {
         free(gate_seen); free(gate_pending);
@@ -3495,7 +3499,7 @@ static inline bool sn_blast_hier_preflight(const sn_design_t* design, sn_module_
     }
     size_t gate_pending_count = 1;
     gate_pending[0] = top_module_id;
-    gate_seen[top_module_id] = 1;
+    gate_seen[options.abstract_instances ? 0 : top_module_id] = 1;
     bool gates_supported = true;
     bool sampled_cells = false, word_state = false;
     while (gate_pending_count && gates_supported)
@@ -3594,7 +3598,8 @@ static inline bool sn_design_blast_hier_into(const sn_design_t* design, sn_modul
     hierarchy.cache = cache;
     if (cache) { cache->reads = cache->cells = 0; cache->read_inputs = 0; }
     hierarchy.shift_uses = cache ? cache->shifts : NULL;
-    hierarchy.active_modules = cache ? cache->active : (uint8_t*)calloc(design->modules.size, sizeof(uint8_t));
+    hierarchy.active_modules = cache ? cache->active :
+        (uint8_t*)calloc(options.abstract_instances ? 1 : design->modules.size, sizeof(uint8_t));
     assert(hierarchy.active_modules);
     sn_vec_init(&hierarchy.memory_reads);
     sn_vec_init(&hierarchy.memory_writes);

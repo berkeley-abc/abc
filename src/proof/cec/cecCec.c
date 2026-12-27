@@ -541,7 +541,8 @@ static int Cec_ManVerifyInt( Gia_Man_t * pInit, Cec_ParCec_t * pPars,
     }
     if ( pPars->TimeLimit && (Abc_Clock() - clkTotal)/CLOCKS_PER_SEC >= pPars->TimeLimit )
     {
-        Gia_ManStop( pNew );
+        if ( ppReduced ) *ppReduced = pNew;
+        else Gia_ManStop( pNew );
         return -1;
     }
     // call other solver
@@ -554,7 +555,8 @@ static int Cec_ManVerifyInt( Gia_Man_t * pInit, Cec_ParCec_t * pPars,
         Abc_Print( 1, "Counter-example simulation has failed.\n" );
     if ( RetValue == 0 )
         Cec_ManPrintCexSummary( p, p->pCexComb, pPars );
-    Gia_ManStop( pNew );
+    if ( RetValue < 0 && ppReduced ) *ppReduced = pNew;
+    else Gia_ManStop( pNew );
     return RetValue;
 }
 
@@ -572,6 +574,19 @@ static int Cec_ManVerifyInt( Gia_Man_t * pInit, Cec_ParCec_t * pPars,
 int Cec_ManVerify( Gia_Man_t * pInit, Cec_ParCec_t * pPars )
 {
     return Cec_ManVerifyInt(pInit, pPars, NULL, NULL);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Runs ordinary &cec and retains the reduced pairs on unknown.]
+
+  Description [The caller owns *ppReduced when non-NULL. The solver path,
+               including the legacy fallback, is identical to Cec_ManVerify.]
+
+***********************************************************************/
+int Cec_ManVerifyWithReport( Gia_Man_t * pInit, Cec_ParCec_t * pPars, Gia_Man_t ** ppReduced )
+{
+    return Cec_ManVerifyInt(pInit, pPars, NULL, ppReduced);
 }
 
 /**Function*************************************************************

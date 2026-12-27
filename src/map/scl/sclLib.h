@@ -67,6 +67,14 @@ struct SC_DontUse_
     char **    dont_use_list;
 };
 
+typedef struct SC_LibMerge_ SC_LibMerge;
+struct SC_LibMerge_
+{
+    Vec_Str_t * vCells;       // serialized cells following the first library
+    int         nFirst;       // valid cells in the first library
+    int         nExtra;       // valid cells in vCells
+};
+
 typedef struct SC_Pair_         SC_Pair;
 struct SC_Pair_ 
 {
@@ -822,6 +830,8 @@ extern SC_Lib *      Abc_SclReadFromStr( Vec_Str_t * vOut );
 extern SC_Lib *      Abc_SclReadFromFile( char * pFileName );
 extern void          Abc_SclWriteScl( char * pFileName, SC_Lib * p );
 extern void          Abc_SclWriteLiberty( char * pFileName, SC_Lib * p );
+extern int           Abc_SclMergeCollect( SC_Lib * pFirst, SC_Lib * pNext, SC_LibMerge * pMerge );
+extern SC_Lib *      Abc_SclMergeFinish( SC_Lib * pFirst, SC_LibMerge * pMerge );
 extern SC_Lib *      Abc_SclMergeLibraries( SC_Lib * pLib1, SC_Lib * pLib2, int fUsePrefix );
 /*=== sclLibUtil.c ===============================================================*/
 extern int           Abc_SclHashCells( SC_Lib * p );

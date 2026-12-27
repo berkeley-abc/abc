@@ -362,6 +362,7 @@ struct Cec_ParSimGen_t_
 
 /*=== cecCec.c ==========================================================*/
 extern int           Cec_ManVerify( Gia_Man_t * p, Cec_ParCec_t * pPars );
+extern int           Cec_ManVerifyWithReport( Gia_Man_t * p, Cec_ParCec_t * pPars, Gia_Man_t ** ppReduced );
 extern int           Cec_ManVerifyWithLimits( Gia_Man_t * p, Cec_ParCec_t * pPars,
                                              Cec_ParLimit_t * pLimits, Gia_Man_t ** ppReduced );
 extern int           Cec_ManVerifyTwo( Gia_Man_t * p0, Gia_Man_t * p1, int fVerbose );

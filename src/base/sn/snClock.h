@@ -38,6 +38,16 @@ typedef struct sn_clock_options_t
     // each state's guarded update AND trigger function. Not a time-step model,
     // sequential AIG, or delta-cycle/glitch proof. Requires transition + names.
     bool state_actions;
+    bool cec; // compare async actions as functions, allow stateless designs
+    bool physical_names; // ignore logical aliases on physical cells
+    bool* opaque_used; // record actual opaque cuts separately from proved children
+    bool module_cuts; // caller proves paired child definitions separately
+    int (*prove_exclusion)(void*, Gia_Man_t*, int, int); // 1 proved, 0 overlap, -1 unknown
+    bool (*resolve_loop)(void*, Gia_Man_t*, int*, const sn_blast_boundary_t*, int*, int*);
+    void* exclusion_context;
+    // Optional structure of the named top ports and instance pins, inputs
+    // then outputs: name index, instance or -1, port index, bit.
+    Vec_Int_t* port_refs[2];
     // Complementary views for one shared primary reset: 1 = reset actions;
     // 2 = outputs/actions with every asynchronous state proved asserted.
     unsigned reset_mode;
@@ -56,7 +66,7 @@ typedef struct sn_clock_options_t
 typedef struct sn_clock_state_t
 {
     uint32_t occurrence, object, bit;
-    int next, clock, phase, async_control, async_value;
+    int next, clock, phase, async_control, async_value, collision;
     bool cell, explicit_init, latch, async_state;
 } sn_clock_state_t;
 
@@ -85,6 +95,21 @@ static inline bool sn_clock_names_unique(Vec_Ptr_t* names)
     }
     sn_name_mgr_destroy(&seen);
     return unique;
+}
+
+// With module cuts every boundary object belongs to the selected module.
+// One slot then replaces a table over all definitions.
+static inline size_t sn_clock_slot(const sn_module_t* module, bool single)
+{
+    return single ? 0 : module->id;
+}
+
+static inline void sn_clock_port_ref(Vec_Int_t* refs, int index, sn_obj_id_t inst,
+                                     const sn_blast_boundary_bit_t* bit)
+{
+    if (!refs) return;
+    Vec_IntPushTwo(refs, index, inst == SN_INVALID_ID ? -1 : (int)inst);
+    Vec_IntPushTwo(refs, (int)bit->port, (int)bit->signal.bit);
 }
 
 // Local conversion avoids modifying either ABC workspace during preflight.
@@ -147,6 +172,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     int* final_roots = NULL;
     signed char** phase_maps = NULL;
     sn_name_id_t** state_name_maps = NULL;
+    size_t map_slots = 0;
     *reason = NULL;
     if (options.clock_input) *options.clock_input = -1;
     if (options.clock_edge) *options.clock_edge = -1;
@@ -176,6 +202,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         // Check the unconstrained control cones before applying the cofactor.
         check.reset_mode = 1; check.pi_values = NULL; check.pi_count = 0;
         check.init_bits = NULL; check.sec_state_keys = check.sec_display_names = NULL;
+        check.port_refs[0] = check.port_refs[1] = NULL;
         check.clock_input = check.clock_edge = NULL;
         reset = sn_design_clock_abstract(design, top, check, NULL, reason);
         if (!reset) goto cleanup;
@@ -185,11 +212,12 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     blast.opaque_sequential_gates = true;
     blast.probe_all_register_controls = true;
     blast.flatten_latch_modules = options.state_actions;
+    blast.abstract_instances = options.module_cuts;
     mini = sn_design_blast_hier_boundary_options(design, top, blast, &stats, &boundary);
     if (!mini) { *reason = "combinational preflight extraction failed"; goto cleanup; }
     source = sn_clock_from_mini(mini);
     if (!source) { *reason = "allocation failure converting extraction"; goto cleanup; }
-    if (report)
+    if (report && (!options.cec || options.verbose))
     {
         size_t native_bits = 0, native_latch_bits = 0, ff_cells = 0, latch_cells = 0, macros = 0, loop_bits = 0;
         for (size_t i = 0; i < boundary.registers.size; ++i)
@@ -214,10 +242,13 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 native_bits, ff_cells, native_latch_bits, latch_cells, macros,
                 (unsigned long long)stats.memory_count, loop_bits);
     }
-    phase_maps = (signed char**)calloc(design->modules.size, sizeof(*phase_maps));
-    state_name_maps = (sn_name_id_t**)calloc(design->modules.size, sizeof(*state_name_maps));
+    if (options.module_cuts && boundary.occurrences.size != 1)
+    { *reason = "module cuts must leave a single occurrence"; goto cleanup; }
+    map_slots = options.module_cuts ? 1 : design->modules.size;
+    phase_maps = (signed char**)calloc(map_slots, sizeof(*phase_maps));
+    state_name_maps = (sn_name_id_t**)calloc(map_slots, sizeof(*state_name_maps));
     if (!phase_maps || !state_name_maps) { *reason = "allocation failure indexing state correspondence"; goto cleanup; }
-    if (stats.memory_count || (stats.multiplier_count && !options.allow_macros))
+    if (stats.memory_count || (stats.multiplier_count && !options.allow_macros && !options.module_cuts))
     { *reason = "memory or arithmetic macro cuts prevent a closed clock model"; goto cleanup; }
     Vec_IntFill(aliases, Gia_ManCiNum(source), -1);
     for (size_t i = 0; i < boundary.cis.size; ++i)
@@ -297,7 +328,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             sn_obj_id_t init = sn_obj_reg_init_data(module, reg->reg_out);
             sn_obj_id_t mask = sn_obj_reg_init_mask(module, reg->reg_out);
             bool explicit_init = init != SN_INVALID_ID && (mask == SN_INVALID_ID || sn_const_bit(module, mask, bit));
-            int phase = explicit_init && sn_const_bit(module, init, bit);
+            int phase = !options.cec && explicit_init && sn_const_bit(module, init, bit);
             int state = Gia_ManAppendCi(source) ^ (options.sec_raw ? 0 : phase);
             int next = sn_clock_co(source, reg->co_begin + bit);
             sn_clock_state_t* record;
@@ -319,6 +350,19 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             record->clock = clock; record->phase = phase;
             record->cell = false; record->explicit_init = explicit_init;
             record->latch = latch;
+            if (options.cec)
+            {
+                // A logical async load has a value only while asserted. Do
+                // not constrain D during that interval or lose reset polarity.
+                int a = flags & SN_REG_SET_ASYNC ? set : 0;
+                int b = flags & SN_REG_RESET_ASYNC ? reset : 0;
+                int value = reg->control_co_begin[SN_REG_RESET_VALUE] == SN_INVALID_ID ? 0 :
+                    sn_clock_co(source, reg->control_co_begin[SN_REG_RESET_VALUE] + bit);
+                record->collision = Gia_ManHashAnd(source, a, b);
+                record->async_control = Gia_ManHashOr(source, a, b);
+                record->async_value = Gia_ManHashOr(source, a, Gia_ManHashAnd(source, b, value));
+                record->next = Gia_ManHashMux(source, record->async_control, record->async_value, record->next);
+            }
             if (options.reset_mode && (flags & (SN_REG_SET_ASYNC | SN_REG_RESET_ASYNC)))
             {
                 record->async_state = true;
@@ -345,18 +389,22 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             // modules. -u authorizes declared opaque macros, not implicitly
             // dropping known behavioral state just because it sits in a child.
             const sn_module_t* child = sn_design_get_module_const(design, primitive->module);
+            if (options.module_cuts && !sn_module_is_blackbox(child)) continue;
             if (!sn_module_is_blackbox(child))
             { *reason = "behavioral module cut (including native latches) is not a declared opaque macro"; goto cleanup; }
-            if (options.allow_macros) continue;
+            if (options.allow_macros)
+            {
+                if (options.opaque_used) *options.opaque_used = true;
+                continue;
+            }
         }
         if (primitive->module != SN_INVALID_ID || sn_obj_type(module, primitive->inst) != SN_GATE)
         { *reason = "opaque macro prevents a closed clock model"; goto cleanup; }
         cell = sn_obj_gate_id(module, primitive->inst);
         if (!sn_library_seq_info(design->library, cell, &info))
         { sn_seq_info_destroy(&info); *reason = "allocation failure deriving cell descriptor"; goto cleanup; }
-        // Asynchronous projections may be admitted only after the composed
-        // input constraints prove BOTH controls inactive; collision states
-        // are then unreachable under this explicit contract.
+        // Ordinary clock views require both controls inactive. CEC instead
+        // checks the two control functions and rejects potential collisions.
         if (!sn_seq_proof_eligible(&info, options.state_actions))
         { *reason = info.abstract_reason; sn_seq_info_destroy(&info); goto cleanup; }
         if (options.reset_mode && (info.latch ||
@@ -383,16 +431,17 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         // encoding, not a behavioral assumption; transition CEC checks the
         // resulting correspondence. Index sparse attributes once per module.
         int phase = sn_seq_projection(&info.graph, info.graph.roots[SN_SEQ_OUTPUT], &oom) & 1;
-        if (!phase_maps[module->id])
+        size_t slot = sn_clock_slot(module, options.module_cuts);
+        if (!phase_maps[slot])
         {
-            phase_maps[module->id] = sn_module_state_phase_map(module);
-            if (!phase_maps[module->id])
+            phase_maps[slot] = sn_module_state_phase_map(module);
+            if (!phase_maps[slot])
             { ABC_FREE(values); sn_seq_info_destroy(&info); *reason = "allocation failure indexing state phases"; goto cleanup; }
         }
-        if (phase_maps[module->id][primitive->inst] == -2)
+        if (phase_maps[slot][primitive->inst] == -2)
         { ABC_FREE(values); sn_seq_info_destroy(&info); *reason = "ambiguous or malformed sn_state_phase correspondence"; goto cleanup; }
-        if (phase_maps[module->id][primitive->inst] >= 0)
-            phase = phase_maps[module->id][primitive->inst];
+        if (phase_maps[slot][primitive->inst] >= 0)
+            phase = phase_maps[slot][primitive->inst];
         int state = Gia_ManAppendCi(source);
         Vec_IntPush(aliases, -1);
         values[inputs + 1] = state ^ (options.sec_raw ? 0 : phase);
@@ -419,6 +468,17 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         record->clock = values[clk >> 1] ^ (clk & 1); record->phase = phase;
         record->cell = true; record->explicit_init = false;
         record->latch = info.latch;
+        if (options.cec)
+        {
+            // Both Liberty controls were translated in clear, preset order.
+            // A logical one is a physical zero for a complemented encoding.
+            int clear = Vec_IntEntry(asyncs, Vec_IntSize(asyncs)-2);
+            int preset = Vec_IntEntry(asyncs, Vec_IntSize(asyncs)-1);
+            record->collision = Gia_ManHashAnd(source, clear, preset);
+            record->async_control = Gia_ManHashOr(source, clear, preset);
+            record->async_value = phase ? clear : preset;
+            record->next = Gia_ManHashMux(source, record->async_control, record->async_value, record->next);
+        }
         if (options.reset_mode && (info.state->clear != SN_LIB_NONE || info.state->preset != SN_LIB_NONE))
         {
             sn_expr_lit_t control = info.graph.roots[info.state->clear != SN_LIB_NONE ? SN_SEQ_CLEAR : SN_SEQ_PRESET];
@@ -433,12 +493,25 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         sn_seq_info_destroy(&info);
         if (oom) { *reason = "allocation failure recognizing state phase"; goto cleanup; }
     }
-    if (!states.size && !options.sec_raw) { *reason = "no state to abstract"; goto cleanup; }
+    if (options.cec && !outputs && !states.size)
+    { *reason = "no observable outputs or state actions"; goto cleanup; }
+    if (options.cec && states.size > (size_t)(INT_MAX - outputs) / 5)
+    { *reason = "too many CEC state actions"; goto cleanup; }
+    if (!states.size && !options.sec_raw && !options.cec) { *reason = "no state to abstract"; goto cleanup; }
     for (size_t i = 0; i < states.size; ++i)
         Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).next);
     for (size_t i = 0; i < states.size; ++i)
         Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).clock);
-    Vec_IntAppend(roots, asyncs);
+    if (options.cec)
+    {
+        for (size_t i = 0; i < states.size; ++i)
+            Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).async_control);
+        for (size_t i = 0; i < states.size; ++i)
+            Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).async_value);
+        for (size_t i = 0; i < states.size; ++i)
+            Vec_IntPush(roots, sn_vec_at(sn_clock_state_t, &states, i).collision);
+    }
+    else Vec_IntAppend(roots, asyncs);
     if (options.reset_mode)
     {
         if (states.size > (size_t)(INT_MAX - Vec_IntSize(roots)) / 2)
@@ -450,6 +523,23 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     }
     Gia_ManHashStop(source);
     joined = sn_gia_substitute_cis_tracked(source, Vec_IntArray(aliases), Vec_IntArray(roots), Vec_IntSize(roots), reason, &cycle_ci, unused_cis);
+    while (!joined && options.cec && options.resolve_loop && cycle_ci >= 0 && (size_t)cycle_ci < boundary.cis.size &&
+           sn_vec_at(sn_blast_boundary_bit_t, &boundary.cis, cycle_ci).kind == SN_BLAST_BOUNDARY_LOOP_OUTPUT)
+    {
+        int cut = cycle_ci, width = 1;
+        if (!options.resolve_loop(options.exclusion_context, source, Vec_IntArray(aliases), &boundary, &cut, &width)) break;
+        // A zero width reports a cut made without a proof, for matching only.
+        if (report && width)
+        {
+            bool canonical = true;
+            char* name = sn_blast_boundary_bit_name(design, &boundary,
+                &sn_vec_at(sn_blast_boundary_bit_t, &boundary.cis, cut), &canonical);
+            fprintf(report, "@cec: proved feedback independence for %d bit%s starting at %s.\n",
+                    width, width == 1 ? "" : "s", name ? name : "unnamed LOOP bit");
+            free(name);
+        }
+        joined = sn_gia_substitute_cis_tracked(source, Vec_IntArray(aliases), Vec_IntArray(roots), Vec_IntSize(roots), reason, &cycle_ci, unused_cis);
+    }
     if (joined && report)
     {
         int unused_loops = 0, ci, index;
@@ -457,7 +547,16 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             if ((size_t)ci < boundary.cis.size &&
                 sn_vec_at(sn_blast_boundary_bit_t, &boundary.cis, ci).kind == SN_BLAST_BOUNDARY_LOOP_OUTPUT)
                 ++unused_loops;
-        fprintf(report, "Cone-of-influence reduction: %d unobserved LOOP bits omitted; their cycles are not checked. CLOSED refers only to the retained behavior.\n", unused_loops);
+        if (options.cec)
+        {
+            size_t latches = 0;
+            for (size_t i = 0; i < states.size; ++i)
+                latches += sn_vec_at(sn_clock_state_t, &states, i).latch;
+            fprintf(report, "@cec: %d PI, %d PO, %zu FF, %zu latch, %d cut inputs checked, %d shared cut outputs, %d unobserved LOOP bits omitted.\n",
+                    primary_inputs, outputs - macro_outputs, states.size - latches, latches, macro_outputs, macro_inputs, unused_loops);
+        }
+        else
+            fprintf(report, "Cone-of-influence reduction: %d unobserved LOOP bits omitted; their cycles are not checked. CLOSED refers only to the retained behavior.\n", unused_loops);
     }
     if (!joined)
     {
@@ -502,14 +601,30 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         if (options.clock_input) *options.clock_input = clock_ci;
         if (options.clock_edge) *options.clock_edge = common_clock & 1;
     }
-    for (int i = 0; !options.reset_mode && i < Vec_IntSize(asyncs); ++i)
+    // A tied inactive pin may only become constant after LOOPs are joined.
+    // Check residual collisions separately on each design, without -R.
+    if (options.cec)
+        for (size_t i = 0; i < states.size; ++i)
+            if (sn_clock_co(joined, (uint32_t)(outputs + 4 * states.size + i)) != 0)
+            {
+                int proved = options.prove_exclusion ? options.prove_exclusion(options.exclusion_context,
+                             joined, outputs + 4 * (int)states.size, (int)states.size) : -1;
+                if (proved != 1)
+                {
+                    *reason = proved ? "cannot exclude simultaneous asynchronous clear and preset" :
+                                       "simultaneous asynchronous clear and preset are possible";
+                    goto cleanup;
+                }
+                break;
+            }
+    for (int i = 0; !options.cec && !options.reset_mode && i < Vec_IntSize(asyncs); ++i)
         if (sn_clock_co(joined, (uint32_t)(outputs + 2 * states.size + i)) != 0)
         { *reason = "asynchronous controls are not proved inactive under the supplied input constraints"; goto cleanup; }
     final_aliases = ABC_ALLOC(int, Gia_ManCiNum(joined));
     if (states.size > (size_t)(INT_MAX - outputs) / (options.state_actions ? 2 : 1))
     { *reason = "state proof output count exceeds the AIG limit"; goto cleanup; }
     named_outputs = options.reset_mode == 1 ? 0 : outputs;
-    final_outputs = named_outputs + (int)states.size * (options.state_actions ? 2 : 1);
+    final_outputs = named_outputs + (int)states.size * (options.cec ? 4 : options.state_actions ? 2 : 1);
     final_roots = ABC_ALLOC(int, final_outputs);
     if (!final_aliases || !final_roots) { *reason = "allocation failure finalizing clock model"; goto cleanup; }
     for (int i = 0; i < Gia_ManCiNum(joined); ++i) final_aliases[i] = -1;
@@ -568,6 +683,8 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             if (bit->kind != SN_BLAST_BOUNDARY_TOP_PI) continue;
             bool canonical = true;
             char* name = sn_blast_boundary_bit_name(design, &boundary, bit, &canonical);
+            if (options.cec && !canonical)
+            { free(name); *reason = "missing primary input identity"; goto cleanup; }
             int value = Vec_IntEntry(aliases, (int)i);
             bool clock = value < 0 && retained == clock_index;
             if (report && (options.verbose || value >= 0))
@@ -578,6 +695,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             {
                 char* label = ABC_ALLOC(char, strlen(name) + 4);
                 sprintf(label, "pi:%s", name);
+                sn_clock_port_ref(options.port_refs[0], Vec_PtrSize(result->vNamesIn), SN_INVALID_ID, bit);
                 Vec_PtrPush(result->vNamesIn, label);
             }
             retained += value < 0;
@@ -590,8 +708,11 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             if (bit->kind != SN_BLAST_BOUNDARY_TOP_PO) continue;
             bool canonical = true;
             char* name = sn_blast_boundary_bit_name(design, &boundary, bit, &canonical);
+            if (options.cec && !canonical)
+            { free(name); *reason = "missing primary output identity"; goto cleanup; }
             char* label = ABC_ALLOC(char, strlen(name) + 4);
             sprintf(label, "po:%s", name);
+            sn_clock_port_ref(options.port_refs[1], Vec_PtrSize(result->vNamesOut), SN_INVALID_ID, bit);
             Vec_PtrPush(result->vNamesOut, label);
             free(name);
         }
@@ -605,11 +726,21 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                     sn_vec_at(sn_blast_primitive_t, &boundary.primitives, bit->owner).module == SN_INVALID_ID) continue;
                 bool canonical = true;
                 char* name = sn_blast_boundary_bit_name(design, &boundary, bit, &canonical);
-                char* label = ABC_ALLOC(char, strlen(name) + 9);
+                const sn_blast_primitive_t* prim = &sn_vec_at(sn_blast_primitive_t, &boundary.primitives, bit->owner);
+                const sn_module_t* child = sn_design_get_module_const(design, prim->module);
+                const char* type = options.cec && sn_module_is_blackbox(child) ?
+                    sn_name_get(&design->names, child->name) : NULL;
+                if (options.cec && !canonical)
+                { free(name); *reason = "missing instance or pin identity"; goto cleanup; }
+                char* label = ABC_ALLOC(char, strlen(name) + 16 + (type ? strlen(type) + 24 : 0));
                 if ( !label ) abort();
-                sprintf(label, "%s:%s", direction ? "cut-out" : "cut-in", name);
+                if (type) sprintf(label, "%s:%zu:%s:%s", direction ? "cut-out" : "cut-in", strlen(type), type, name);
+                else if (options.module_cuts) sprintf(label, "%s:%s", direction ? "child-input" : "child-output", name);
+                else sprintf(label, "%s:%s", direction ? "cut-out" : "cut-in", name);
+                sn_clock_port_ref(options.port_refs[direction],
+                    Vec_PtrSize(direction ? result->vNamesOut : result->vNamesIn), prim->inst, bit);
                 Vec_PtrPush(direction ? result->vNamesOut : result->vNamesIn, label);
-                if (report) fprintf(report, "macro-cut: %s\n", label);
+                if (report && (!options.cec || options.verbose)) fprintf(report, "macro-cut: %s\n", label);
                 free(name);
             }
         }
@@ -632,11 +763,12 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 const sn_clock_state_t* state = &sn_vec_at(sn_clock_state_t, &states, i);
                 const sn_blast_occurrence_t* occurrence = &sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, state->occurrence);
                 const sn_module_t* module = sn_design_get_module_const(design, occurrence->module);
-                if (!state_name_maps[module->id])
-                    state_name_maps[module->id] = sn_module_attribute_name_map(module, SN_ATTRIBUTE_MAP_SEC_IDENTITY, true);
-                if (!state_name_maps[module->id])
+                size_t slot = sn_clock_slot(module, options.module_cuts);
+                if (!state_name_maps[slot])
+                    state_name_maps[slot] = sn_module_attribute_name_map(module, SN_ATTRIBUTE_MAP_SEC_IDENTITY, true);
+                if (!state_name_maps[slot])
                 { *reason = "allocation failure indexing SEC identities"; goto cleanup; }
-                sn_name_id_t id = state_name_maps[module->id][state->object];
+                sn_name_id_t id = state_name_maps[slot][state->object];
                 sn_blast_name_t name = {NULL, 0, 0};
                 bool canonical = true;
                 sn_vec_t chain;
@@ -651,11 +783,12 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                     const sn_blast_occurrence_t* child = &sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, sn_vec_at(uint32_t, &chain, j));
                     const sn_module_t* parent = sn_design_get_module_const(design,
                         sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, child->parent_occurrence).module);
-                    if (!state_name_maps[parent->id])
-                        state_name_maps[parent->id] = sn_module_attribute_name_map(parent, SN_ATTRIBUTE_MAP_SEC_IDENTITY, true);
-                    if (!state_name_maps[parent->id])
+                    size_t above = sn_clock_slot(parent, options.module_cuts);
+                    if (!state_name_maps[above])
+                        state_name_maps[above] = sn_module_attribute_name_map(parent, SN_ATTRIBUTE_MAP_SEC_IDENTITY, true);
+                    if (!state_name_maps[above])
                     { canonical = false; *reason = "allocation failure indexing SEC instance identities"; break; }
-                    sn_name_id_t path = state_name_maps[parent->id][child->parent_inst];
+                    sn_name_id_t path = state_name_maps[above][child->parent_inst];
                     if (path >= SN_INVALID_ID - 1) { canonical = false; break; }
                     sn_blast_name_append(&name, sn_name_get(&design->names, path));
                     sn_blast_name_append(&name, ".");
@@ -679,9 +812,10 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 bool canonical = true;
                 sn_blast_occurrence_path(design, &boundary, state->occurrence, &name, &canonical);
                 sn_name_id_t logical_name = SN_INVALID_ID;
-                if (!state_name_maps[module->id])
-                    state_name_maps[module->id] = sn_module_state_name_map(module);
-                if (!state_name_maps[module->id])
+                size_t slot = sn_clock_slot(module, options.module_cuts);
+                if (!state_name_maps[slot])
+                    state_name_maps[slot] = sn_module_state_name_map(module);
+                if (!state_name_maps[slot])
                 {
                     free(name.text);
                     *reason = "allocation failure indexing logical state names";
@@ -689,7 +823,8 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 }
                 if (state->cell)
                 {
-                    logical_name = state_name_maps[module->id][state->object];
+                    if (!options.physical_names)
+                        logical_name = state_name_maps[slot][state->object];
                     if (logical_name == SN_INVALID_ID - 1)
                     { free(name.text); *reason = "ambiguous or malformed sn_state_name correspondence"; goto cleanup; }
                 }
@@ -697,7 +832,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                     sn_blast_name_append(&name, sn_name_get(&design->names, logical_name));
                 else if (!state->cell && sn_obj_name_id(module, state->object) != SN_INVALID_ID)
                 {
-                    char* bit_name = sn_register_bit_name(module, state->object, state_name_maps[module->id], state->bit);
+                    char* bit_name = sn_register_bit_name(module, state->object, state_name_maps[slot], state->bit);
                     if (!bit_name)
                     {
                         free(name.text);
@@ -710,7 +845,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 else
                 {
                     sn_blast_name_object(module, state->object, state->cell ? "cell" : "reg", &name, &canonical);
-                    sn_blast_name_append_bit(&name, state->bit);
+                    if (!options.cec || !state->cell) sn_blast_name_append_bit(&name, state->bit);
                 }
                 if (!canonical)
                 { free(name.text); *reason = "named state correspondence requires unique source identities"; goto cleanup; }
@@ -745,6 +880,16 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 sprintf(label, "%s:%s", options.reset_mode == 1 ? "ff-reset-value" : state->latch ? "latch-gate" : "ff-clock", identity);
                 Vec_PtrPush(result->vNamesOut, label);
             }
+        if (options.cec)
+            for (int value = 0; value < 2; ++value)
+                for (size_t i = 0; i < states.size; ++i)
+                {
+                    const char* action = (const char*)Vec_PtrEntry(result->vNamesOut, named_outputs + (int)i);
+                    const char* identity = strchr(action, ':') + 1;
+                    char* label = ABC_ALLOC(char, strlen(identity) + 16);
+                    sprintf(label, "async-%s:%s", value ? "value" : "active", identity);
+                    Vec_PtrPush(result->vNamesOut, label);
+                }
     }
     if (!sn_clock_names_unique(result->vNamesIn) || !sn_clock_names_unique(result->vNamesOut))
     { *reason = "duplicate boundary names; preserve generated-scope identities before clock abstraction"; goto cleanup; }
@@ -754,7 +899,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             const sn_clock_state_t* state = &sn_vec_at(sn_clock_state_t, &states, i);
             Vec_StrPush(options.init_bits, state->explicit_init ? (char)('0' + state->phase) : 'x');
         }
-    if (report)
+    if (report && (!options.cec || options.verbose))
     {
         fprintf(report, "%s: %s %s; %zu state bits, %d data inputs, %d outputs; LOOPs joined.\n",
                 options.state_actions ? "State action relation" : "Clock abstraction",
@@ -779,6 +924,8 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                         sn_clock_co(joined, (uint32_t)(offset + states.size + i)), state->phase);
             }
         }
+        else if (options.cec)
+            fprintf(report, "CEC checks free corresponding state, updates, triggers, asynchronous activity and forced values.\n");
         else if (options.state_actions)
             fprintf(report, "Contract: corresponding state, outputs, guarded updates and typed clock/gate functions; arbitrary clocks; constant input constraints; async controls inactive. NOT a time-step/settling model or glitch/timing proof.\n");
         else
@@ -804,12 +951,12 @@ cleanup:
     ABC_FREE(final_roots);
     if (phase_maps)
     {
-        for (size_t i = 0; i < design->modules.size; ++i) free(phase_maps[i]);
+        for (size_t i = 0; i < map_slots; ++i) free(phase_maps[i]);
         free(phase_maps);
     }
     if (state_name_maps)
     {
-        for (size_t i = 0; i < design->modules.size; ++i) free(state_name_maps[i]);
+        for (size_t i = 0; i < map_slots; ++i) free(state_name_maps[i]);
         free(state_name_maps);
     }
     if (source) Gia_ManStop(source);

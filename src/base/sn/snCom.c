@@ -134,6 +134,7 @@ static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandGen( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandCollapse( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandOptArith( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Sn_CommandWrapArith( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandOptMux4( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandRetime( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandCheck( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -172,7 +173,7 @@ Sn_Man_t * Sn_AbcGetMan( Abc_Frame_t * pAbc )
   Synopsis    [Destroys the manager, optional attachment and owned design.]
 
 ***********************************************************************/
-static void Sn_ManFree( Sn_Man_t * p )
+void Sn_ManFree( Sn_Man_t * p )
 {
     if ( p == NULL )
         return;
@@ -180,6 +181,8 @@ static void Sn_ManFree( Sn_Man_t * p )
         sn_blast_boundary_destroy( &p->Boundary );
     if ( p->pExtra ) p->pExtraHooks->destroy(p->pExtra);
     sn_design_destroy( p->pDesign );
+    sn_design_destroy( p->pCecSpec );
+    Sn_CecLowerFree( p->vCecLower );
     sn_vec_destroy( &p->TargetModels );
     Vec_IntFreeP(&p->vCecDescriptor);
     ABC_FREE( p );
@@ -199,6 +202,21 @@ static void Sn_AbcUpdateMan( Abc_Frame_t * pAbc, Sn_Man_t * p )
     {
         sn_vec_dup(Sn_TargetIdentity_t, &p->TargetModels, &pOld->TargetModels);
         p->TargetGenlibSignature = pOld->TargetGenlibSignature;
+    }
+    // Reads start at revision one. Successful copy-on-write edits can keep
+    // the old design as the reference without copying it again.
+    if ( p && pOld && p->Revision > 1 )
+        p->CecWrap = pOld->CecWrap;
+    if ( p && pOld && p->Revision > 1 && pOld->fCecSave &&
+         (pOld->pCecSpec || pOld->Revision == pOld->CecReadRevision) )
+    {
+        p->fCecSave = 1;
+        p->CecTop = pOld->pCecSpec ? pOld->CecTop : pOld->Top;
+        p->pCecSpec = pOld->pCecSpec ? pOld->pCecSpec : pOld->pDesign;
+        if ( pOld->pCecSpec ) pOld->pCecSpec = NULL;
+        else pOld->pDesign = NULL;
+        p->vCecLower = pOld->vCecLower;
+        pOld->vCecLower = NULL;
     }
     Sn_ManFree( Sn_AbcGetMan(pAbc) );
     pAbc->pAbcSn = p;
@@ -220,7 +238,7 @@ static Sn_Man_t * Sn_ManAlloc( sn_design_t * pDesign, sn_module_id_t Top )
     p->pDesign = pDesign;
     p->Top = Top;
     p->Name = sn_design_get_module_const( pDesign, Top )->name;
-    p->Revision = 1;
+    p->Revision = p->CecReadRevision = 1;
     for ( i = 0; i < pDesign->modules.size; i++ )
         if ( !(sn_design_get_module_const(pDesign, (sn_module_id_t)i)->flags & SN_MODULE_PRIMITIVE) &&
              sn_module_is_technology_primitive(sn_design_get_module_const(pDesign, (sn_module_id_t)i)) )
@@ -544,7 +562,7 @@ usage:
     return 1;
 }
 
-static Sn_Man_t * Sn_ManReadBinary( const char * pFileName, const char * pTopName, FILE * pError )
+Sn_Man_t * Sn_ManReadBinary( const char * pFileName, const char * pTopName, FILE * pError )
 {
     sn_design_t * pDesign;
     sn_module_id_t Top;
@@ -1282,12 +1300,14 @@ void Sn_Init( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9", "&sec", Sn_CommandSec, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@slang", Sn_CommandSlang, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@gen", Sn_CommandGen, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@cec",   Sn_CommandCec,   0 );
     Cmd_CommandAdd( pAbc, "New word level", "@read",  Sn_CommandRead,  0 );
     Cmd_CommandAdd( pAbc, "New word level", "@check", Sn_CommandCheck, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@aig_cost", Sn_CommandAigCost, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@partition", Sn_CommandPartition, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@collapse", Sn_CommandCollapse, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@opt_arith", Sn_CommandOptArith, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@wrap_arith", Sn_CommandWrapArith, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@opt_mux4", Sn_CommandOptMux4, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@retime", Sn_CommandRetime, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@map_mem", Sn_CommandMapMem, 0 );
@@ -1557,7 +1577,7 @@ static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv )
     int c, fVerbose = 0, fPreserve = 0, nFiles, i;
     memset(&Options, 0, sizeof(Options));
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "MFDBIpvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "MFDBIpsvh")) != EOF )
     {
         switch ( c )
         {
@@ -1587,6 +1607,9 @@ static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv )
             break;
         case 'p':
             fPreserve ^= 1;
+            break;
+        case 's':
+            Options.fStrictModules ^= 1;
             break;
         case 'B':
             if (globalUtilOptind >= argc) goto usage;
@@ -1629,7 +1652,7 @@ static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv )
 usage:
     Vec_PtrFree( vDefines );
     Vec_PtrFree( vBlackboxes );
-    Abc_Print( -2, "usage: @slang [-M <module>] [-D <definition>] [-B <module>] [-F <file>] [-pvh] <file_name>...\n" );
+    Abc_Print( -2, "usage: @slang [-M <module>] [-D <definition>] [-B <module>] [-F <file>] [-psvh] <file_name>...\n" );
     Abc_Print( -2, "\t         reads Verilog or SystemVerilog using the external sn frontend\n" );
     Abc_Print( -2, "\t         accepts plain and gzip-compressed sources (.v.gz, .sv.gz)\n" );
     Abc_Print( -2, "\t         based on Mike Popoloski's slang: https://github.com/MikePopoloski/slang\n" );
@@ -1637,9 +1660,47 @@ usage:
     Abc_Print( -2, "\t-D def  : define one macro as NAME or NAME=value; may be repeated\n" );
     Abc_Print( -2, "\t-B name : import a declared module as an opaque black box; may be repeated\n" );
     Abc_Print( -2, "\t-F file : add another Verilog/SystemVerilog input file\n" );
-    Abc_Print( -2, "\t-p      : preserve constant and unused state for positional CEC [default = no]\n" );
+    Abc_Print( -2, "\t-p      : preserve constant and unused state for CEC [default = no]\n" );
+    Abc_Print( -2, "\t-s      : reject undeclared modules during import [default = no]\n" );
     Abc_Print( -2, "\t-v      : print the external command and frontend timing\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Preserves named arithmetic operators as real child modules.]
+
+***********************************************************************/
+static int Sn_CommandWrapArith( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Sn_Man_t * p = Sn_AbcGetMan(pAbc), * pWork;
+    int c, Mode = SN_WRAP_MUL, Status;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "arh")) != EOF )
+    {
+        if ( c == 'a' ) Mode ^= SN_WRAP_ADD;
+        else if ( c == 'r' ) Mode ^= SN_WRAP_MOD;
+        else goto usage;
+    }
+    if ( argc != globalUtilOptind ) goto usage;
+    if ( !p ) { Abc_Print(-1, "There is no current SN design.\n"); return 1; }
+    if ( p->CecWrap ) { Abc_Print(-1, "Arithmetic operators have already been wrapped.\n"); return 1; }
+    pWork = Sn_ManDup(p);
+    if ( !pWork ) return 1;
+    Status = Sn_CecWrapArith(pWork->pDesign, &pWork->Top, Mode, Abc_FrameReadOut(pAbc), Abc_FrameReadErr(pAbc));
+    if ( Status <= 0 ) { Sn_ManFree(pWork); return Status < 0; }
+    Sn_ManAdvanceRevision(pWork);
+    Sn_AbcUpdateMan(pAbc, pWork);
+    pWork->CecWrap = Mode;
+    return 0;
+usage:
+    Abc_Print(-2, "usage: @wrap_arith [-arh]\n"
+                  "\t       place multipliers in named modules before hierarchical synthesis\n"
+                  "\t-a   : toggle wrapping binary adders too [default = no]\n"
+                  "\t-r   : toggle wrapping remainder operators too [default = no]\n"
+                  "\t-h   : print the command usage\n"
+                  "\tExample: @cec -S; @wrap_arith -a; @cec -e -T 15; @map_ff; @map_cell -N 2 -r; @cec -H -k\n");
     return 1;
 }
 
@@ -1978,7 +2039,7 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     int c, Ret = 1, fPreview = 0, fVerbose = 0;
     sn_profile_t Timer;
     Sn_Man_t * p, * pNew = NULL;
-    sn_module_id_t Root, Mapped;
+    sn_module_id_t Root;
     memset(&Ctx, 0, sizeof(Ctx));
     Extra_UtilGetoptReset();
     while ((c = Extra_UtilGetopt(argc, argv, "MSIacnvh")) != EOF)
@@ -2040,35 +2101,14 @@ static int Sn_CommandLowerMem( Abc_Frame_t * pAbc, int argc, char ** argv )
     pNew = Sn_ManDup(p);
     if (!pNew) goto done;
     Ctx.design = pNew->pDesign;
-    Ctx.preview = false;
-    Ctx.visits = 0;
-    sn_profile_phase(Ctx.profile,"traversal");
-    Ctx.cache = ABC_ALLOC(sn_module_id_t, Ctx.design->modules.size);
-    for (size_t i = 0; i < Ctx.design->modules.size; i++) Ctx.cache[i] = SN_INVALID_ID;
-    Mapped = sn_lower_mem_visit(&Ctx, Root, "");
-    if (!Ctx.valid) goto done;
-    sn_profile_phase(Ctx.profile,"replace");
-    // Replace the selected definition, preserving its public name and all
-    // callers. The old body is discarded in both top and non-top modes.
-    if (Mapped != Root)
-    {
-        sn_module_t * Old = sn_design_get_module(Ctx.design, Root);
-        sn_design_replace_appended_module(Ctx.design, Root, Old->name, Mapped);
-        // Binary SN defaults to the last definition. Keep the actual top
-        // last even when specialization appended definitions below it.
-        sn_module_id_t Last = (sn_module_id_t)Ctx.design->modules.size - 1;
-        sn_module_id_t Top = pNew->Top;
-        if (Top != Last)
-        {
-            sn_design_swap_modules(Ctx.design, Top, Last);
-            pNew->Top = Last;
-        }
-    }
+    if (!sn_lower_mem_commit(&Ctx, Root, &pNew->Top)) goto done;
     sn_profile_phase(Ctx.profile,"check");
     if (!sn_design_check(Ctx.design, Abc_FrameReadErr(pAbc), false)) goto done;
     sn_profile_phase(Ctx.profile,"install");
     Sn_ManAdvanceRevision(pNew);
     Sn_AbcUpdateMan(pAbc, pNew);
+    if ( pNew->pCecSpec )
+        Sn_CecLowerSave(pNew, pModule, vPaths, Ctx.max_bits, Ctx.all, Ctx.multi_writers);
     pNew = NULL;
     Abc_Print(1, "Selected memories lowered; remaining memories are unchanged.\n");
     Ret = 0;
@@ -3154,17 +3194,42 @@ static Sn_MioBindings_t * Sn_MioBindingsStart( sn_library_t * pLibrary, Mio_Libr
     return p;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Finds an existing SN model by the identity of its Liberty text.]
+
+  Description [Slots hold stable model IDs across bundle growth. The SCL
+  reader still processes the verified original timing source.]
+
+***********************************************************************/
+static size_t Sn_LibModelSlot( const sn_library_t * pBundle, const uint32_t * pIndex, size_t nBins,
+                              uint64_t Size, uint64_t Hash )
+{
+    size_t Slot = (size_t)Hash & (nBins - 1);
+    while ( pIndex[Slot] != SN_LIB_NONE )
+    {
+        const sn_lib_t * pModel = pBundle->models[pIndex[Slot]];
+        if ( pModel->source_hash == Hash && pModel->source_size == Size )
+            break;
+        Slot = (Slot + 1) & (nBins - 1);
+    }
+    return Slot;
+}
+
 static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int fMulti, sn_profile_t * monitor )
 {
     extern Vec_Str_t * Abc_SclProduceGenlibStrSimple( SC_Lib * p );
     Sn_Man_t * p;
     sn_lib_t * pModel = NULL;
     sn_library_t * pBundle = NULL, * pAddition = NULL;
+    SC_LibMerge Merge = {NULL, 0, 0};
     SC_Lib * pScl = NULL;
     Mio_Library_t * pMio = NULL;
     Amap_Lib_t * pAmap = NULL;
     Sn_MioBindings_t * pBindings = NULL;
-    uint32_t * pTargets = NULL;
+    uint32_t * pTargets = NULL, * pIndex = NULL;
+    size_t nBins = 16;
+    uint8_t * pEligible = NULL;
     char ** pTextPaths = NULL;
     SC_DontUse DontUse = {0, NULL};
     int fMixedCorner = 0;
@@ -3190,21 +3255,62 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         if ( !pBundle )
             goto failed;
     }
+    while ( nBins / 2 < (size_t)nFiles + (pBundle ? pBundle->model_count : 0) )
+    {
+        if ( nBins > SIZE_MAX / sizeof(uint32_t) / 2 ) goto failed;
+        nBins *= 2;
+    }
+    pIndex = ABC_ALLOC(uint32_t, nBins);
     pTargets = ABC_ALLOC(uint32_t, nFiles);
     pTextPaths = ABC_CALLOC(char *, nFiles);
-    if ( !pTargets || !pTextPaths ) goto failed;
+    if ( !pIndex || !pTargets || !pTextPaths ) goto failed;
+    memset(pIndex, 0xff, nBins * sizeof(*pIndex));
+    for ( uint32_t i = 0; pBundle && i < pBundle->model_count; ++i )
+    {
+        const sn_lib_t * pKnown = pBundle->models[i];
+        pIndex[Sn_LibModelSlot(pBundle, pIndex, nBins, pKnown->source_size, pKnown->source_hash)] = i;
+    }
     for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
-        uint32_t Reuse = SN_LIB_NONE;
+        size_t Slot;
         sn_profile_progress(monitor,"load","files",Arg,nFiles);
         sn_profile_phase(monitor,"parse");
         int Binary = sn_lib_is_binary_file(pFiles[Arg]);
-        pModel = sn_lib_load_any(pFiles[Arg]);
-        if ( !sn_lib_ok(pModel) )
+        if ( Binary )
         {
-            Abc_Print(-1, "@read_lib: cannot load %s.\n", pFiles[Arg]);
-            goto failed;
+            pModel = sn_lib_load_binary(pFiles[Arg]);
+            if ( !sn_lib_ok(pModel) )
+            {
+                Abc_Print(-1, "@read_lib: cannot load %s.\n", pFiles[Arg]);
+                goto failed;
+            }
+            Slot = Sn_LibModelSlot(pBundle, pIndex, nBins, pModel->source_size, pModel->source_hash);
         }
+        else
+        {
+            size_t Size;
+            const char * pError;
+            char * pText = sn_liberty_read_text(pFiles[Arg], &Size, &pError);
+            if ( !pText )
+            {
+                Abc_Print(-1, "@read_lib: cannot load %s.\n", pFiles[Arg]);
+                goto failed;
+            }
+            uint64_t Hash = sn_liberty_hash_bytes(pText, Size);
+            Slot = Sn_LibModelSlot(pBundle, pIndex, nBins, Size, Hash);
+            if ( pIndex[Slot] != SN_LIB_NONE )
+                free(pText);
+            else
+            {
+                pModel = sn_lib_from_liberty(sn_liberty_parse_buffer(pFiles[Arg], pText, Size, Hash));
+                if ( !sn_lib_ok(pModel) )
+                {
+                    Abc_Print(-1, "@read_lib: cannot load %s.\n", pFiles[Arg]);
+                    goto failed;
+                }
+            }
+        }
+        uint32_t Reuse = pIndex[Slot];
         // Binary SN models contain functions, not an ABC SCL representation.
         // Reuse the recorded source only after checking its entire byte identity;
         // a same-named corner or a changed file is never a timing substitute.
@@ -3224,10 +3330,6 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         if ( Binary && !(monitor && monitor->compact) )
             Abc_Print(1, "Binary target %s: verified source size/hash for SCL timing reuse from %s.\n",
                       pFiles[Arg], pTextPath);
-        for ( uint32_t i = 0; pBundle && i < pBundle->model_count; ++i )
-            if ( pBundle->models[i]->source_hash == pModel->source_hash &&
-                 pBundle->models[i]->source_size == pModel->source_size )
-                Reuse = i;
         if ( Reuse != SN_LIB_NONE )
         {
             sn_lib_destroy(pModel);
@@ -3250,6 +3352,7 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
                 goto failed;
             }
             pAddition = NULL;
+            pIndex[Slot] = Reuse;
         }
         pTargets[Arg] = Reuse;
     }
@@ -3275,23 +3378,35 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
             if ( !(monitor && monitor->compact) ) Abc_Print(1, "Excluded mapping target %s (%u inputs, %u outputs): checked binding supports at most 16 inputs and 2 outputs.\n",
                       sn_library_cell_name(pBundle, Cell), pBundle->cells[Cell].input_count, pBundle->cells[Cell].output_count);
         }
+    // Cell IDs concatenate models in order. Test each cell at most once,
+    // and mark a model consumed the first time it appears in the target list.
+    pEligible = ABC_CALLOC(uint8_t, pBundle->model_count);
+    if ( !pEligible ) goto failed;
+    for ( uint32_t i = 0, First = 0; i < pBundle->model_count; ++i )
+    {
+        const sn_lib_t * pTarget = pBundle->models[i];
+        for ( uint32_t k = 0; k < pTarget->cells_count; ++k )
+        {
+            uint32_t Cell = First + k;
+            if ( sn_expr_check(&pBundle->functions[Cell]) && !sn_expr_check(&pBundle->transitions[Cell]) &&
+                 !pTarget->cells[k].dont_use && pBundle->cells[Cell].input_count <= 16 &&
+                 pBundle->cells[Cell].output_count <= (fMulti ? 2u : 1u) )
+            {
+                pEligible[i] = 1;
+                break;
+            }
+        }
+        First += pTarget->cells_count;
+    }
     for ( int Arg = 0; Arg < nFiles; ++Arg )
     {
         sn_profile_progress(monitor,"scl","files",Arg,nFiles);
         sn_profile_phase(monitor,"filter");
         uint32_t ModelId = pTargets[Arg];
         const sn_lib_t * pTarget = pBundle->models[ModelId];
-        int Duplicate = 0, Eligible = 0;
-        for ( int Prior = 0; Prior < Arg; ++Prior )
-            Duplicate |= pTargets[Prior] == ModelId;
-        if ( Duplicate ) continue;
-        for ( uint32_t Cell = 0; Cell < pBundle->cell_count; ++Cell )
-            if ( pBundle->cells[Cell].model == pTarget &&
-                 sn_expr_check(&pBundle->functions[Cell]) && !sn_expr_check(&pBundle->transitions[Cell]) &&
-                 !pTarget->cells[pBundle->cells[Cell].local_id].dont_use &&
-                 pBundle->cells[Cell].input_count <= 16 &&
-                 pBundle->cells[Cell].output_count <= (fMulti ? 2u : 1u) )
-                ++Eligible;
+        int Eligible = pEligible[ModelId];
+        if ( Eligible == 2 ) continue;
+        pEligible[ModelId] = 2;
         if ( !Eligible )
         {
             if ( !(monitor && monitor->compact) ) Abc_Print(1, "Target %s contributes interfaces only (no eligible combinational cells).\n", pFiles[Arg]);
@@ -3332,7 +3447,7 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         if ( !pScl ) pScl = pNext;
         else
         {
-            SC_Lib * pMerged;
+            int fCollected;
             if ( pScl->unit_time != pNext->unit_time || pScl->unit_cap_fst != pNext->unit_cap_fst ||
                  pScl->unit_cap_snd != pNext->unit_cap_snd )
             {
@@ -3347,16 +3462,27 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
                           pFirstTarget->path, pScl->nom_voltage, pTarget->path, pNext->nom_voltage);
             }
             sn_profile_phase(monitor,"merge");
-            pMerged = Abc_SclMergeLibraries(pScl, pNext, 0);
+            fCollected = Abc_SclMergeCollect(pScl, pNext, &Merge);
             Abc_SclLibFree(pNext);
-            if ( !pMerged )
+            if ( !fCollected )
             {
                 Abc_Print(-1, "@read_lib: cannot merge %s into the target library.\n", pFiles[Arg]);
                 goto failed;
             }
-            Abc_SclLibFree(pScl);
-            pScl = pMerged;
         }
+    }
+    if ( Merge.vCells )
+    {
+        SC_Lib * pMerged;
+        sn_profile_phase(monitor,"merge");
+        pMerged = Abc_SclMergeFinish(pScl, &Merge);
+        if ( !pMerged )
+        {
+            Abc_Print(-1, "@read_lib: cannot merge target libraries.\n");
+            goto failed;
+        }
+        Abc_SclLibFree(pScl);
+        pScl = pMerged;
     }
     sn_profile_progress(monitor,"scl","files",nFiles,nFiles);
     sn_profile_phase(monitor,"genlib");
@@ -3427,10 +3553,14 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
         pIdentity->Size = pTarget->source_size;
         pIdentity->Hash = pTarget->source_hash;
     }
+    // Installing a target library leaves the imported logic unchanged.
+    if ( p->Revision == p->CecReadRevision ) ++p->CecReadRevision;
     Sn_ManAdvanceRevision(p);
     p->TargetGenlibSignature = Sn_GenlibSignature(pMio);
     ABC_FREE(DontUse.dont_use_list);
     ABC_FREE(pTargets);
+    ABC_FREE(pIndex);
+    ABC_FREE(pEligible);
     for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
     if ( monitor )
@@ -3440,8 +3570,11 @@ static int Sn_ReadLibPaths( Abc_Frame_t * pAbc, int nFiles, char ** pFiles, int 
                pBundle->cell_count, Mio_LibraryReadGateNum(pMio), fMulti ? "twins enabled" : "single-output" );
     return 0;
 failed:
+    Vec_StrFreeP(&Merge.vCells);
     ABC_FREE(DontUse.dont_use_list);
     ABC_FREE(pTargets);
+    ABC_FREE(pIndex);
+    ABC_FREE(pEligible);
     if ( pTextPaths )
         for ( int i = 0; i < nFiles; ++i ) ABC_FREE(pTextPaths[i]);
     ABC_FREE(pTextPaths);
@@ -3458,7 +3591,7 @@ failed:
 
 // Each list entry is a complete path. Keep spaces inside the path and reject
 // unreadable lists before preparing any of the target libraries.
-static int Sn_ReadLibList( Vec_Ptr_t * vPaths, const char * pName )
+int Sn_ReadLibList( Vec_Ptr_t * vPaths, const char * pName )
 {
     FILE * pFile = fopen(pName, "r");
     Vec_Str_t * vLine;
@@ -3832,6 +3965,13 @@ static int Sn_CommandPut( Abc_Frame_t * pAbc, int argc, char ** argv )
         goto failed;
     }
 
+    // Unlike copy-on-write mapping commands, @put replaces a module in place.
+    if ( p->fCecSave && !p->pCecSpec && p->Revision == p->CecReadRevision )
+    {
+        p->pCecSpec = sn_design_dup(p->pDesign);
+        if ( !p->pCecSpec ) { Abc_Print(-1, "Cannot preserve original SN design.\n"); goto failed; }
+        p->CecTop = p->Top;
+    }
     if ( fNtk )
     {
         pKind = "main";

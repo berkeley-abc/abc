@@ -44,6 +44,9 @@ typedef struct sn_library_t
     sn_lib_t* model;
     sn_lib_t** models; // independent namespaces; model aliases models[0] for single-library callers
     uint32_t model_count, cell_count, pin_count;
+    size_t model_cap, cell_cap, pin_cap;
+    uint32_t* cell_buckets; // global IDs for multi-model bundles
+    size_t cell_bucket_count;
     sn_expr_t* functions;
     sn_expr_t* transitions; // FF roots: var1', var2', previous-clock'; three local state inputs after pins
     sn_library_cell_t* cells;
@@ -83,6 +86,9 @@ static inline sn_library_t* sn_library_create(sn_lib_t* model)
     }
     library->models[0] = model;
     library->model_count = 1;
+    library->model_cap = 1;
+    library->cell_cap = model->cells_count;
+    library->pin_cap = model->pins_count;
     library->cell_count = model->cells_count;
     uint32_t next = 0;
     for (uint32_t cell = 0; cell < model->cells_count; cell++)
@@ -140,6 +146,7 @@ static inline void sn_library_release(sn_library_t* library)
         }
     free(library->cells);
     free(library->pins);
+    free(library->cell_buckets);
     free(library->functions);
     free(library->transitions);
     for (uint32_t index = 0; index < library->model_count; index++)
@@ -154,17 +161,23 @@ static inline const char* sn_library_cell_name(const sn_library_t* library, uint
     return sn_lib_name(entry->model, entry->model->cells[entry->local_id].name);
 }
 
+// Probe in insertion order so the first occurrence wins within one model.
+static inline size_t sn_library_cell_slot(const sn_library_t* library, const char* name)
+{
+    size_t mask = library->cell_bucket_count - 1;
+    size_t slot = (size_t)sn_lib_hash_string(name, strlen(name)) & mask;
+    while (library->cell_buckets[slot] != SN_LIB_NONE &&
+           strcmp(sn_library_cell_name(library, library->cell_buckets[slot]), name))
+        slot = (slot + 1) & mask;
+    return slot;
+}
+
 static inline uint32_t sn_library_find_cell(const sn_library_t* library, const char* name)
 {
-    uint32_t offset = 0;
-    for (uint32_t index = 0; library && index < library->model_count; index++)
-    {
-        uint32_t local = sn_lib_find_cell(library->models[index], name);
-        if (local != SN_LIB_NONE)
-            return offset + local;
-        offset += library->models[index]->cells_count;
-    }
-    return SN_LIB_NONE;
+    if (!library || !library->model_count) return SN_LIB_NONE;
+    if (!library->cell_bucket_count)
+        return sn_lib_find_cell(library->model, name);
+    return library->cell_buckets[sn_library_cell_slot(library, name)];
 }
 
 static inline uint64_t sn_library_warning_count(const sn_library_t* library)
@@ -173,6 +186,26 @@ static inline uint64_t sn_library_warning_count(const sn_library_t* library)
     for (uint32_t index = 0; library && index < library->model_count; index++)
         count += library->models[index]->warnings_count;
     return count;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Prepares geometric growth without modifying the old array.]
+
+  Description [The old allocation remains valid until all three arrays
+               and the bundle index have been prepared successfully.]
+
+***********************************************************************/
+static inline void* sn_library_grow(void* array, size_t size, size_t count, size_t required, size_t* capacity)
+{
+    if (*capacity >= required) return array;
+    size_t cap = *capacity <= SIZE_MAX / size / 2 ? 2 * *capacity : required;
+    if (cap < required) cap = required;
+    if (cap > SIZE_MAX / size) return NULL;
+    void* grown = malloc(cap * size);
+    if (grown && count) memcpy(grown, array, count * size);
+    *capacity = cap;
+    return grown;
 }
 
 // Append before sharing/compilation. On success consumes addition; on failure
@@ -191,42 +224,65 @@ static inline bool sn_library_append(sn_library_t* library, sn_library_t* additi
     size_t cell_count = (size_t)library->cell_count + addition->cell_count;
     size_t pin_count = (size_t)library->pin_count + addition->pin_count;
     size_t model_count = (size_t)library->model_count + addition->model_count;
-    if (cell_count > SIZE_MAX / sizeof(*library->cells) || pin_count > SIZE_MAX / sizeof(*library->pins) ||
-        model_count > SIZE_MAX / sizeof(*library->models))
-        return false;
-    sn_library_cell_t* cells = (sn_library_cell_t*)malloc((cell_count + !cell_count) * sizeof(*cells));
-    uint32_t* pins = (uint32_t*)malloc((pin_count + !pin_count) * sizeof(*pins));
-    sn_lib_t** models = (sn_lib_t**)malloc(model_count * sizeof(*models));
-    if (!cells || !pins || !models)
+    size_t bucket_count = library->cell_bucket_count ? library->cell_bucket_count : 64;
+    while (cell_count > bucket_count / 2)
     {
-        free(cells);
-        free(pins);
-        free(models);
+        if (bucket_count > SIZE_MAX / sizeof(uint32_t) / 2) return false;
+        bucket_count *= 2;
+    }
+    size_t cell_cap = library->cell_cap, pin_cap = library->pin_cap, model_cap = library->model_cap;
+    sn_library_cell_t* cells = (sn_library_cell_t*)sn_library_grow(library->cells, sizeof(*cells),
+        library->cell_count, cell_count, &cell_cap);
+    uint32_t* pins = (uint32_t*)sn_library_grow(library->pins, sizeof(*pins),
+        library->pin_count, pin_count, &pin_cap);
+    sn_lib_t** models = (sn_lib_t**)sn_library_grow(library->models, sizeof(*models),
+        library->model_count, model_count, &model_cap);
+    bool rehash = bucket_count != library->cell_bucket_count;
+    uint32_t* buckets = rehash ? (uint32_t*)malloc(bucket_count * sizeof(*buckets)) : library->cell_buckets;
+    if ((cell_count && !cells) || (pin_count && !pins) || !models || !buckets)
+    {
+        if (cells != library->cells) free(cells);
+        if (pins != library->pins) free(pins);
+        if (models != library->models) free(models);
+        if (rehash) free(buckets);
         return false;
     }
-    for (uint32_t cell = 0; cell < library->cell_count; cell++)
-        cells[cell] = library->cells[cell];
     for (uint32_t cell = 0; cell < addition->cell_count; cell++)
     {
         cells[library->cell_count + cell] = addition->cells[cell];
         cells[library->cell_count + cell].input_first += library->pin_count;
         cells[library->cell_count + cell].output_first += library->pin_count;
     }
-    for (uint32_t pin = 0; pin < library->pin_count; pin++)
-        pins[pin] = library->pins[pin];
-    for (uint32_t pin = 0; pin < addition->pin_count; pin++)
-        pins[library->pin_count + pin] = addition->pins[pin];
-    memcpy(models, library->models, library->model_count * sizeof(*models));
+    if (addition->pin_count)
+        memcpy(pins + library->pin_count, addition->pins, addition->pin_count * sizeof(*pins));
     memcpy(models + library->model_count, addition->models, addition->model_count * sizeof(*models));
-    free(library->cells);
-    free(library->pins);
-    free(library->models);
+    if (cells != library->cells) free(library->cells);
+    if (pins != library->pins) free(library->pins);
+    if (models != library->models) free(library->models);
+    uint32_t first = library->cell_count;
     library->cells = cells;
     library->pins = pins;
     library->models = models;
+    library->cell_cap = cell_cap;
+    library->pin_cap = pin_cap;
+    library->model_cap = model_cap;
     library->cell_count = (uint32_t)cell_count;
     library->pin_count = (uint32_t)pin_count;
     library->model_count = (uint32_t)model_count;
+    if (rehash)
+    {
+        free(library->cell_buckets);
+        library->cell_buckets = buckets;
+        library->cell_bucket_count = bucket_count;
+        memset(buckets, 0xff, bucket_count * sizeof(*buckets));
+        first = 0;
+    }
+    for (uint32_t cell = first; cell < library->cell_count; ++cell)
+    {
+        size_t slot = sn_library_cell_slot(library, sn_library_cell_name(library, cell));
+        if (buckets[slot] == SN_LIB_NONE)
+            buckets[slot] = cell;
+    }
     addition->model_count = 0; // models have transferred; only its derived index arrays remain
     sn_library_release(addition);
     return true;
