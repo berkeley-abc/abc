@@ -2695,6 +2695,35 @@ struct ModuleImporter
                root == &symbol && start == offset;
     }
 
+    // True when an assignment to the enclosing aggregate is being lowered and no assignment of the symbol that is
+    // being lowered drives a bit of the range. An assignment to another aggregate does not block the ordinary read.
+    bool only_disjoint_structured_in_flight(const ValueSymbol& symbol, uint32_t offset, uint32_t bits,
+                                            uint64_t outer_offset, uint32_t outer_bits)
+    {
+        auto drivers = structured_drivers.find(&symbol);
+        if (drivers == structured_drivers.end())
+            return false;
+        bool in_flight = false;
+        for (const AssignmentExpression* assignment : drivers->second)
+        {
+            if (!lowering_structured.contains(assignment))
+                continue;
+            std::string error;
+            auto lvalue = analyze_lvalue(assignment->left(), error);
+            const ValueSymbol* root = nullptr;
+            uint32_t driver_offset = 0;
+            if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
+                return false;
+            if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
+                uint64_t(driver_offset) < uint64_t(offset) + bits)
+                return false;
+            if (outer_offset < uint64_t(driver_offset) + lvalue->width &&
+                uint64_t(driver_offset) < outer_offset + outer_bits)
+                in_flight = true;
+        }
+        return in_flight;
+    }
+
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -3284,6 +3313,30 @@ struct ModuleImporter
         return cacheable;
     }
 
+    sn_obj_id_t slice_partial_drivers(const std::vector<PartialDriver>& drivers, uint32_t driver_offset,
+                                      uint32_t bits, bool is_signed)
+    {
+        std::vector<PartialDriver> pieces;
+        uint32_t covered = 0;
+        for (const auto& driver : drivers)
+        {
+            uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
+            uint64_t end = std::min(uint64_t(driver_offset) + bits, uint64_t(driver.offset) + driver.width);
+            if (first < end)
+            {
+                uint32_t part = uint32_t(end - first);
+                uint32_t start = uint32_t(first - driver.offset);
+                sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
+                    : sn_module_add_slice(module, driver.value, int32_t(start + part - 1), int32_t(start), nullptr);
+                pieces.push_back({uint32_t(first - driver_offset), part, value});
+                covered += part;
+            }
+        }
+        if (bits && covered == bits)
+            return materialize_partial_drivers(bits, is_signed, pieces);
+        return SN_INVALID_ID;
+    }
+
     // Reads bits [offset, offset + bits) of a symbol from the partial drivers that already cover
     // them; returns SN_INVALID_ID when the range is not completely covered.
     sn_obj_id_t lower_partial_driven_range(const ValueSymbol* root, uint32_t offset, uint32_t bits,
@@ -3312,30 +3365,7 @@ struct ModuleImporter
                 }
             }
         }
-        if (drivers)
-        {
-            std::vector<PartialDriver> pieces;
-            uint32_t covered = 0;
-            for (const auto& driver : *drivers)
-            {
-                uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
-                uint64_t end = std::min(uint64_t(driver_offset) + bits,
-                                        uint64_t(driver.offset) + driver.width);
-                if (first < end)
-                {
-                    uint32_t part = uint32_t(end - first);
-                    uint32_t start = uint32_t(first - driver.offset);
-                    sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
-                        : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
-                                              int32_t(start), nullptr);
-                    pieces.push_back({uint32_t(first - driver_offset), part, value});
-                    covered += part;
-                }
-            }
-            if (bits && covered == bits)
-                return materialize_partial_drivers(bits, is_signed, pieces);
-        }
-        return SN_INVALID_ID;
+        return drivers ? slice_partial_drivers(*drivers, driver_offset, bits, is_signed) : SN_INVALID_ID;
     }
 
     sn_obj_id_t lower_expression(const Expression& expression)
@@ -4604,6 +4634,21 @@ struct ModuleImporter
                 sn_obj_id_t partial = lower_partial_driven_range(root, root_offset, bits, member->type->isSigned());
                 if (partial != SN_INVALID_ID)
                     return partial;
+                // A sibling field of this array element is still being assigned.
+                // Bypass the aggregate only if the field's own drivers cover it.
+                const Type& type = root->getType();
+                if (!active_procedural_values && !lowering_structured.empty() && type.isArray() &&
+                    type.hasFixedRange() && offset <= root_offset &&
+                    only_disjoint_structured_in_flight(*root, root_offset, bits, root_offset - offset,
+                                                       width(*member->value().type)))
+                {
+                    std::vector<PartialDriver> drivers;
+                    if (!append_selected_drivers(*root, type, width(type), drivers))
+                        return SN_INVALID_ID;
+                    partial = slice_partial_drivers(drivers, root_offset, bits, member->type->isSigned());
+                    if (partial != SN_INVALID_ID)
+                        return partial;
+                }
             }
             sn_obj_id_t value = lower_expression(member->value());
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
