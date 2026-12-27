@@ -126,17 +126,16 @@ ABC_NAMESPACE_IMPL_END
 ABC_NAMESPACE_IMPL_START
 extern int tmpFile( const char * pPrefix, const char * pSuffix, char ** ppFileName );
 
-static char * Sn_SlangExecutable( void )
+static char * Sn_SlangExecutable( char * Companion, size_t nSize )
 {
-    static char Companion[4096];
     char * pSlash;
     char * pExecutable = Abc_FrameReadFlag( (char *)"sn" );
     if ( pExecutable != NULL )
         return pExecutable;
-    if ( Sn_MapLutExecutable(Companion, sizeof(Companion)) )
+    if ( Sn_MapLutExecutable(Companion, nSize) )
     {
         pSlash = strrchr( Companion, '/' );
-        if ( pSlash && (size_t)(pSlash + 1 - Companion) + sizeof("sn.exe") <= sizeof(Companion) )
+        if ( pSlash && (size_t)(pSlash + 1 - Companion) + sizeof("sn.exe") <= nSize )
         {
             strcpy( pSlash + 1, "sn" );
             if ( access(Companion, X_OK) == 0 )
@@ -181,7 +180,7 @@ sn_design_t * Sn_ReadHdl( int nFiles, char ** ppFiles, const Sn_ReadOptions_t * 
 {
     Sn_ReadOptions_t Defaults = {0};
     sn_design_t * pDesign = NULL;
-    char Prefix[512], * pTemp = NULL, * pDefine;
+    char Prefix[512], Companion[4096], * pTemp = NULL, * pDefine;
     Vec_Ptr_t * vArgs;
     FILE * pFile;
     int File, Status, i, End, Failed;
@@ -201,7 +200,7 @@ sn_design_t * Sn_ReadHdl( int nFiles, char ** ppFiles, const Sn_ReadOptions_t * 
     if ( File < 0 ) { fprintf(pError, "Cannot create temporary SN file.\n"); return NULL; }
     close(File);
     vArgs = Vec_PtrAlloc(16);
-    Vec_PtrPush(vArgs, Sn_SlangExecutable());
+    Vec_PtrPush(vArgs, Sn_SlangExecutable(Companion, sizeof(Companion)));
     if ( pOptions->pTop ) { Vec_PtrPush(vArgs, (void *)"-M"); Vec_PtrPush(vArgs, (void *)pOptions->pTop); }
     if ( pOptions->vDefines )
         Vec_PtrForEachEntry(char *, pOptions->vDefines, pDefine, i)

@@ -131,6 +131,7 @@ static int Sn_CommandRead( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandSlang( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Sn_CommandGen( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandCollapse( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandOptArith( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Sn_CommandOptMux4( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -1280,6 +1281,7 @@ void Sn_Init( Abc_Frame_t * pAbc )
     extern int Sn_CommandSec( Abc_Frame_t *, int, char ** );
     Cmd_CommandAdd( pAbc, "ABC9", "&sec", Sn_CommandSec, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@slang", Sn_CommandSlang, 0 );
+    Cmd_CommandAdd( pAbc, "New word level", "@gen", Sn_CommandGen, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@read",  Sn_CommandRead,  0 );
     Cmd_CommandAdd( pAbc, "New word level", "@check", Sn_CommandCheck, 0 );
     Cmd_CommandAdd( pAbc, "New word level", "@aig_cost", Sn_CommandAigCost, 0 );
@@ -1361,6 +1363,185 @@ usage:
     Abc_Print( -2, "\t-M name : select the top module [default = last module]\n" );
     Abc_Print( -2, "\t-v      : print verbose output\n" );
     Abc_Print( -2, "\t-h      : print the command usage\n" );
+    return 1;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Shows mini-Verilog expansions with the line numbers used in Slang diagnostics.]
+
+***********************************************************************/
+static void Sn_GenReport( FILE * pError, const char * pText )
+{
+    int i = 1;
+    fprintf( pError, "@gen: generated SystemVerilog follows.\n" );
+    while ( *pText )
+    {
+        const char * pNext = strchr( pText, '\n' );
+        if ( !pNext )
+            pNext = pText + strlen(pText);
+        fprintf( pError, "%4d | %.*s\n", i++, (int)(pNext - pText), pText );
+        pText = pNext + (*pNext != 0);
+    }
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Writes mini-Verilog output or imports it through the SN reader.]
+
+  Description [The temporary source belongs to this invocation. Replace the
+               current SN design only after successful elaboration.]
+
+***********************************************************************/
+static int Sn_GenLoad( Abc_Frame_t * pAbc, const char * pFileName, const char * pText, int fShowSource )
+{
+    char Prefix[512], * pTemp = NULL;
+    FILE * pFile = NULL, * pError = Abc_FrameReadErr( pAbc );
+    int Fd, fFailed = 1;
+    if ( pFileName )
+        pFile = fopen( pFileName, "wb" );
+    else if ( Sn_TempPrefix(Prefix, sizeof(Prefix), "sn_gen_") && (Fd = tmpFile(Prefix, ".sv", &pTemp)) >= 0 )
+    {
+#if defined(_MSC_VER) || defined(__MINGW32__)
+        pFile = _fdopen( Fd, "wb" );
+        if ( !pFile )
+            _close( Fd );
+#else
+        pFile = fdopen( Fd, "wb" );
+        if ( !pFile )
+            close( Fd );
+#endif
+    }
+    if ( pFile )
+    {
+        fFailed = fputs( pText, pFile ) == EOF;
+        fFailed |= fclose( pFile ) != 0;
+    }
+    if ( fFailed )
+        fprintf( pError, "@gen: cannot write %s.\n", pFileName ? pFileName : "temporary SystemVerilog source" );
+    else if ( pTemp )
+    {
+        Sn_ReadOptions_t Options = {0};
+        sn_module_id_t Top;
+        sn_design_t * pDesign;
+        Options.fStrictModules = 1;
+        pDesign = Sn_ReadHdl( 1, &pTemp, &Options, &Top, pError );
+        if ( pDesign && sn_design_get_module_const(pDesign, Top)->type_objects[SN_LOOP_OUT].size )
+        {
+            fprintf( pError, "@gen: combinational feedback in the generated module.\n" );
+            sn_design_destroy( pDesign );
+            pDesign = NULL;
+        }
+        if ( pDesign )
+        {
+            Sn_AbcUpdateMan( pAbc, Sn_ManAlloc(pDesign, Top) );
+            Sn_GenInterface( Abc_FrameReadOut(pAbc), pDesign, Top );
+        }
+        else
+        {
+            if ( fShowSource )
+                Sn_GenReport( pError, pText );
+            else
+                fprintf( pError, "@gen: use -F file.sv to inspect the generated block.\n" );
+            fFailed = 1;
+        }
+    }
+    if ( pTemp )
+    {
+        remove( pTemp );
+        ABC_FREE( pTemp );
+    }
+    return fFailed;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Creates a combinational or single-clock SN design from one argument.]
+
+***********************************************************************/
+static int Sn_CommandGen( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    const char * pArch = NULL, * pFileName = NULL;
+    char * pText, * pSketch = NULL;
+    int c, fVerbose = 0, fDraw = 0, Status;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "A:F:dvh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'A': pArch = globalUtilOptarg; break;
+        case 'F': pFileName = globalUtilOptarg; break;
+        case 'd': fDraw ^= 1; break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if ( globalUtilOptind + 1 != argc )
+        goto usage;
+    pText = Sn_GenVerilog( argv[globalUtilOptind], pArch, Abc_FrameReadErr(pAbc), fDraw || fVerbose ? &pSketch : NULL );
+    if ( !pText )
+        return 1;
+    // Every valid mini-Verilog spec assigns an output. Built-in calls contain no '='.
+    Status = Sn_GenLoad( pAbc, pFileName, pText, strchr(argv[globalUtilOptind], '=') != NULL );
+    if ( fVerbose && !Status )
+        fputs( pText, Abc_FrameReadOut(pAbc) );
+    if ( pSketch && !Status )
+        fputs( pSketch, Abc_FrameReadOut(pAbc) );
+    ABC_FREE( pSketch );
+    ABC_FREE( pText );
+    return Status;
+
+usage:
+    Abc_Print( -2, "usage: @gen [-A arch] [-F file.sv] [-dvh] \"spec\"\n" );
+    Abc_Print( -2, "\t          creates a combinational or clocked SN module via @slang\n" );
+    Abc_Print( -2, "\t-A arch : select mul/smul/mac/smac architecture [default = auto]\n" );
+    Abc_Print( -2, "\t-F file : write SystemVerilog only, keep current SN [default = load]\n" );
+    Abc_Print( -2, "\t-d      : toggle drawing (120 columns x 100 lines) [default = no]\n" );
+    Abc_Print( -2, "\t-v      : toggle printing RTL and schematic [default = no]\n" );
+    Abc_Print( -2, "\t-h      : print the command usage\n" );
+    Abc_Print( -2, "\tspec    : mini-Verilog clauses or one built-in block\n" );
+    Abc_Print( -2, "\n" );
+    Abc_Print( -2, "Mini-Verilog: separate clauses with ';'. Quote specs with ';' or spaces.\n" );
+    Abc_Print( -2, "  mNAME               module name (once, optional, default top)\n" );
+    Abc_Print( -2, "  i[s][N][names]      comma-separated inputs or one auto-name a,b,...,z,a0,...\n" );
+    Abc_Print( -2, "  w[s][N]name=expr    intermediate wire, reusable in expressions\n" );
+    Abc_Print( -2, "  r[s][N]name=expr    register, expr gives its next value\n" );
+    Abc_Print( -2, "  o[s][N][name]=expr  output, repeat as needed (auto-names o,o1,o2,...)\n" );
+    Abc_Print( -2, "  [] means optional. Width N is 1..65536 (default 1), s before N means signed.\n" );
+    Abc_Print( -2, "  Use i1s0 for a scalar named s0. Default is unsigned. Declare an output.\n" );
+    Abc_Print( -2, "  Names start with a letter or _ and may then include digits and $.\n" );
+    Abc_Print( -2, "  Use unique names without spaces. Auto-names skip all explicit names.\n" );
+    Abc_Print( -2, "  Registers start at zero and update together on rising clk (implied input).\n" );
+    Abc_Print( -2, "  Feedback must cross a register. Use @blast -a for clocked designs.\n" );
+    Abc_Print( -2, "  Use SystemVerilog expressions with normal sizing, nested operators, ?:,\n" );
+    Abc_Print( -2, "  slices, {concats} and reductions. Omit directives, strings and comments.\n" );
+    Abc_Print( -2, "  Use # for the apostrophe in constants and casts, e.g. 8#hFF, #0, 4#(a).\n" );
+    Abc_Print( -2, "\n" );
+    Abc_Print( -2, "Built-in blocks: N,M,K = 1..1024, output z except rca. Prefix with\n" );
+    Abc_Print( -2, "  s for signed inputs and result (smul, sadd, smac, ssum, sdot).\n" );
+    Abc_Print( -2, "  mul(N[,M])  N-bit a times M-bit b, N+M bits (M defaults to N)\n" );
+    Abc_Print( -2, "  add(N)      N-bit a,b, N+1 bit sum including carry\n" );
+    Abc_Print( -2, "  mac(N)      N-bit a,b, 2N-bit c, 2N+1 bit a*b+c\n" );
+    Abc_Print( -2, "  sum(N,K)    K N-bit inputs a0,a1,..., N+ceil(log2(K)) bits\n" );
+    Abc_Print( -2, "  dot(N,K)    K N-bit pairs a0,b0,..., dot product in 2N+ceil(log2(K)) bits\n" );
+    Abc_Print( -2, "  rca(N)      N full adders, a + b + cin gives N-bit s and cout\n" );
+    Abc_Print( -2, "  mux(N)      N-bit a,b, scalar s, result s ? b : a\n" );
+    Abc_Print( -2, "  popcount(N) count ones in a using ceil(log2(N+1)) bits\n" );
+    Abc_Print( -2, "  -A auto uses *, array uses carry-save rows, wallace uses a compressor tree,\n" );
+    Abc_Print( -2, "  booth uses radix-4 recoding and a tree. MAC includes c in the reduction.\n" );
+    Abc_Print( -2, "  @blast chooses the final adder (Brent-Kung by default, ripple with -r).\n" );
+    Abc_Print( -2, "\n" );
+    Abc_Print( -2, "Examples:\n" );
+    Abc_Print( -2, "  @gen -d rca(4)\n" );
+    Abc_Print( -2, "  @gen -v \"mdot;i8a,b,c,d;o17z=a*b+c*d\"; @blast2; &ps\n" );
+    Abc_Print( -2, "  @gen -d \"is8a,b;i1sel;os9z=sel ? a+b : a-b\"\n" );
+    Abc_Print( -2, "  @gen \"i8a,b;w9t=a+b;o8=t[7:0];o=t[8]\"\n" );
+    Abc_Print( -2, "  @gen \"i8a,b;r16p=a*b;r16q=p;o16z=q\"; @blast -a; &ps\n" );
+    Abc_Print( -2, "  @gen \"i8a;r16acc=acc+a;o16z=acc\"; @blast -a; &ps\n" );
+    Abc_Print( -2, "  @gen \"i4a,b,c;r4x=a;r4y=b;r4w=c;o9z=x*y+w\"; @retime; @blast -a; &ps\n" );
+    Abc_Print( -2, "  @gen -A booth \"smac(8)\"; @blast -r; &ps\n" );
+    Abc_Print( -2, "  @gen \"sdot(8,4)\"; @blast2; &ps\n" );
+    Abc_Print( -2, "  @gen -A wallace -F mul.sv \"mul(16)\"\n" );
     return 1;
 }
 

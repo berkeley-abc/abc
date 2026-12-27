@@ -25,6 +25,9 @@ ABC_NAMESPACE_HEADER_START
 // Shared process-path utilities for the companion reader and partition mapper.
 int Sn_TempPrefix( char * pBuffer, size_t nBuffer, const char * pStem );
 int Sn_MapLutExecutable( char * pBuffer, size_t nBuffer );
+// The caller owns both the RTL and the optional source-level sketch.
+char * Sn_GenVerilog( const char * pSpec, const char * pArch, FILE * pError, char ** ppSketch );
+void Sn_GenInterface( FILE * pOut, const sn_design_t * pDesign, sn_module_id_t Top );
 typedef struct Sn_ReadOptions_t_
 {
     const char * pTop;

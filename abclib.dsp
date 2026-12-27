@@ -1322,6 +1322,10 @@ SOURCE=.\src\base\sn\snExpr.h
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snGen.c
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snGia.c
 # End Source File
 # Begin Source File
