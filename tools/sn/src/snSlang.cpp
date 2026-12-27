@@ -7445,7 +7445,8 @@ struct ModuleImporter
                     return true;
                 // An index within a subword cannot select a sibling subword.
                 // Use the same spans as a constant assignment for each possible index.
-                if ((second && width(*second) > 1) || (!offset && !span && !element->constant_index))
+                if ((first && first->isStruct()) || (second && width(*second) > 1) ||
+                    (!offset && !span && !element->constant_index))
                 {
                     sn_lvalue_t item{sn_lvalue_t::array_element_t{element->symbol, element->selector, index},
                                      lvalue.width, true};
@@ -9217,6 +9218,7 @@ struct ModuleImporter
                     bool element_wise = last < uint32_t(range.width());
                     for (uint32_t ordinal = first; element_wise && ordinal <= last; ordinal++)
                         element_wise = has_selected_target(environment, element_at(ordinal)) ||
+                                       split_words.contains(element_at(ordinal)) ||
                                        (child && width(*child) > 1);
                     if (element_wise)
                     {
