@@ -31,6 +31,20 @@ typedef bool (*sn_gate_validate_t)(void* context, uint32_t gate_id, uint32_t fan
 typedef sn_obj_id_t (*sn_gate_construct_t)(void* context, sn_module_t* module, uint32_t gate_id,
                                           const sn_obj_id_t* fanins);
 
+// Topologically ordered, checked gates. The caller owns the layout and
+// supplies either node IDs for a bound constructor or names for legacy gates.
+typedef struct sn_gate_layout_t
+{
+    uint32_t ci_count, co_count, node_count;
+    uint32_t *fanin_counts, *gate_ids;
+    const uint32_t **fanin_indices, *output_indices;
+} sn_gate_layout_t;
+
+static inline sn_module_id_t sn_gate_build(sn_design_t* design, sn_module_id_t source_top_id,
+    const sn_blast_boundary_t* boundary, const char* module_name, const sn_gate_layout_t* layout,
+    const char* gate_names, sn_gate_construct_t construct, void* resolver_context, bool reuse_scalars,
+    sn_profile_t* profile);
+
 // Reconstructs ABC's mini-mapping array as one-bit SN_GATE objects. Mini-mapping numbers CIs first and mapped nodes
 // afterward in topological order. Gate names stored at the end of the array are resolved into the current library's
 // stable gate IDs; the name is also retained as the SN object name for structural Verilog emission.
@@ -122,6 +136,30 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
         return SN_INVALID_ID;
     }
 
+    sn_gate_layout_t layout = {ci_count, co_count, node_count, fanin_counts, gate_ids, fanin_indices, output_indices};
+    sn_module_id_t id = sn_gate_build(design, source_top_id, boundary, module_name, &layout, gate_names,
+                                        construct, resolver_context, reuse_scalars, profile);
+    free(fanin_indices);
+    free(fanin_counts);
+    free(gate_ids);
+    return id;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Builds one module using its own boundary and a validated layout.]
+
+***********************************************************************/
+static inline sn_module_id_t sn_gate_build(sn_design_t* design, sn_module_id_t source_top_id,
+    const sn_blast_boundary_t* boundary, const char* module_name, const sn_gate_layout_t* layout,
+    const char* gate_names, sn_gate_construct_t construct, void* resolver_context, bool reuse_scalars,
+    sn_profile_t* profile)
+{
+    uint32_t ci_count = layout->ci_count, co_count = layout->co_count, node_count = layout->node_count;
+    const uint32_t* output_indices = layout->output_indices;
+    const char* gate_name = gate_names;
+    if (ci_count != boundary->cis.size || co_count != boundary->cos.size)
+        return SN_INVALID_ID;
     sn_profile_phase(profile, "inputs");
     const sn_module_t* source = sn_design_get_module_const(design, source_top_id);
     sn_module_id_t result_id = sn_design_add_module(design, module_name);
@@ -162,24 +200,24 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
             assert(false);
     }
 
-    gate_name = gate_names;
     sn_profile_phase(profile, "construct");
     for (uint32_t i = 0; i < node_count; i++)
     {
         if (profile && !(i & 4095)) sn_profile_progress(profile, "construct", "nodes", i, node_count);
-        uint32_t count = fanin_counts[i];
-        sn_obj_id_t* fanins = count ? (sn_obj_id_t*)malloc(sizeof(sn_obj_id_t) * count) : NULL;
+        uint32_t count = layout->fanin_counts[i];
+        sn_obj_id_t pins[8];
+        sn_obj_id_t* fanins = count > 8 ? (sn_obj_id_t*)malloc(sizeof(sn_obj_id_t) * count) : count ? pins : NULL;
         assert(fanins || count == 0);
         for (uint32_t k = 0; k < count; k++)
         {
-            uint32_t fanin = fanin_indices[i][k];
+            uint32_t fanin = layout->fanin_indices[i][k];
             assert(fanin < ci_count + i && objects[fanin] != SN_INVALID_ID);
             fanins[k] = objects[fanin];
         }
-        objects[ci_count + i] = construct ? construct(resolver_context, result, gate_ids[i], fanins) :
-            sn_module_add_gate(result, count, fanins, gate_ids[i], gate_name);
-        free(fanins);
-        gate_name += strlen(gate_name) + 1;
+        objects[ci_count + i] = construct ? construct(resolver_context, result, layout->gate_ids[i], fanins) :
+            sn_module_add_gate(result, count, fanins, layout->gate_ids[i], gate_name);
+        if (count > 8) free(fanins);
+        if (!construct) gate_name += strlen(gate_name) + 1;
     }
 
     sn_profile_phase(profile, "reconnect");
@@ -215,9 +253,6 @@ static inline sn_module_id_t sn_design_add_gate_module_impl(sn_design_t* design,
     result = sn_design_get_module(design, result_id);
 
     free(co_drivers);
-    free(fanin_indices);
-    free(fanin_counts);
-    free(gate_ids);
     free(objects);
     free(top_inputs);
     sn_profile_phase(profile, "reorder");

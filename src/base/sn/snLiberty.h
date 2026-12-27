@@ -49,6 +49,7 @@
 #include <string.h>
 
 #include "misc/util/abc_namespaces.h"
+#include "misc/util/utilDec.h"
 #ifdef SN_LIBERTY_USE_ZLIB
 #include "misc/zlib/zlib.h"
 #endif
@@ -720,6 +721,23 @@ static inline size_t sn_liberty_span_copy(const sn_liberty_t* lib, sn_liberty_sp
     bool quoted = false;
     for (uint32_t i = span.begin; i < span.end; i++)
     {
+        // Most table rows are long quoted strings without escapes.
+        // Copy an entire row at once, retaining the scalar escape rules.
+        if (!quoted && lib->text[i] == '"' && span.end - i >= 32)
+        {
+            const char* row = lib->text + i + 1;
+            const char* end = (const char*)memchr(row, '"', span.end - i - 1);
+            if (end && !memchr(row, '\\', (size_t)(end - row)))
+            {
+                size_t n = (size_t)(end - row);
+                if (length + 1 < cap)
+                    memcpy(buffer + length, row, n < cap - length - 1 ? n : cap - length - 1);
+                length += n;
+                i += (uint32_t)n + 1;
+                quoted = false;
+                continue;
+            }
+        }
         char c = lib->text[i];
         if (c == '"')
         {
@@ -1885,6 +1903,7 @@ static inline bool sn_lib_parse_numbers(sn_lib_t* model, const char* text, uint3
 {
     *offset = model->doubles_count;
     *count = 0;
+    int dot = strtod("0.5", NULL) == 0.5;
     const char* pos = text;
     for (;;)
     {
@@ -1893,7 +1912,7 @@ static inline bool sn_lib_parse_numbers(sn_lib_t* model, const char* text, uint3
         if (!*pos)
             return true;
         char* stop = NULL;
-        double value = strtod(pos, &stop);
+        double value = Abc_DecRead(pos, &stop, dot);
         if (stop == pos || !(value == value) || value > 1e300 || value < -1e300)
             return false;
         if (sn_lib_push_double(model, value) == SN_LIB_NONE)

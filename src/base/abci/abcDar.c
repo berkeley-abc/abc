@@ -1157,7 +1157,7 @@ static inline Abc_Obj_t * Abc_NtkFromCellRead( Abc_Ntk_t * p, Vec_Int_t * vCopyL
   Synopsis    [Converts a cell-mapped GIA, optionally separating CO drivers.]
 
 ***********************************************************************/
-static Abc_Ntk_t * Abc_NtkFromCellMappedGiaInt( Gia_Man_t * p, int fUseBuffs, int fFixDrivers )
+static Abc_Ntk_t * Abc_NtkFromCellMappedGiaInt( Gia_Man_t * p, int fUseBuffs, int fFixDrivers, int fPartition )
 {
     int fVerbose = 0;
     Abc_Ntk_t * pNtkNew;
@@ -1266,10 +1266,14 @@ static Abc_Ntk_t * Abc_NtkFromCellMappedGiaInt( Gia_Man_t * p, int fUseBuffs, in
         pObjNew = Abc_NtkFromCellRead( pNtkNew, vCopyLits, Gia_ObjFaninId0p(p, pObj), Gia_ObjFaninC0(pObj) );
         Abc_ObjAddFanin( Abc_NtkCo(pNtkNew, i), pObjNew );
     }
-    // create names
-    Abc_NtkAddDummyPiNames( pNtkNew );
-    Abc_NtkAddDummyPoNames( pNtkNew );
-    Abc_NtkAddDummyBoxNames( pNtkNew );
+    // SN partitions already checked their GIA port names and consume
+    // the network by index. The optional network checker expects names.
+    if ( !fPartition || Abc_FrameIsFlagEnabled("check") )
+    {
+        Abc_NtkAddDummyPiNames( pNtkNew );
+        Abc_NtkAddDummyPoNames( pNtkNew );
+        Abc_NtkAddDummyBoxNames( pNtkNew );
+    }
 
     // decouple the PO driver nodes to reduce the number of levels
     if ( fFixDrivers )
@@ -1303,7 +1307,7 @@ static Abc_Ntk_t * Abc_NtkFromCellMappedGiaInt( Gia_Man_t * p, int fUseBuffs, in
 ***********************************************************************/
 Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t * p, int fUseBuffs )
 {
-    return Abc_NtkFromCellMappedGiaInt( p, fUseBuffs, 1 );
+    return Abc_NtkFromCellMappedGiaInt( p, fUseBuffs, 1, 0 );
 }
 
 /**Function*************************************************************
@@ -1318,7 +1322,18 @@ Abc_Ntk_t * Abc_NtkFromCellMappedGia( Gia_Man_t * p, int fUseBuffs )
 ***********************************************************************/
 Abc_Ntk_t * Abc_NtkFromCellMappedGiaShared( Gia_Man_t * p )
 {
-    return Abc_NtkFromCellMappedGiaInt( p, 0, 0 );
+    return Abc_NtkFromCellMappedGiaInt( p, 0, 0, 0 );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Converts a private SN partition with checked positional ports.]
+
+***********************************************************************/
+Abc_Ntk_t * Abc_NtkFromCellMappedGiaPartition( Gia_Man_t * p )
+{
+    assert( !Gia_ManRegNum(p) );
+    return Abc_NtkFromCellMappedGiaInt( p, 0, 0, 1 );
 }
 
 

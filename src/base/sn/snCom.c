@@ -955,9 +955,16 @@ typedef struct Sn_DistribFrame_t_
     size_t          NextInst;
 } Sn_DistribFrame_t;
 
-// Returns the number of reachable occurrences of each module definition under Top. The hierarchy is a DAG, so a
-// reverse-postorder propagation accounts for repeated insts without expanding every hierarchical occurrence.
-static uint64_t * Sn_DesignCountModuleOccurrences( const sn_design_t * pDesign, sn_module_id_t Top )
+/**Function*************************************************************
+
+  Synopsis    [Counts occurrences of each module reachable from the selected top.]
+
+  Description [Propagates multiplicities in reverse postorder on the
+  definition DAG without expanding repeated instances. The caller owns
+  the resulting array. A cycle or count overflow returns NULL.]
+
+***********************************************************************/
+uint64_t * Sn_DesignCountModuleOccurrences( const sn_design_t * pDesign, sn_module_id_t Top )
 {
     unsigned char * pStates;
     uint64_t * pMults;
@@ -3666,6 +3673,7 @@ done:
 }
 
 extern Abc_Ntk_t * Abc_NtkFromCellMappedGiaShared( Gia_Man_t * pGia );
+extern Abc_Ntk_t * Abc_NtkFromCellMappedGiaPartition( Gia_Man_t * pGia );
 
 // The progress stream and the mapper of @map_cell; mapper 1 is nf.
 typedef struct Sn_MapCellContext_t_
@@ -3743,26 +3751,24 @@ static Abc_Ntk_t * Sn_MapCellPartition( void * pContext, sn_module_id_t Module, 
     if ( pCtx->fProfile ) StopMap = Abc_ClockHr();
     if ( pMapped && Gia_ManHasCellMapping(pMapped) )
     {
-        pNtk = Abc_NtkFromCellMappedGiaShared(pMapped);
-        // The raw GIA-to-network adapter creates dummy names; &put normally
-        // performs this transfer. Check the mapper's retained interface first.
-        if ( pNtk && pMapped->vNamesIn && pMapped->vNamesOut &&
-             Vec_PtrSize(pMapped->vNamesIn) == Abc_NtkCiNum(pNtk) &&
-             Vec_PtrSize(pMapped->vNamesOut) == Abc_NtkCoNum(pNtk) )
+        // Verify the mapper's correspondence before discarding the names.
+        // The private adapter creates PIs and POs in exactly this order.
+        int Valid = pMapped->vNamesIn && pMapped->vNamesOut &&
+            Vec_PtrSize(pMapped->vNamesIn) == Gia_ManCiNum(pMapped) &&
+            Vec_PtrSize(pMapped->vNamesOut) == Gia_ManCoNum(pMapped);
+        for ( int i = 0; Valid && i < Gia_ManCiNum(pMapped); ++i )
         {
-            Abc_Obj_t * pPort;
-            int i;
-            Abc_NtkForEachCi(pNtk, pPort, i)
-            {
-                Nm_ManDeleteIdName(pNtk->pManName, Abc_ObjId(pPort));
-                Abc_ObjAssignName(pPort, (char *)Vec_PtrEntry(pMapped->vNamesIn, i), NULL);
-            }
-            Abc_NtkForEachCo(pNtk, pPort, i)
-            {
-                Nm_ManDeleteIdName(pNtk->pManName, Abc_ObjId(pPort));
-                Abc_ObjAssignName(pPort, (char *)Vec_PtrEntry(pMapped->vNamesOut, i), NULL);
-            }
+            const char * pPort = (const char *)Vec_PtrEntry(pMapped->vNamesIn, i);
+            sn_map_cell_port_name(Name, sizeof(Name), false, i);
+            Valid = pPort && !strcmp(pPort, Name);
         }
+        for ( int i = 0; Valid && i < Gia_ManCoNum(pMapped); ++i )
+        {
+            const char * pPort = (const char *)Vec_PtrEntry(pMapped->vNamesOut, i);
+            sn_map_cell_port_name(Name, sizeof(Name), true, i);
+            Valid = pPort && !strcmp(pPort, Name);
+        }
+        if ( Valid ) pNtk = Abc_NtkFromCellMappedGiaPartition(pMapped);
     }
     if ( pMapped && pMapped != pGia ) Gia_ManStop(pMapped);
     Gia_ManStop(pGia);
@@ -3830,7 +3836,7 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Prepared = fVerbose ? Abc_ClockHr() : 0;
     fOk = sn_design_map_cell_hierarchy_bound(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
             Sn_MapCellPartition, &Context, &Stats, &pReason, fVerbose ? &Profile : NULL, fConstants, fReuse, Context.pProgress,
-            pBindings->pEntries, monitor);
+            pBindings->pEntries, monitor, true);
     Sn_MioBindingsFree(pBindings);
     Checked = fVerbose ? Abc_ClockHr() : 0;
     if ( !fOk || !sn_design_check(pWork->pDesign, pAbc->Err, false) )

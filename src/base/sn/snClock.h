@@ -41,6 +41,7 @@ typedef struct sn_clock_options_t
     bool cec; // compare async actions as functions, allow stateless designs
     bool physical_names; // ignore logical aliases on physical cells
     bool* opaque_used; // record actual opaque cuts separately from proved children
+    const uint64_t* cell_cuts; // @cec only, prechecked unsupported Liberty cells by ID
     bool module_cuts; // caller proves paired child definitions separately
     int (*prove_exclusion)(void*, Gia_Man_t*, int, int); // 1 proved, 0 overlap, -1 unknown
     bool (*resolve_loop)(void*, Gia_Man_t*, int*, const sn_blast_boundary_t*, int*, int*);
@@ -144,6 +145,17 @@ static inline Gia_Man_t* sn_clock_from_mini(Mini_Aig_t* mini)
 
 /**Function*************************************************************
 
+  Synopsis    [Identifies shared-output boundaries in a proof signature.]
+
+***********************************************************************/
+static inline bool sn_clock_box(const sn_blast_boundary_t* boundary, uint32_t owner)
+{
+    const sn_blast_primitive_t* p = &sn_vec_at(sn_blast_primitive_t, &boundary->primitives, owner);
+    return p->module != SN_INVALID_ID || p->explicit_cut;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Builds a clock projection or a state-action signature.]
 
   Description [The edge-sampled projection rejects latches and unsupported
@@ -210,11 +222,30 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     }
     blast.mode = SN_BLAST_COMB;
     blast.opaque_sequential_gates = true;
+    blast.opaque_multistate_gates = options.cell_cuts != NULL;
     blast.probe_all_register_controls = true;
     blast.flatten_latch_modules = options.state_actions;
     blast.abstract_instances = options.module_cuts;
     mini = sn_design_blast_hier_boundary_options(design, top, blast, &stats, &boundary);
     if (!mini) { *reason = "combinational preflight extraction failed"; goto cleanup; }
+    // Only cells approved by the two-sided inventory may bypass state
+    // extraction. Keep all their outputs free and observe every input.
+    if (options.cell_cuts)
+        for (size_t i = 0; i < boundary.primitives.size; ++i)
+        {
+            sn_blast_primitive_t* prim = &sn_vec_at(sn_blast_primitive_t, &boundary.primitives, i);
+            if (prim->module != SN_INVALID_ID) continue;
+            const sn_blast_occurrence_t* occ = &sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, prim->occurrence);
+            const sn_module_t* m = sn_design_get_module_const(design, occ->module);
+            if (sn_obj_type(m, prim->inst) != SN_GATE) continue;
+            uint32_t cell = sn_obj_gate_id(m, prim->inst);
+            if (!options.cell_cuts[cell]) continue;
+            if (prim->ci_count != design->library->cells[cell].output_count ||
+                prim->co_count != design->library->cells[cell].input_count || !prim->ci_count)
+            { *reason = "incomplete Liberty cut interface"; goto cleanup; }
+            prim->explicit_cut = true;
+            if (options.opaque_used) *options.opaque_used = true;
+        }
     source = sn_clock_from_mini(mini);
     if (!source) { *reason = "allocation failure converting extraction"; goto cleanup; }
     if (report && (!options.cec || options.verbose))
@@ -233,7 +264,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             const sn_blast_primitive_t* primitive = &sn_vec_at(sn_blast_primitive_t, &boundary.primitives, i);
             const sn_blast_occurrence_t* occurrence = &sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, primitive->occurrence);
             const sn_module_t* module = sn_design_get_module_const(design, occurrence->module);
-            if (primitive->module != SN_INVALID_ID) ++macros;
+            if (sn_clock_box(&boundary, (uint32_t)i)) ++macros;
             else if (sn_library_latch_boundary(design->library, sn_obj_gate_id(module, primitive->inst))) ++latch_cells;
             else ++ff_cells;
         }
@@ -273,7 +304,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
         else if (bit->kind != SN_BLAST_BOUNDARY_REG_OUTPUT && bit->kind != SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT)
         { *reason = "unsupported non-state input cut"; goto cleanup; }
         if (bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT &&
-            sn_vec_at(sn_blast_primitive_t, &boundary.primitives, bit->owner).module != SN_INVALID_ID)
+            sn_clock_box(&boundary, bit->owner))
             ++macro_inputs;
     }
     if (options.pi_values && options.pi_count != (size_t)primary_inputs)
@@ -285,7 +316,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
     {
         const sn_blast_boundary_bit_t* bit = &sn_vec_at(sn_blast_boundary_bit_t, &boundary.cos, i);
         if (bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_INPUT &&
-            sn_vec_at(sn_blast_primitive_t, &boundary.primitives, bit->owner).module != SN_INVALID_ID)
+            sn_clock_box(&boundary, bit->owner))
         {
             Vec_IntPush(roots, sn_clock_co(source, (uint32_t)i));
             ++macro_outputs;
@@ -398,6 +429,7 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 continue;
             }
         }
+        if (primitive->module == SN_INVALID_ID && primitive->explicit_cut) continue;
         if (primitive->module != SN_INVALID_ID || sn_obj_type(module, primitive->inst) != SN_GATE)
         { *reason = "opaque macro prevents a closed clock model"; goto cleanup; }
         cell = sn_obj_gate_id(module, primitive->inst);
@@ -723,10 +755,27 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
             {
                 const sn_blast_boundary_bit_t* bit = &sn_vec_at(sn_blast_boundary_bit_t, bits, i);
                 if (bit->kind != (direction ? SN_BLAST_BOUNDARY_PRIMITIVE_INPUT : SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT) ||
-                    sn_vec_at(sn_blast_primitive_t, &boundary.primitives, bit->owner).module == SN_INVALID_ID) continue;
+                    !sn_clock_box(&boundary, bit->owner)) continue;
                 bool canonical = true;
                 char* name = sn_blast_boundary_bit_name(design, &boundary, bit, &canonical);
                 const sn_blast_primitive_t* prim = &sn_vec_at(sn_blast_primitive_t, &boundary.primitives, bit->owner);
+                if (prim->module == SN_INVALID_ID)
+                {
+                    const sn_blast_occurrence_t* occ = &sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, prim->occurrence);
+                    const sn_module_t* m = sn_design_get_module_const(design, occ->module);
+                    uint32_t cell = sn_obj_gate_id(m, prim->inst);
+                    const char* type = sn_library_cell_name(design->library, cell);
+                    const char* pin = sn_library_pin_name(design->library, cell, direction ? SN_LIB_INPUT : SN_LIB_OUTPUT, bit->port);
+                    if (!canonical || !type || !*type || !pin || !*pin)
+                    { free(name); *reason = "missing Liberty cut identity"; goto cleanup; }
+                    char* label = ABC_ALLOC(char, strlen(type) + strlen(name) + 64);
+                    if (!label) { free(name); *reason = "allocation failure naming Liberty cuts"; goto cleanup; }
+                    sprintf(label, "cell-%s:%zu:%s:%u:%s", direction ? "input" : "output", strlen(type), type, bit->port, name);
+                    Vec_PtrPush(direction ? result->vNamesOut : result->vNamesIn, label);
+                    if (report && options.verbose) fprintf(report, "cell-cut: %s\n", label);
+                    free(name);
+                    continue;
+                }
                 const sn_module_t* child = sn_design_get_module_const(design, prim->module);
                 const char* type = options.cec && sn_module_is_blackbox(child) ?
                     sn_name_get(&design->names, child->name) : NULL;

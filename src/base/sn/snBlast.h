@@ -116,7 +116,7 @@ typedef struct sn_blast_options_t
     void* lower_context;
     // @blast2 only. Permit a compact but potentially deeper GF(256) ROM implementation.
     bool field_rom;
-    bool opaque_multistate_gates; // Only explicit @blast -f and @blast2 -f.
+    bool opaque_multistate_gates; // Explicit @blast -f, @blast2 -f or conditional @cec -b.
     bool simple_aig; // @blast -n preserves individual ANDs, including constant fanins.
     // Optional enter/leave hook for uncached evaluations. Returns the caller's type.
     sn_obj_type_t (*profile)(sn_blast_ctx_t*, sn_obj_type_t, bool);
@@ -2912,9 +2912,12 @@ static inline void sn_blast_name_append_number(sn_blast_name_t* name, const char
 
 static inline void sn_blast_name_append_bit(sn_blast_name_t* name, uint32_t bit)
 {
-    char text[24];
-    snprintf(text, sizeof(text), "[%u]", bit);
-    sn_blast_name_append(name, text);
+    char text[14], *p = text + sizeof(text);
+    *--p = 0;
+    *--p = ']';
+    do { *--p = (char)('0' + bit % 10); bit /= 10; } while (bit);
+    *--p = '[';
+    sn_blast_name_append(name, p);
 }
 
 static inline void sn_blast_name_object(const sn_module_t* module, sn_obj_id_t object, const char* fallback,
@@ -3120,12 +3123,14 @@ static const char* const sn_blast_reg_slot_names[SN_REG_FANIN_COUNT] = {"d", "cl
 
   Description [Cache state layouts by module when maps are supplied. Clear
                the canonical flag when a fallback name is needed. The caller
-               frees the returned name and any cached maps.]
+               frees the returned name and any cached maps. With a prefix
+               the caller owns one reusable buffer and the returned name
+               is borrowed until the next bit.]
 
 ***********************************************************************/
-static inline char* sn_blast_boundary_bit_name_indexed(const sn_design_t* design, const sn_blast_boundary_t* boundary,
+static inline char* sn_blast_boundary_bit_name_buf(const sn_design_t* design, const sn_blast_boundary_t* boundary,
                                                        const sn_blast_boundary_bit_t* bit, bool* canonical,
-                                                       sn_name_id_t** maps)
+                                                       sn_name_id_t** maps, sn_blast_name_t* prefix)
 {
     sn_blast_name_t name = {NULL, 0, 0};
     bool ok = true;
@@ -3135,14 +3140,21 @@ static inline char* sn_blast_boundary_bit_name_indexed(const sn_design_t* design
             ? sn_design_get_module_const(design,
                                          sn_vec_at(sn_blast_occurrence_t, &boundary->occurrences, occurrence).module)
             : NULL;
+    if (prefix) name = *prefix;
     if (!module)
     {
+        name.size = 0;
         sn_blast_name_append_number(&name, "bit", bit->signal.object);
         sn_blast_name_append_bit(&name, bit->signal.bit);
         *canonical = false;
+        if (prefix)
+        {
+            *prefix = name;
+            prefix->size = 0;
+        }
         return name.text;
     }
-    sn_blast_occurrence_path(design, boundary, occurrence, &name, &ok);
+    if (!prefix) sn_blast_occurrence_path(design, boundary, occurrence, &name, &ok);
     const sn_name_id_t* names = NULL;
     if (maps && (bit->kind == SN_BLAST_BOUNDARY_REG_INPUT || bit->kind == SN_BLAST_BOUNDARY_REG_OUTPUT ||
                  bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_INPUT || bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT))
@@ -3260,7 +3272,19 @@ static inline char* sn_blast_boundary_bit_name_indexed(const sn_design_t* design
     }
     if (!ok)
         *canonical = false;
+    if (prefix)
+    {
+        prefix->text = name.text;
+        prefix->capacity = name.capacity;
+    }
     return name.text;
+}
+
+static inline char* sn_blast_boundary_bit_name_indexed(const sn_design_t* design, const sn_blast_boundary_t* boundary,
+                                                       const sn_blast_boundary_bit_t* bit, bool* canonical,
+                                                       sn_name_id_t** maps)
+{
+    return sn_blast_boundary_bit_name_buf(design, boundary, bit, canonical, maps, NULL);
 }
 
 /**Function*************************************************************

@@ -76,6 +76,7 @@ struct Sn_Man_t_
     ABC_UINT64_T       TargetGenlibSignature;
 };
 
+extern uint64_t * Sn_DesignCountModuleOccurrences( const sn_design_t * pDesign, sn_module_id_t Top );
 extern int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv );
 extern int Sn_CecWrapArith( sn_design_t * pDesign, sn_module_id_t * pTop, int Mode, FILE * pOut, FILE * pErr );
 extern void Sn_CecLowerFree( Vec_Ptr_t * vLower );

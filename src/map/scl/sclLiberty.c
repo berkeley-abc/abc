@@ -28,6 +28,7 @@
 #include "misc/zlib/zlib.h"
 #include "sclLib.h"
 #include "misc/st/st.h"
+#include "misc/util/utilDec.h"
 #include "map/mio/mio.h"
 
 ABC_NAMESPACE_IMPL_START
@@ -280,76 +281,38 @@ static inline long Scl_LibertySkipEntry( char ** ppPos, char * pEnd )
 // finds the matching closing symbol
 static inline char * Scl_LibertyFindMatch( char * pPos, char * pEnd )
 {
-    long Counter = 0;
-    assert( *pPos == '(' || *pPos == '{' );
-    if ( *pPos == '(' )
+    const char Open = *pPos, Close = Open == '(' ? ')' : '}';
+    long Depth = 1;
+    assert( Open == '(' || Open == '{' );
+    ++pPos;
+    // Search bounded runs of table data with the system byte scanner.
+    // As in the original parser, count all nested delimiters, even in strings.
+    while ( pPos < pEnd )
     {
-      ++Counter;
-      ++pPos;
-      for ( ; pPos < pEnd; pPos++ )
-      {
-            // Invariant: Counter > 0.
-            if ( *pPos == '(' ) {
-                Counter++;
-                continue;
-            }
-            else if ( *pPos == ')' ) {
-                Counter--;
-                if ( Counter == 0 )
-                  break;
-            }
-        }
+        char * pStop = (char *)memchr( pPos, Close, pEnd - pPos );
+        char * pStart;
+        if ( !pStop ) break;
+        while ( (pStart = (char *)memchr( pPos, Open, pStop - pPos )) != NULL )
+            ++Depth, pPos = pStart + 1;
+        if ( --Depth == 0 ) return pStop;
+        pPos = pStop + 1;
     }
-    else
-    {
-        ++Counter;
-        ++pPos;
-        for ( ; pPos < pEnd; pPos++ )
-        {
-            // Invariant: Counter > 0.
-            if ( *pPos == '{' ) {
-                Counter++;
-                continue;
-            }
-            else if ( *pPos == '}' ) {
-                Counter--;
-                if ( Counter == 0 )
-                  break;
-            }
-        }
-    }
-    assert( *pPos == ')' || *pPos == '}' );
-    return pPos;
+    return NULL;
 }
-// trims spaces around the head
+// Preserve the line count, including newlines inside tables, and trim only the ends.
 static inline Scl_Pair_t Scl_LibertyUpdateHead( Scl_Tree_t * p, Scl_Pair_t Head )
 {
-    Scl_Pair_t Res;
     char * pBeg = p->pContents + Head.Beg;
     char * pEnd = p->pContents + Head.End;
-    char * pFirstNonSpace = NULL;
-    char * pLastNonSpace = NULL;
-    char * pChar;
-    for ( pChar = pBeg; pChar < pEnd; pChar++ )
-    {
-        if ( *pChar == '\n' ) {
-            p->nLines++;
-            // Note: Scl_LibertyCharIsSpace returns true for '\n', so we can
-            // continue here and save the call to Scl_LibertyCharIsSpace.
-            continue;
-        } else if ( Scl_LibertyCharIsSpace(*pChar) ) {
-            continue;
-        }
-        pLastNonSpace = pChar;
-        if ( pFirstNonSpace == NULL )
-            pFirstNonSpace = pChar;
-    }
-    if ( pFirstNonSpace == NULL || pLastNonSpace == NULL )
-        return Head;
-    assert( pFirstNonSpace && pLastNonSpace );
-    Res.Beg = pFirstNonSpace - p->pContents;
-    Res.End = pLastNonSpace  - p->pContents + 1;
-    return Res;
+    char * pChar = pBeg;
+    while ( pChar < pEnd && (pChar = (char *)memchr(pChar, '\n', pEnd - pChar)) != NULL )
+        ++p->nLines, ++pChar;
+    while ( pBeg < pEnd && Scl_LibertyCharIsSpace(*pBeg) ) ++pBeg;
+    if ( pBeg == pEnd ) return Head;
+    while ( Scl_LibertyCharIsSpace(pEnd[-1]) ) --pEnd;
+    Head.Beg = pBeg - p->pContents;
+    Head.End = pEnd - p->pContents;
+    return Head;
 }
 // returns new item
 static inline Scl_Item_t * Scl_LibertyNewItem( Scl_Tree_t * p, int Type )
@@ -415,10 +378,9 @@ long Scl_LibertyBuildItem( Scl_Tree_t * p, char ** ppPos, char * pEnd )
     Scl_Item_t * pItem;
     Scl_Pair_t Key, Head, Body;
     char * pNext, * pStop;
-    Key.End = 0;
     if ( Scl_LibertySkipSpaces( p, ppPos, pEnd, 0 ) )
         return -2;
-    Key.Beg = *ppPos - p->pContents;
+    Key.Beg = Key.End = *ppPos - p->pContents;
     if ( Scl_LibertySkipEntry( ppPos, pEnd ) )
         goto exit;
     Key.End = *ppPos - p->pContents;
@@ -464,6 +426,7 @@ long Scl_LibertyBuildItem( Scl_Tree_t * p, char ** ppPos, char * pEnd )
     if ( *pNext == '(' )
     {
         pStop = Scl_LibertyFindMatch( pNext, pEnd );
+        if ( !pStop ) goto exit;
         Head.Beg = pNext - p->pContents + 1;
         Head.End = pStop - p->pContents;
         *ppPos = pStop + 1;
@@ -479,6 +442,7 @@ long Scl_LibertyBuildItem( Scl_Tree_t * p, char ** ppPos, char * pEnd )
         if ( *pNext == '{' ) // beginning of body
         {
             pStop = Scl_LibertyFindMatch( pNext, pEnd );
+            if ( !pStop ) goto exit;
             Body.Beg = pNext - p->pContents + 1;
             Body.End = pStop - p->pContents;
             // end of body
@@ -516,7 +480,7 @@ exit:
     if ( p->pError == NULL )
     {
         p->pError = ABC_ALLOC( char, 1000 );
-        sprintf( p->pError, "File \"%s\". Line %6ld. Failed to parse entry \"%s\".\n", 
+        snprintf( p->pError, 1000, "File \"%s\". Line %6ld. Failed to parse entry \"%s\".\n",
             p->pFileName, p->nLines, Scl_LibertyReadString(p, Key) );
     }
     return -1;
@@ -683,11 +647,19 @@ Scl_Tree_t * Scl_LibertyParse( char * pFileName, int fVerbose )
         return NULL;
     pPos = p->pContents;
     Scl_LibertyWipeOutComments( p->pContents, p->pContents+p->nContents );
-    if ( (!Scl_LibertyBuildItem( p, &pPos, p->pContents + p->nContents )) == 0 )
+    if ( Scl_LibertyBuildItem( p, &pPos, p->pContents + p->nContents ) != 0 )
     {
         if ( p->pError ) printf( "%s", p->pError );
         printf( "Parsing failed.  " );
         Abc_PrintTime( 1, "Parsing time", Abc_Clock() - p->clkStart );
+        // Keep a complete library if parsing failed only after its closing brace.
+        // Child is -1 on a body error and -2 for a valid empty body.
+        if ( p->nItems == 0 || Scl_LibertyRoot(p)->Child == -1 ||
+             Scl_LibertyCompare(p, Scl_LibertyRoot(p)->Key, (char *)"library") )
+        {
+            Scl_LibertyStop( p, 0 );
+            return NULL;
+        }
     }
     else if ( fVerbose )
     {
@@ -1166,8 +1138,9 @@ Vec_Flt_t * Scl_LibertyReadFloatVec( char * pName )
 {
     char * pToken, * pSave = NULL;
     Vec_Flt_t * vValues = Vec_FltAlloc( 100 );
+    int fDot = strtod("0.5", NULL) == 0.5;
     for ( pToken = Abc_UtilStrtok(pName, " \t\n\r\\\",", &pSave); pToken; pToken = Abc_UtilStrtok(NULL, " \t\n\r\\\",", &pSave) )
-        Vec_FltPush( vValues, atof(pToken) );
+        Vec_FltPush( vValues, Abc_DecRead(pToken, NULL, fDot) );
     return vValues;
 }
 

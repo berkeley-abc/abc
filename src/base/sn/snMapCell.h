@@ -258,7 +258,8 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
 static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_module_id_t root,
     Mio_Library_t* mio, sn_map_cell_partition_fn map, void* context,
     sn_map_cell_stats_t* stats, const char** reason, sn_map_cell_profile_t* profile,
-    bool propagate, bool reuse, FILE* progress, sn_mio_binding_t* checked, sn_profile_t* monitor)
+    bool propagate, bool reuse, FILE* progress, sn_mio_binding_t* checked, sn_profile_t* monitor,
+    bool mapper_checked_ports)
 {
     size_t count = design->modules.size;
     uint8_t* reachable = (uint8_t*)calloc(count, 1);
@@ -269,6 +270,8 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
     sn_ntk_gates_t gates = {NULL, NULL, 0};
     sn_map_class_t* order = NULL;
     Abc_Ntk_t* network = NULL;
+    sn_ntk_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
     abctime started = 0;
     memset(stats, 0, sizeof(*stats));
     if (profile) memset(profile, 0, sizeof(*profile));
@@ -357,6 +360,7 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
         }
         else
         {
+            sn_ntk_plan_destroy(&plan);
             if (network) Abc_NtkDelete(network);
             network = map(context, id, sn_name_get(&design->names, original_name), aig);
         }
@@ -364,7 +368,9 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
         Mini_AigStop(aig);
         bool ports = network && (size_t)Abc_NtkCiNum(network) == boundary.cis.size &&
                      (size_t)Abc_NtkCoNum(network) == boundary.cos.size;
-        if (ports)
+        // Only the built-in mapper checks names on the GIA itself. Other
+        // callbacks must still return the documented ordered network names.
+        if (ports && !plan.state.nodes && !mapper_checked_ports)
         {
             Abc_Obj_t* port;
             int index;
@@ -388,14 +394,16 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
             do { snprintf(temporary_name, sizeof(temporary_name), "__sn_cell_partition_%u_%u", id, suffix++); }
             while (sn_design_find_module(design, temporary_name) != SN_INVALID_ID);
             if (profile) started = Abc_ClockHr();
-            replacement = sn_design_add_mapped_network_indexed(design, id, network, mio, &boundary,
-                                                               temporary_name, true, reason, gates.index, NULL);
+            if (plan.state.nodes ||
+                sn_ntk_plan_prepare(&plan, design, network, mio, &boundary, reason, gates.index, NULL))
+                replacement = sn_ntk_plan_build(&plan, design, id, &boundary, temporary_name, true, reason, NULL);
             if (profile) profile->construct += Abc_ClockHr() - started;
         }
         else *reason = "mapping failed or changed partition port correspondence";
         sn_blast_boundary_destroy(&boundary);
         if (!reuse || index + 1 == count || order[index].representative != order[index+1].representative)
         {
+            sn_ntk_plan_destroy(&plan);
             if (network) Abc_NtkDelete(network);
             network = NULL;
         }
@@ -421,6 +429,7 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
     success = true;
 cleanup:
     sn_design_end_rebuild(design);
+    sn_ntk_plan_destroy(&plan);
     sn_ntk_gates_destroy(&gates);
     if (network) Abc_NtkDelete(network);
     free(order);
@@ -436,7 +445,7 @@ static inline bool sn_design_map_cell_hierarchy_options(sn_design_t* design, sn_
     bool propagate, bool reuse, FILE* progress)
 {
     return sn_design_map_cell_hierarchy_bound(design, root, mio, map, context, stats, reason, profile,
-                                               propagate, reuse, progress, NULL, NULL);
+                                               propagate, reuse, progress, NULL, NULL, false);
 }
 
 static inline bool sn_design_map_cell_hierarchy_profile(sn_design_t* design, sn_module_id_t root,

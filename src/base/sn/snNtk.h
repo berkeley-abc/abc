@@ -28,7 +28,7 @@
 ABC_NAMESPACE_HEADER_START
 
 // One record per ABC node; twins share a physical owner, not a logic output.
-// The mini-mapping strings below are private node IDs, never cell-name IDs.
+// The checked mapping stores numeric node IDs, independent of cell names.
 typedef struct sn_ntk_node_t
 {
     const sn_mio_binding_t* binding;
@@ -44,27 +44,21 @@ typedef struct sn_ntk_context_t
     uint64_t next_name; // monotonic across all nodes in one reconstruction
 } sn_ntk_context_t;
 
-static inline uint32_t sn_ntk_resolve(void* context, const char* name)
+typedef struct sn_ntk_plan_t
 {
-    const sn_ntk_context_t* state = (const sn_ntk_context_t*)context;
-    if (*name++ != 'n' || !*name)
-        return SN_INVALID_ID;
-    uint64_t id = 0;
-    do
-    {
-        if (*name < '0' || *name > '9')
-            return SN_INVALID_ID;
-        id = 10 * id + (unsigned)(*name++ - '0');
-        if (id >= state->count)
-            return SN_INVALID_ID;
-    } while (*name);
-    return (uint32_t)id;
-}
+    sn_ntk_context_t state;
+    sn_gate_layout_t layout;
+    uint32_t* pins;
+} sn_ntk_plan_t;
 
-static inline bool sn_ntk_validate(void* context, uint32_t id, uint32_t count)
+static inline void sn_ntk_plan_destroy(sn_ntk_plan_t* plan)
 {
-    const sn_ntk_context_t* state = (const sn_ntk_context_t*)context;
-    return id < state->count && state->nodes[id].present && state->nodes[id].inputs == count;
+    free(plan->state.nodes);
+    free(plan->layout.fanin_indices);
+    free(plan->layout.fanin_counts);
+    free(plan->layout.gate_ids);
+    free(plan->pins);
+    memset(plan, 0, sizeof(*plan));
 }
 
 static inline sn_obj_id_t sn_ntk_construct(void* context, sn_module_t* module, uint32_t id,
@@ -142,19 +136,26 @@ static inline void sn_ntk_gates_destroy(sn_ntk_gates_t* gates)
     free(gates->owned);
 }
 
-// All cells, pin permutations, twin connections and topology are checked before
-// adding a module. Call on a replacement design and install only after sn_check.
-// Main-network connectivity and Mio IDs are never changed by this adapter.
-static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* design, sn_module_id_t source,
-    Abc_Ntk_t* network, Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char* name,
-    bool reuse_scalars, const char** reason, st__table* gates, sn_profile_t* profile)
+/**Function*************************************************************
+
+  Synopsis    [Validates a mapped network once and records the gate connections.]
+
+  Description [The plan borrows Mio bindings until all definitions in its
+  class have been rebuilt. It owns the node IDs, topology and pin order.
+  Check every node, twin and output before changing the design.]
+
+***********************************************************************/
+static inline bool sn_ntk_plan_prepare(sn_ntk_plan_t* plan, sn_design_t* design, Abc_Ntk_t* network,
+    Mio_Library_t* mio, const sn_blast_boundary_t* boundary, const char** reason,
+    st__table* gates, sn_profile_t* profile)
 {
-    sn_module_id_t result = SN_INVALID_ID;
-    sn_ntk_context_t state = {NULL, 0, design->names.names.size};
+    sn_ntk_context_t* state = &plan->state;
+    sn_gate_layout_t* layout = &plan->layout;
     int* indices = NULL;
     Vec_Ptr_t* nodes = NULL;
-    Vec_Int_t* mapping = NULL;
-    Vec_Str_t* names = NULL;
+    size_t pin_count = 0;
+    uint32_t* cursor = NULL;
+    bool result = false;
     Abc_Obj_t *node, *fanin;
     int i, k;
     *reason = "expected a combinational mapped network bound to the current SN/Mio library";
@@ -169,16 +170,16 @@ static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* d
         return result;
     }
     *reason = "out of memory preparing mapped-network reconstruction";
-    state.count = (uint32_t)Abc_NtkObjNumMax(network);
-    state.nodes = (sn_ntk_node_t*)calloc(state.count, sizeof(*state.nodes));
-    indices = (int*)malloc((size_t)state.count * sizeof(*indices));
-    if (!state.nodes || !indices)
+    state->count = (uint32_t)Abc_NtkObjNumMax(network);
+    state->nodes = (sn_ntk_node_t*)calloc(state->count, sizeof(*state->nodes));
+    indices = (int*)malloc((size_t)state->count * sizeof(*indices));
+    if (!state->nodes || !indices)
         goto cleanup;
-    for (uint32_t id = 0; id < state.count; ++id)
+    for (uint32_t id = 0; id < state->count; ++id)
     {
         indices[id] = -1;
-        state.nodes[id].owner = id;
-        state.nodes[id].object = SN_INVALID_ID;
+        state->nodes[id].owner = id;
+        state->nodes[id].object = SN_INVALID_ID;
     }
     nodes = Abc_NtkDfs(network, 0);
     Abc_NtkForEachCi(network, node, i)
@@ -188,8 +189,8 @@ static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* d
         if (profile && !(i & 4095)) sn_profile_progress(profile, "validate", "nodes", i, Vec_PtrSize(nodes));
         uint32_t id = (uint32_t)Abc_ObjId(node);
         sn_mio_binding_t* binding = NULL;
-        state.nodes[id].present = true;
-        state.nodes[id].inputs = (uint32_t)Abc_ObjFaninNum(node);
+        state->nodes[id].present = true;
+        state->nodes[id].inputs = (uint32_t)Abc_ObjFaninNum(node);
         *reason = "mapped nodes must not carry complemented edges";
         if (Abc_ObjFaninC0(node) || Abc_ObjFaninC1(node))
             goto cleanup;
@@ -197,6 +198,8 @@ static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* d
         Abc_ObjForEachFanin(node, fanin, k)
             if (indices[Abc_ObjId(fanin)] < 0)
                 goto cleanup;
+        if (state->nodes[id].inputs > SIZE_MAX / sizeof(uint32_t) - pin_count) goto cleanup;
+        pin_count += state->nodes[id].inputs;
         indices[id] = Abc_NtkCiNum(network) + i;
         if (Abc_ObjIsBarBuf(node))
             continue;
@@ -210,9 +213,9 @@ static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* d
             goto cleanup;
         }
         *reason = "mapped node has the wrong number of physical inputs";
-        if (binding->input_count != state.nodes[id].inputs)
+        if (binding->input_count != state->nodes[id].inputs)
             goto cleanup;
-        state.nodes[id].binding = binding;
+        state->nodes[id].binding = binding;
     }
     // Pair in physical object order, never DFS order: FetchTwinNode looks only
     // forward, so the second output of one pair can appear to twin with the
@@ -221,20 +224,20 @@ static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* d
     Abc_NtkForEachNode(network, node, i)
     {
         uint32_t id = (uint32_t)Abc_ObjId(node);
-        if (Abc_ObjIsBarBuf(node) || state.nodes[id].paired)
+        if (Abc_ObjIsBarBuf(node) || state->nodes[id].paired)
             continue;
         Abc_Obj_t* twin = Abc_NtkFetchTwinNode(node);
         if (!twin)
             continue;
         uint32_t other = (uint32_t)Abc_ObjId(twin);
-        if (state.nodes[other].paired ||
+        if (state->nodes[other].paired ||
             Mio_GateReadTwin((Mio_Gate_t*)twin->pData) != (Mio_Gate_t*)node->pData)
             continue;
-        state.nodes[id].paired = state.nodes[other].paired = true;
-        if (!state.nodes[id].present || !state.nodes[other].present)
+        state->nodes[id].paired = state->nodes[other].paired = true;
+        if (!state->nodes[id].present || !state->nodes[other].present)
             continue;
-        const sn_mio_binding_t* left = state.nodes[id].binding;
-        const sn_mio_binding_t* right = state.nodes[other].binding;
+        const sn_mio_binding_t* left = state->nodes[id].binding;
+        const sn_mio_binding_t* right = state->nodes[other].binding;
         *reason = "twin nodes disagree on their physical cell or pin connections";
         if (!left || !right || left->kind != SN_MIO_CELL || right->kind != SN_MIO_CELL ||
             left->cell != right->cell || left->output == right->output || left->input_count != right->input_count)
@@ -242,51 +245,62 @@ static inline sn_module_id_t sn_design_add_mapped_network_indexed(sn_design_t* d
         for (uint32_t p = 0; p < left->input_count; ++p)
             if (Abc_ObjFanin(node, (int)left->inputs[p]) != Abc_ObjFanin(twin, (int)right->inputs[p]))
                 goto cleanup;
-        state.nodes[other].owner = id;
+        state->nodes[other].owner = id;
     }
-    mapping = Vec_IntAlloc(1024);
-    names = Vec_StrAlloc(1024);
-    Vec_IntPush(mapping, Abc_NtkCiNum(network));
-    Vec_IntPush(mapping, Abc_NtkCoNum(network));
-    Vec_IntPush(mapping, Vec_PtrSize(nodes));
-    Vec_IntPush(mapping, 0);
+    *reason = "out of memory indexing mapped connections";
+    layout->ci_count = (uint32_t)Abc_NtkCiNum(network);
+    layout->co_count = (uint32_t)Abc_NtkCoNum(network);
+    layout->node_count = (uint32_t)Vec_PtrSize(nodes);
+    if (layout->co_count > SIZE_MAX / sizeof(uint32_t) - pin_count) goto cleanup;
+    plan->pins = (uint32_t*)calloc(pin_count + layout->co_count, sizeof(uint32_t));
+    if ((pin_count || layout->co_count) && !plan->pins) goto cleanup;
+    layout->fanin_counts = (uint32_t*)calloc(layout->node_count, sizeof(uint32_t));
+    layout->fanin_indices = (const uint32_t**)calloc(layout->node_count, sizeof(uint32_t*));
+    layout->gate_ids = (uint32_t*)calloc(layout->node_count, sizeof(uint32_t));
+    if (layout->node_count && (!layout->fanin_counts || !layout->fanin_indices || !layout->gate_ids))
+        goto cleanup;
+    cursor = plan->pins;
     Vec_PtrForEachEntry(Abc_Obj_t*, nodes, node, i)
     {
-        char key[32];
-        Vec_IntPush(mapping, Abc_ObjFaninNum(node));
+        layout->gate_ids[i] = (uint32_t)Abc_ObjId(node);
+        layout->fanin_counts[i] = (uint32_t)Abc_ObjFaninNum(node);
+        layout->fanin_indices[i] = cursor;
         Abc_ObjForEachFanin(node, fanin, k)
-            Vec_IntPush(mapping, indices[Abc_ObjId(fanin)]);
-        snprintf(key, sizeof(key), "n%u", (unsigned)Abc_ObjId(node));
-        Vec_StrPrintStr(names, key);
-        Vec_StrPush(names, '\0');
+            *cursor++ = (uint32_t)indices[Abc_ObjId(fanin)];
     }
+    layout->output_indices = cursor;
     Abc_NtkForEachCo(network, node, i)
     {
         *reason = "mapped output has an absent or complemented driver";
         if (Abc_ObjFaninNum(node) != 1 || Abc_ObjFaninC0(node) || indices[Abc_ObjFaninId0(node)] < 0)
             goto cleanup;
-        Vec_IntPush(mapping, indices[Abc_ObjFaninId0(node)]);
-    }
-    while (!Vec_StrSize(names) || Vec_StrSize(names) % sizeof(int))
-        Vec_StrPush(names, '\0');
-    for (i = 0; i < Vec_StrSize(names); i += (int)sizeof(int))
-    {
-        int value;
-        memcpy(&value, Vec_StrArray(names) + i, sizeof(value));
-        Vec_IntPush(mapping, value);
+        *cursor++ = (uint32_t)indices[Abc_ObjFaninId0(node)];
     }
     sn_profile_phase(profile, "resolve");
-    *reason = "checked mini-mapping reconstruction failed";
-    result = sn_design_add_gate_module_impl(design, source, Vec_IntArray(mapping), (size_t)Vec_IntSize(mapping),
-        boundary, sn_ntk_resolve, &state, name, sn_ntk_validate, sn_ntk_construct, reuse_scalars, profile);
-    if (result != SN_INVALID_ID)
-        *reason = NULL;
+    *reason = NULL;
+    result = true;
 cleanup:
-    free(state.nodes);
     free(indices);
     if (nodes) Vec_PtrFree(nodes);
-    if (mapping) Vec_IntFree(mapping);
-    if (names) Vec_StrFree(names);
+    return result;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Replays a verified mapping with fresh object IDs and local names.]
+
+***********************************************************************/
+static inline sn_module_id_t sn_ntk_plan_build(sn_ntk_plan_t* plan, sn_design_t* design, sn_module_id_t source,
+    const sn_blast_boundary_t* boundary, const char* name, bool reuse_scalars, const char** reason,
+    sn_profile_t* profile)
+{
+    sn_ntk_context_t* state = &plan->state;
+    state->next_name = design->names.names.size;
+    for (uint32_t i = 0; i < plan->layout.node_count; ++i)
+        state->nodes[plan->layout.gate_ids[i]].object = SN_INVALID_ID;
+    sn_module_id_t result = sn_gate_build(design, source, boundary, name, &plan->layout, NULL,
+                                           sn_ntk_construct, state, reuse_scalars, profile);
+    *reason = result == SN_INVALID_ID ? "checked mapped-network reconstruction failed" : NULL;
     return result;
 }
 
@@ -297,9 +311,12 @@ static inline sn_module_id_t sn_design_add_mapped_network_impl(sn_design_t* desi
     sn_ntk_gates_t gates = {NULL, NULL, 0};
     sn_module_id_t result = SN_INVALID_ID;
     *reason = "cannot index the selected mapping library";
-    if (mio && sn_ntk_gates_init(&gates, mio, NULL))
-        result = sn_design_add_mapped_network_indexed(design, source, network, mio, boundary, name,
-                                                      reuse_scalars, reason, gates.index, profile);
+    sn_ntk_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    if (mio && sn_ntk_gates_init(&gates, mio, NULL) &&
+        sn_ntk_plan_prepare(&plan, design, network, mio, boundary, reason, gates.index, profile))
+        result = sn_ntk_plan_build(&plan, design, source, boundary, name, reuse_scalars, reason, profile);
+    sn_ntk_plan_destroy(&plan);
     sn_ntk_gates_destroy(&gates);
     return result;
 }

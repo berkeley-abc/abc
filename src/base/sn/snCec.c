@@ -49,6 +49,7 @@ typedef struct Sn_CecSide_t_
     sn_design_t * pDesign;
     sn_module_id_t Top;
     int fOwned;
+    uint64_t * pCuts; // reachable occurrences of each unsupported Liberty cell
 } Sn_CecSide_t;
 
 // Combinational port dependencies of one definition, by bits in port order.
@@ -70,7 +71,7 @@ typedef struct Sn_Cec_t_
     Sn_ReadOptions_t Read;
     Vec_Ptr_t * vExtra;
     const char * pReset, * pExport;
-    int fPhysical, fMacros, fHier, fMatchOnly, fVerbose, fLower, fMulti;
+    int fPhysical, fMacros, fCells, fHier, fMatchOnly, fVerbose, fLower, fMulti;
     int Wrap;
     int nConflicts, nSeconds, nModules, fConditional;
     Vec_Ptr_t * vDeps[2]; // port dependencies of each definition proved under child cuts
@@ -371,6 +372,138 @@ static int Sn_CecInputs( Sn_Cec_t * p, Sn_Man_t * pSn, int nFiles, char ** ppFil
 
 /**Function*************************************************************
 
+  Synopsis    [Classifies a Liberty cell once, using the clock extractor's contract.]
+
+  Description [A valid scalar boundary with unknown behavior can be paired
+  under -b. Invalid pins, three-state drivers and malformed cells are never
+  repaired by a cut. Keep collision checks on supported two-control flops.]
+
+***********************************************************************/
+static const char * Sn_CecCellReason( const sn_library_t * l, uint32_t Id, int * pfCut )
+{
+    const sn_library_cell_t * c = l->cells + Id;
+    const sn_lib_t * m = c->model;
+    const sn_lib_cell_t * r = m->cells + c->local_id;
+    const char * pReason = NULL;
+    sn_seq_info_t Info;
+    *pfCut = 0;
+    if ( !sn_lib_cell_is_sequential(m, c->local_id) && sn_expr_check(l->functions + Id) )
+        return NULL;
+    if ( !sn_library_latch_boundary(l, Id) && !sn_library_opaque_boundary_mode(l, Id, true, true) )
+        return c->unsupported_reason ? c->unsupported_reason : "unsupported clock extraction boundary";
+    if ( !sn_library_seq_info(l, Id, &Info) )
+        pReason = "allocation failure deriving cell descriptor";
+    else
+    {
+        *pfCut = 1;
+        if ( r->statetable_count )
+            pReason = "Liberty statetable";
+        else if ( !sn_lib_cell_is_sequential(m, c->local_id) )
+            pReason = "missing output function";
+        else if ( !Info.state )
+            pReason = "multiple states, state bank or secondary control";
+        else if ( !sn_seq_proof_eligible(&Info, true) )
+            pReason = Info.abstract_reason;
+        else if ( Info.latch && (Info.state->clear != SN_LIB_NONE || Info.state->preset != SN_LIB_NONE) )
+            pReason = "latch with asynchronous control";
+    }
+    sn_seq_info_destroy(&Info);
+    return pReason;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reports every unsupported type and a representative instance.]
+
+  Description [Count occurrences on the definition DAG, including reused
+  definitions. Inspect both sides before building any proof scope.]
+
+***********************************************************************/
+static int Sn_CecInventory( Sn_Cec_t * p, int Side )
+{
+    Sn_CecSide_t * s = &p->Side[Side];
+    sn_design_t * d = s->pDesign;
+    sn_library_t * l = d->library;
+    uint64_t * pMults;
+    const sn_module_t ** pFirst;
+    sn_obj_id_t * pGate;
+    int Valid = 1;
+    if ( !l || !l->cell_count ) return 1;
+    if ( !sn_library_compile(l) ) return 0;
+    pMults = Sn_DesignCountModuleOccurrences(d, s->Top);
+    s->pCuts = ABC_CALLOC(uint64_t, l->cell_count);
+    pFirst = ABC_CALLOC(const sn_module_t *, l->cell_count);
+    pGate = ABC_ALLOC(sn_obj_id_t, l->cell_count);
+    if ( !pMults || !s->pCuts || !pFirst || !pGate ) { Valid = 0; goto done; }
+    for ( size_t i = 0; i < d->modules.size; ++i ) if ( pMults[i] )
+    {
+        const sn_module_t * m = sn_design_get_module_const(d, (sn_module_id_t)i);
+        for ( size_t k = 0; k < m->type_objects[SN_GATE].size; ++k )
+        {
+            sn_obj_id_t Obj = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_GATE], k);
+            uint32_t Id = sn_obj_gate_id(m, Obj);
+            if ( Id >= l->cell_count || UINT64_MAX - s->pCuts[Id] < pMults[i] )
+            { Valid = 0; goto done; }
+            if ( !pFirst[Id] ) { pFirst[Id] = m; pGate[Id] = Obj; }
+            s->pCuts[Id] += pMults[i];
+        }
+    }
+    for ( uint32_t i = 0; i < l->cell_count; ++i ) if ( pFirst[i] )
+    {
+        const sn_module_t * m = pFirst[i];
+        int fCut;
+        const char * pReason = Sn_CecCellReason(l, i, &fCut);
+        if ( !pReason ) { s->pCuts[i] = 0; continue; }
+        fprintf(p->pOut, "@cec: %s unsupported Liberty cell %s, occurrences=%llu, module=%s instance=%s: %s (%s).\n",
+            Side ? "implementation" : "reference", sn_library_cell_name(l, i), (unsigned long long)s->pCuts[i],
+            sn_check_module_name(m), sn_obj_name_id(m, pGate[i]) == SN_INVALID_ID ? "<unnamed>" : sn_obj_name(m, pGate[i]),
+            pReason, !fCut ? "cannot cut" : p->fCells ? "conditional cut requested" : "requires -b");
+        if ( !fCut || !p->fCells ) Valid = 0;
+    }
+done:
+    ABC_FREE(pFirst);
+    ABC_FREE(pGate);
+    ABC_FREE(pMults);
+    return Valid;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Requires the same bound Liberty source and multiplicity per cut type.]
+
+  Description [Use the SN library identity of @read_lib. Actual occurrence
+  paths and every pin are checked separately in each named signature.]
+
+***********************************************************************/
+static int Sn_CecCheckCells( Sn_Cec_t * p )
+{
+    int Valid = Sn_CecInventory(p, 0);
+    Valid &= Sn_CecInventory(p, 1);
+    if ( !Valid ) return 0;
+    for ( int k = 0; k < 2; ++k )
+    {
+        const sn_library_t * a = p->Side[k].pDesign->library;
+        const sn_library_t * b = p->Side[!k].pDesign->library;
+        for ( uint32_t i = 0; a && i < a->cell_count; ++i ) if ( p->Side[k].pCuts[i] )
+        {
+            const char * pName = sn_library_cell_name(a, i);
+            uint32_t j = sn_library_find_cell(b, pName);
+            const sn_library_cell_t * c = a->cells + i;
+            if ( j == SN_LIB_NONE || p->Side[k].pCuts[i] != p->Side[!k].pCuts[j] ||
+                 c->model->source_size != b->cells[j].model->source_size ||
+                 c->model->source_hash != b->cells[j].model->source_hash ||
+                 c->local_id != b->cells[j].local_id )
+            {
+                fprintf(p->pErr, "@cec: Liberty cut %s has a different model or occurrence count.\n", pName);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Recognizes state inputs and their observations from the clock abstraction.]
 
 ***********************************************************************/
@@ -585,6 +718,16 @@ static int Sn_CecReplay( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * a, const char 
 
 /**Function*************************************************************
 
+  Synopsis    [Compares the two signed literals of one observation in a shared miter.]
+
+***********************************************************************/
+static inline int Sn_CecPairEqual( Gia_Man_t * m, int i )
+{
+    return Gia_ObjFaninLit0p(m, Gia_ManCo(m, 2*i)) == Gia_ObjFaninLit0p(m, Gia_ManCo(m, 2*i+1));
+}
+
+/**Function*************************************************************
+
   Synopsis    [Reports pairs still distinct in the returned reduced miter.]
 
 ***********************************************************************/
@@ -594,7 +737,7 @@ static void Sn_CecOpenPairs( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g )
     if ( Gia_ManCoNum(m) != 2 * Gia_ManCoNum(g) ) return;
     for ( i = 0; i < Gia_ManCoNum(g); ++i )
     {
-        if ( Gia_ObjFaninLit0p(m, Gia_ManCo(m, 2*i)) == Gia_ObjFaninLit0p(m, Gia_ManCo(m, 2*i+1)) )
+        if ( Sn_CecPairEqual(m, i) )
             continue;
         if ( ++nOpen <= 12 || p->fVerbose )
             fprintf(p->pOut, "@cec: unresolved %s.\n", (char *)Vec_PtrEntry(g->vNamesOut, i));
@@ -724,14 +867,16 @@ static int Sn_CecExport( Sn_Cec_t * p )
 
 /**Function*************************************************************
 
-  Synopsis    [Runs ordinary &cec on a dual-output miter with the remaining budget.]
+  Synopsis    [Checks structural equality before calling ordinary &cec.]
 
 ***********************************************************************/
 static int Sn_CecProve( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g )
 {
     Cec_ParCec_t Pars;
     Gia_Man_t * pReduced = NULL;
-    int Status;
+    int Status, i, nPairs = Gia_ManCoNum(m) / 2;
+    if ( !nPairs || Gia_ManCoNum(m) % 2 || Gia_ManRegNum(m) || (g && Gia_ManCoNum(g) != nPairs) )
+        return -2;
     Cec_ManCecSetDefaultParams(&Pars);
     // The driver reports the verdict after replay. Intermediate checks
     // (including control exclusion) do not decide the top-level miter.
@@ -747,6 +892,15 @@ static int Sn_CecProve( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g )
             if ( g ) Sn_CecOpenPairs(p, m, g);
             return -1;
         }
+    }
+    // Both sides now share one literal space. Keep the complete miter
+    // and the original observation indices if any pair needs a solver.
+    for ( i = 0; i < nPairs; ++i )
+        if ( !Sn_CecPairEqual(m, i) ) break;
+    if ( i == nPairs )
+    {
+        if ( p->fVerbose ) fprintf(p->pOut, "@cec: all %d pairs match structurally.\n", nPairs);
+        return 1;
     }
     Status = g ? Cec_ManVerifyWithReport(m, &Pars, &pReduced) : Cec_ManVerify(m, &Pars);
     if ( Status < 0 && g ) Sn_CecOpenPairs(p, pReduced ? pReduced : m, g);
@@ -927,7 +1081,7 @@ static int Sn_CecExclusion( void * pContext, Gia_Man_t * g, int First, int Count
     Gia_ManStop(cone);
     Status = Sn_CecProve(p, m, NULL);
     if ( Status == 1 )
-        fprintf(p->pOut, "@cec: proved clear/preset exclusion on %d state bits by SAT.\n", Vec_IntSize(vPos));
+        fprintf(p->pOut, "@cec: proved clear/preset exclusion on %d state bits.\n", Vec_IntSize(vPos));
     else if ( m->pCexComb && (unsigned)m->pCexComb->iPo < (unsigned)Vec_IntSize(vPos) )
         fprintf(p->pErr, "@cec: conflicting clear/preset at state index %d.\n", Vec_IntEntry(vPos, m->pCexComb->iPo)-First);
     Gia_ManStop(m);
@@ -1325,6 +1479,7 @@ static int Sn_CecScope( Sn_Cec_t * p, sn_module_id_t x, sn_module_id_t y, int fC
                 fChildren ? " (child ports cut)" : "");
         Opt.port_refs[0] = vRefs[0] = fPorts ? Vec_IntAlloc(100) : NULL;
         Opt.port_refs[1] = vRefs[1] = fPorts ? Vec_IntAlloc(100) : NULL;
+        Opt.cell_cuts = p->fCells ? p->Side[i].pCuts : NULL;
         g[i] = sn_design_clock_abstract(d, id, Opt, p->pOut, &reason);
         if ( !g[i] )
         {
@@ -1550,7 +1705,7 @@ int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv )
     p->vExtra = Vec_PtrAlloc(4);
     p->nConflicts = 1000;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "M:D:F:B:L:G:T:C:R:O:A:acupmkenvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "M:D:F:B:L:G:T:C:R:O:A:acubpmkenvh")) != EOF )
     {
         switch ( c )
         {
@@ -1574,6 +1729,7 @@ int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv )
         case 'a': p->fLower ^= 1; break;
         case 'c': p->fMulti ^= 1; break;
         case 'u': p->fMacros = 1; break;
+        case 'b': p->fCells ^= 1; break;
         case 'p': p->fPhysical ^= 1; break;
         case 'm': p->fHier ^= 1; break;
         case 'k': fKeep ^= 1; break;
@@ -1593,6 +1749,8 @@ int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( c < 0 ) { Ret = 0; goto done; }
     if ( !c )
     { fprintf(p->pErr, "@cec: could not prepare the two designs. Comparison not performed.\n"); goto done; }
+    if ( !Sn_CecCheckCells(p) )
+    { fprintf(p->pErr, "@cec: Liberty inventory prevents comparison. No proof performed.\n@cec: comparison refused.\n"); goto done; }
     if ( p->pExport && !Sn_CecStartPoints(p) )
     { fprintf(p->pErr, "@cec: cannot buffer proof report.\n"); goto done; }
     fprintf(p->pOut, "@cec: two-state SN, %s names, arbitrary corresponding state. No initial-state or timing claim.\n",
@@ -1647,7 +1805,7 @@ int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( (Status == 0 || Status == -1) && !fStop && !p->fMatchOnly ) Ret = 0;
     goto done;
 usage:
-    Abc_Print(-2, "usage: @cec -S | @cec [-M top] [-D def] [-F file] [-B box] [-L lib] [-G list] [-R list] [-O file] [-A ops] [-TC num] [-acupmkenvh] [ref [impl]]\n"
+    Abc_Print(-2, "usage: @cec -S | @cec [-M top] [-D def] [-F file] [-B box] [-L lib] [-G list] [-R list] [-O file] [-A ops] [-TC num] [-acubpmkenvh] [ref [impl]]\n"
                   "\t          name-matched combinational equivalence of SN designs using &cec\n"
                   "\t          try a trailing _reg on unmatched FF and latch names after exact matches\n"
                   "\t-S       : retain the current read for later checks, before synthesis\n"
@@ -1665,6 +1823,7 @@ usage:
                   "\t-a       : toggle lowering all native memories on both sides [default = no]\n"
                   "\t-c       : toggle same-clock multi-write lowering with -a [default = no]\n"
                   "\t-u       : allow declared opaque modules as conditional cuts [default = no]\n"
+                  "\t-b       : toggle conditional cuts for matching unsupported Liberty cells [default = no]\n"
                   "\t-p       : toggle physical cell names, ignoring sn_state_name [default = no]\n"
                   "\t-m       : toggle per-module proofs (flat retry for wrapped arithmetic needs -T) [default = no]\n"
                   "\t-k       : toggle keeping -m hierarchical without flat fallback [default = no]\n"
@@ -1680,7 +1839,10 @@ done:
     Sn_CecClosePoints(p);
     if ( p->pCex ) Abc_CexFree(p->pCex);
     for ( int i = 0; i < 2; ++i )
+    {
+        ABC_FREE(p->Side[i].pCuts);
         if ( p->Side[i].fOwned ) sn_design_destroy(p->Side[i].pDesign);
+    }
     Vec_PtrFree(p->vExtra);
     Vec_PtrFree(p->Read.vDefines);
     Vec_PtrFree(p->Read.vBlackboxes);

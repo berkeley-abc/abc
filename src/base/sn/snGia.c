@@ -1258,19 +1258,35 @@ Gia_Man_t * Sn_DesignToGia2( const sn_design_t * pDesign, sn_module_id_t Top,
 
 /**Function*************************************************************
 
-  Synopsis    [Finds a boundary name or its first free slot.]
+  Synopsis    [Returns a matching slot or inserts the next name and returns nSlots.]
 
-  Description [The table borrows the GIA's strings. A separate string pool with
-               int offsets could overflow even when the CI and CO counts fit in
-               int.]
+  Description [Store a hash fragment and a one-based index into the two
+  name vectors. Probe collisions rarely require fetching a long string.
+  The full name still decides equality, regardless of prefix boundaries.]
 
 ***********************************************************************/
-static char ** Sn_GiaNameSlot( char ** pSlots, size_t nSlots, const char * pName )
+static size_t Sn_GiaNameSlot( Gia_Man_t * pGia, uint64_t * pSlots, size_t nSlots,
+                              const char * pName, size_t Prefix, uint64_t Hash )
 {
-    size_t i = (size_t)sn_name_hash(pName) % nSlots;
-    while ( pSlots[i] && strcmp(pSlots[i], pName) )
+    const unsigned char * p = (const unsigned char *)pName + Prefix;
+    size_t i;
+    while ( *p )
+        Hash = (Hash ^ *p++) * UINT64_C(1099511628211);
+    i = (size_t)(Hash % nSlots);
+    while ( pSlots[i] )
+    {
+        if ( (pSlots[i] >> 32) == (Hash >> 32) )
+        {
+            uint32_t Index = (uint32_t)pSlots[i] - 1, nIn = (uint32_t)Gia_ManCiNum(pGia);
+            const char * pOld = (const char *)(Index < nIn ? Vec_PtrEntry(pGia->vNamesIn, (int)Index) :
+                                               Vec_PtrEntry(pGia->vNamesOut, (int)(Index-nIn)));
+            if ( !strcmp(pOld, pName) ) return i;
+        }
         if ( ++i == nSlots ) i = 0;
-    return pSlots + i;
+    }
+    pSlots[i] = (Hash & UINT64_C(0xffffffff00000000)) |
+                 ((uint64_t)Vec_PtrSize(pGia->vNamesIn) + Vec_PtrSize(pGia->vNamesOut) + 1);
+    return nSlots;
 }
 
 /**Function*************************************************************
@@ -1283,7 +1299,10 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
                      int * pNonCanonical, int * pDuplicates )
 {
     size_t nNames, nSlots;
-    char ** pSlots;
+    uint64_t * pSlots, Hash = sn_name_hash("");
+    uint32_t Occurrence = SN_INVALID_ID;
+    sn_blast_name_t Prefix = {NULL, 0, 0};
+    bool fPath = true;
     sn_name_id_t ** pStateNames = ABC_CALLOC( sn_name_id_t *, pDesign->modules.size );
     unsigned * pSuffix = NULL;
     int nNonCanonical = 0, nDuplicates = 0;
@@ -1292,7 +1311,7 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
     assert( fOmitLoops || (size_t)Gia_ManCoNum(pGia) == pBoundary->cos.size );
     nNames = (size_t)Gia_ManCiNum(pGia) + Gia_ManCoNum(pGia);
     nSlots = nNames + nNames / 2 + 1;
-    pSlots = ABC_CALLOC( char *, nSlots );
+    pSlots = ABC_CALLOC( uint64_t, nSlots );
     assert( pSlots );
     if ( pGia->vNamesIn )
         Vec_PtrFreeFree( pGia->vNamesIn );
@@ -1308,34 +1327,40 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
             : &sn_vec_at(sn_blast_boundary_bit_t, &pBoundary->cos, i - pBoundary->cis.size);
         if ( fOmitLoops && (pBit->kind == SN_BLAST_BOUNDARY_LOOP_INPUT || pBit->kind == SN_BLAST_BOUNDARY_LOOP_OUTPUT) )
             continue;
-        bool fCanonical = true;
-        char * pName = sn_blast_boundary_bit_name_indexed( pDesign, pBoundary, pBit, &fCanonical, pStateNames );
-        char ** pSlot = Sn_GiaNameSlot( pSlots, nSlots, pName );
-        if ( *pSlot )
+        // Consecutive boundary pins usually share the complete hierarchy.
+        // Reuse its spelling, canonical flag, and incremental FNV hash.
+        if ( Occurrence != pBit->signal.occurrence )
         {
-            size_t Length = strlen(pName), iBase = pSlot - pSlots;
-            char * pUnique = ABC_ALLOC( char, Length + 24 );
-            // Slots are never removed. Resume after the last suffix tried for
-            // this name, still checking for literal names such as "clk#2".
+            Occurrence = pBit->signal.occurrence;
+            fPath = true;
+            Prefix.size = 0;
+            sn_blast_occurrence_path(pDesign, pBoundary, Occurrence, &Prefix, &fPath);
+            Hash = sn_name_hash(Prefix.size ? Prefix.text : "");
+        }
+        bool fCanonical = fPath;
+        char * pName = sn_blast_boundary_bit_name_buf(pDesign, pBoundary, pBit, &fCanonical, pStateNames, &Prefix);
+        size_t iBase = Sn_GiaNameSlot(pGia, pSlots, nSlots, pName, Prefix.size, Hash);
+        char * pUnique;
+        if ( iBase != nSlots )
+        {
+            size_t Length = strlen(pName);
+            pUnique = ABC_ALLOC( char, Length + 24 );
+            memcpy(pUnique, pName, Length);
+            // Resume after the last suffix tried, still checking literal names.
             if ( !pSuffix )
                 pSuffix = ABC_CALLOC( unsigned, nSlots );
             if ( !pSuffix[iBase] )
                 pSuffix[iBase] = 1;
             do
-            {
-                snprintf( pUnique, Length + 24, "%s#%u", pName, ++pSuffix[iBase] );
-                pSlot = Sn_GiaNameSlot( pSlots, nSlots, pUnique );
-            }
-            while ( *pSlot );
-            free( pName );
-            pName = pUnique;
+                snprintf( pUnique + Length, 24, "#%u", ++pSuffix[iBase] );
+            while ( Sn_GiaNameSlot(pGia, pSlots, nSlots, pUnique, Prefix.size, Hash) != nSlots );
             nDuplicates++;
         }
-        *pSlot = Abc_UtilStrsav( pName );
-        free( pName );
+        else pUnique = Abc_UtilStrsav(pName);
         nNonCanonical += !fCanonical;
-        Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, *pSlot );
+        Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, pUnique );
     }
+    free(Prefix.text);
     for ( i = 0; i < pDesign->modules.size; ++i )
         free( pStateNames[i] );
     ABC_FREE( pStateNames );
