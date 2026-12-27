@@ -6077,6 +6077,7 @@ struct ModuleImporter
         };
         ClockKey clock;
         std::unordered_map<const ValueSymbol*, SparseAccess> sparse;
+        std::unordered_map<const ValueSymbol*, std::vector<int64_t>> loop_indices;
 
         /**Function*************************************************************
 
@@ -6219,6 +6220,53 @@ struct ModuleImporter
             disqualify(expression.symbol, expression.sourceRange.start());
         }
 
+        // A fixed loop reading bank[i] is not a dynamic memory port. Track
+        // only the direct induction variable, without revisiting the body or
+        // changing eligibility of writes.
+        void handle(const ForLoopStatement& loop)
+        {
+            if (candidates.empty() || loop.loopVars.size() != 1 || !loop.initializers.empty() ||
+                !loop.stopExpr || loop.steps.size() != 1)
+                return visitDefault(loop);
+            auto* var = loop.loopVars[0];
+            auto* step = loop.steps[0]->unwrapImplicitConversions().as_if<UnaryExpression>();
+            if (!step || (step->op != UnaryOperator::Postincrement && step->op != UnaryOperator::Preincrement) ||
+                referenced_value(step->operand()) != var || !var->getInitializer() || !var->getType().isIntegral())
+                return visitDefault(loop);
+            AssignedSymbols written;
+            written.visit_initializers = true;
+            loop.stopExpr->visit(written);
+            loop.body.visit(written);
+            if (written.has_call || written.unresolved_target || written.assigned.contains(var))
+                return visitDefault(loop);
+            EvalContext context(*importer.body->parentInstance);
+            EvalFrameGuard frame(context, true);
+            auto initial = var->getInitializer()->eval(context);
+            auto* local = initial ? context.createLocal(var, std::move(initial)) : nullptr;
+            std::vector<int64_t> indices;
+            while (local && indices.size() <= 4096)
+            {
+                auto stop = loop.stopExpr->eval(context);
+                if (!stop || !stop.isInteger() || stop.integer().hasUnknown())
+                    break;
+                if (!stop.isTrue())
+                {
+                    // The final condition is evaluated once more than the body.
+                    // Its reads cannot use the body's set of indices.
+                    loop.visitExprs(*this);
+                    loop_indices.emplace(var, std::move(indices));
+                    loop.body.visit(*this);
+                    loop_indices.erase(var);
+                    return;
+                }
+                auto index = local->isInteger() ? local->integer().as<int64_t>() : std::nullopt;
+                if (!index || !step->eval(context))
+                    break;
+                indices.push_back(*index);
+            }
+            visitDefault(loop);
+        }
+
         void handle(const ElementSelectExpression& expression)
         {
             if (!ValueExpressionBase::isKind(expression.value().kind))
@@ -6228,6 +6276,9 @@ struct ModuleImporter
             {
                 if (auto index = importer.constant_integer(expression.selector()))
                     sparse[symbol].reads.insert(*index);
+                else if (auto it = loop_indices.find(referenced_value(expression.selector()));
+                         it != loop_indices.end())
+                    sparse[symbol].reads.insert(it->second.begin(), it->second.end());
                 else
                     sparse[symbol].unsupported = true;
             }
@@ -6339,6 +6390,8 @@ struct ModuleImporter
         std::unordered_set<const ValueSymbol*> assigned;
         bool has_call = false;
         bool unresolved_target = false;
+        // Also look into initializers of block-local and nested loop variables (off for the unroller check).
+        bool visit_initializers = false;
         // The values named by targets this visitor cannot resolve. Any of them may be written.
         std::unordered_set<const ValueSymbol*> unresolved;
 
@@ -6386,6 +6439,21 @@ struct ModuleImporter
         {
             has_call = true;
             visitDefault(expression);
+        }
+
+        void handle(const VariableDeclStatement& statement)
+        {
+            if (const Expression* init = visit_initializers ? statement.symbol.getInitializer() : nullptr)
+                init->visit(*this);
+        }
+
+        void handle(const ForLoopStatement& loop)
+        {
+            if (visit_initializers)
+                for (const auto* variable : loop.loopVars)
+                    if (const Expression* init = variable->getInitializer())
+                        init->visit(*this);
+            visitDefault(loop);
         }
 
         void handle(const UnaryExpression& expression)
