@@ -282,7 +282,7 @@ Vec_Ptr_t * Abc_NtkDfsNodes( Abc_Ntk_t * pNtk, Abc_Obj_t ** ppNodes, int nNodes 
 ***********************************************************************/
 void Abc_NtkDfsReverse_rec( Abc_Obj_t * pNode, Vec_Ptr_t * vNodes )
 {
-    Abc_Obj_t * pFanout;
+    Abc_Obj_t * pFanout, * pOut;
     int i;
     assert( !Abc_ObjIsNet(pNode) );
     // if this node is already visited, skip
@@ -290,15 +290,15 @@ void Abc_NtkDfsReverse_rec( Abc_Obj_t * pNode, Vec_Ptr_t * vNodes )
         return;
     // mark the node as visited
     Abc_NodeSetTravIdCurrent( pNode );
-    // skip the CI
+    // skip the CO
     if ( Abc_ObjIsCo(pNode) )
         return;
     assert( Abc_ObjIsNode( pNode ) );
-    // visit the transitive fanin of the node
-    pNode = Abc_ObjFanout0Ntk(pNode);
-    Abc_ObjForEachFanout( pNode, pFanout, i )
+    // in a netlist, follow the output net but collect the node
+    pOut = Abc_ObjFanout0Ntk(pNode);
+    Abc_ObjForEachFanout( pOut, pFanout, i )
         Abc_NtkDfsReverse_rec( pFanout, vNodes );
-    // add the node after the fanins have been added
+    // add the node after its fanouts
     Vec_PtrPush( vNodes, pNode );
 }
 
