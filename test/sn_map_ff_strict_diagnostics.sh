@@ -110,29 +110,32 @@ SV
 # run <design> <options> : maps with the given @map_ff options
 run() {
     "$SN" -c -V -M top -o "$1.sn" "$1.sv" > "$1.sn.log" 2>&1 || { cat "$1.sn.log"; fail "sn failed on $1.sv"; }
-    printf '@read -M top %s.sn\n@read_lib toy.lib\n@map_ff %s\n@write %s_mapped.v\n' "$1" "$2" "$1" > "$1.abc"
-    "$ABC" -f "$1.abc" > "$1.log" 2>&1 || true
+    rm -f "$1_mapped.v"
+    printf '@read -M top %s.sn\n@read_lib toy.lib\n@map_ff %s\n@check\n@write %s_mapped.v\n' "$1" "$2" "$1" > "$1.abc"
+    "$ABC" -f "$1.abc" > "$1.log" 2>&1
 }
 
 # expect_reject <design> <options> <reason>
 expect_reject() {
-    run "$1" "$2"
+    run "$1" "$2" || { test "$?" -lt 128 || fail "abc crashed on $1"; }
     grep -q "Cannot map FF.*$3" "$1.log" || { cat "$1.log"; fail "$1 with '$2' was not rejected with '$3'"; }
+    test ! -e "$1_mapped.v" || fail "wrote a netlist after refusing $1"
 }
 
-# expect_map <design> <options> <cell>
+# Both opt-in mappings use the dual-control cell and must disclose their assumption.
 expect_map() {
-    run "$1" "$2"
-    grep -q 'Cannot map FF' "$1.log" && { cat "$1.log"; fail "$1 with '$2' was rejected"; }
-    grep -q "$3" "$1_mapped.v" || fail "$1 with '$2': no $3 instance in the mapped netlist"
+    run "$1" "$2" || { cat "$1.log"; fail "$1 with '$2' failed"; }
+    grep -q "WARNING:.*$3" "$1.log" || { cat "$1.log"; fail "missing assumption warning"; }
+    grep -q 'design is consistent' "$1.log" || { cat "$1.log"; fail "invalid mapped design"; }
+    grep -Eq '^[[:space:]]*DFFRS[[:space:]]' "$1_mapped.v" || fail "$1 with '$2': no DFFRS instance"
 }
 
 expect_reject setreset ""   "mutually exclusive controls"
 expect_reject setreset "-l" "mutually exclusive controls"
-expect_map    setreset "-m" "DFFRS"
+expect_map    setreset "-m" "mutually exclusive"
 
 expect_reject varreset ""   "reset value is not constant"
 expect_reject varreset "-m" "reset value is not constant"
-expect_map    varreset "-l" "DFF"
+expect_map    varreset "-l" "stable data"
 
 echo "PASS"
