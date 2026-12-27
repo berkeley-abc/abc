@@ -977,6 +977,7 @@ struct ModuleImporter
     std::vector<const AssignmentExpression*> structured_assignments;
     std::unordered_map<const ValueSymbol*, std::vector<const AssignmentExpression*>> structured_drivers;
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> partial_value_drivers;
+    std::unordered_map<const Expression*, sn_obj_id_t> recurrence_inputs;
     std::unordered_map<SelectedValue, std::vector<PartialDriver>, SelectedValueHash> partial_selected_drivers;
     std::unordered_set<const AssignmentExpression*> lowering_structured;
     std::unordered_set<const AssignmentExpression*> lowered_structured;
@@ -3353,6 +3354,8 @@ struct ModuleImporter
                 !assignments.contains(root) &&
                 !primitive_value_drivers.contains(root))
             {
+                if (auto it = recurrence_inputs.find(&expression); it != recurrence_inputs.end())
+                    return it->second;
                 if (!lower_structured_range(*root, offset, width(*expression.type)))
                     return SN_INVALID_ID;
                 sn_obj_id_t partial = lower_partial_driven_range(root, offset, width(*expression.type),
@@ -5584,6 +5587,132 @@ struct ModuleImporter
             register_structured_driver(member->value(), assignment);
     }
 
+    // Recognizes a right-hand side in which every read of the symbol is a same-width constant slice used lane by
+    // lane (through ?:, ~ and bitwise operators) with one common nonzero shift. Bit i of the driven range then
+    // depends only on bit i + shift of the same range, so the dependencies are acyclic at the bit level. Any other
+    // use of the symbol makes the dependencies unknown or cyclic.
+    bool lane_shifted_reads(const Expression& expr, const ValueSymbol& symbol, uint32_t driven_offset,
+                            uint32_t width, std::vector<const Expression*>& reads, int64_t& shift)
+    {
+        auto reads_symbol = [&](const Expression& e) {
+            bool read = false;
+            e.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
+                if (&ref == &symbol)
+                    read = true;
+            });
+            return read;
+        };
+        if (!reads_symbol(expr))
+            return true;
+        if (const auto* conversion = expr.as_if<ConversionExpression>())
+            return conversion->operand().type->getBitWidth() == conversion->type->getBitWidth() &&
+                   lane_shifted_reads(conversion->operand(), symbol, driven_offset, width, reads, shift);
+        if (const auto* conditional = expr.as_if<ConditionalExpression>())
+        {
+            for (const auto& condition : conditional->conditions)
+                if (reads_symbol(*condition.expr))
+                    return false;
+            return lane_shifted_reads(conditional->left(), symbol, driven_offset, width, reads, shift) &&
+                   lane_shifted_reads(conditional->right(), symbol, driven_offset, width, reads, shift);
+        }
+        if (const auto* unary = expr.as_if<UnaryExpression>())
+            return unary->op == UnaryOperator::BitwiseNot &&
+                   lane_shifted_reads(unary->operand(), symbol, driven_offset, width, reads, shift);
+        if (const auto* binary = expr.as_if<BinaryExpression>())
+        {
+            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
+                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
+                return false;
+            return lane_shifted_reads(binary->left(), symbol, driven_offset, width, reads, shift) &&
+                   lane_shifted_reads(binary->right(), symbol, driven_offset, width, reads, shift);
+        }
+        const auto* range = expr.as_if<RangeSelectExpression>();
+        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
+            return false;
+        std::string error;
+        auto source = analyze_lvalue(*range, error);
+        const ValueSymbol* root = nullptr;
+        uint32_t start = 0;
+        if (!source || source->width != width || !static_lvalue_span(*source, root, start) || root != &symbol)
+            return false;
+        int64_t this_shift = int64_t(start) - int64_t(driven_offset);
+        if (!this_shift || (!reads.empty() && this_shift != shift))
+            return false;
+        reads.push_back(range);
+        shift = this_shift;
+        return true;
+    }
+
+    sn_obj_id_t lower_structured_rhs(const AssignmentExpression& assignment)
+    {
+        const Expression& rhs = assignment.right();
+        if (!rhs.unwrapImplicitConversions().as_if<ConditionalExpression>())
+            return lower_expression(rhs);
+        std::string error;
+        auto target = analyze_lvalue(assignment.left(), error);
+        const ValueSymbol* root = nullptr;
+        uint32_t offset = 0;
+        std::vector<const Expression*> reads;
+        int64_t shift = 0;
+        if (!target || !static_lvalue_span(*target, root, offset) || !root ||
+            !lane_shifted_reads(rhs, *root, offset, target->width, reads, shift) || reads.empty() ||
+            std::abs(shift) >= target->width)
+            return lower_expression(rhs);
+
+        uint32_t bits = target->width;
+        uint32_t count = uint32_t(std::abs(shift));
+        uint32_t start = shift < 0 ? offset - count : offset + bits;
+        if (!lower_structured_range(*root, start, count))
+            return SN_INVALID_ID;
+        sn_obj_id_t seed = lower_partial_driven_range(root, start, count, false);
+        if (seed == SN_INVALID_ID && root->getType().hasFixedRange())
+        {
+            std::vector<PartialDriver> parts;
+            auto collect = [&](const SelectedValue& part, uint32_t pos, uint32_t stride) {
+                if (pos < start || pos >= start + count || stride != 1 || !selected_assignments.contains(part))
+                    return true;
+                auto value = lower_selected(part);
+                if (value == SN_INVALID_ID)
+                    return false;
+                parts.push_back({pos - start, 1, value});
+                return true;
+            };
+            if (!visit_selections(*root, root->getType(), width(root->getType()), std::nullopt, collect))
+                return SN_INVALID_ID;
+            if (parts.size() == count)
+                seed = materialize_partial_drivers(count, false, parts);
+        }
+        if (seed == SN_INVALID_ID)
+            return lower_expression(rhs);
+
+        // Each lane depends on just one earlier bit. Compute its two cofactors
+        // in parallel, then select them in dependency order, without a LOOP.
+        sn_obj_id_t cofactors[2];
+        for (int value = 0; value < 2; ++value)
+        {
+            sn_obj_id_t input = mask_constant(bits, value);
+            for (auto* read : reads)
+                recurrence_inputs.emplace(read, input);
+            cofactors[value] = lower_expression(rhs);
+            for (auto* read : reads)
+                recurrence_inputs.erase(read);
+            if (cofactors[value] == SN_INVALID_ID || sn_obj_width(module, cofactors[value]) != bits)
+                return SN_INVALID_ID;
+        }
+        auto bit = [&](sn_obj_id_t word, uint32_t i) {
+            return sn_module_add_slice(module, word, int32_t(i), int32_t(i), nullptr);
+        };
+        std::vector<sn_obj_id_t> lanes(bits);
+        for (uint32_t n = 0; n < bits; ++n)
+        {
+            uint32_t i = shift < 0 ? n : bits - 1 - n;
+            sn_obj_id_t prev = n < count ? bit(seed, shift < 0 ? n : count - 1 - n)
+                                         : lanes[uint32_t(i + shift)];
+            lanes[i] = sn_module_add_mux(module, prev, bit(cofactors[1], i), bit(cofactors[0], i), nullptr);
+        }
+        return sn_module_add_concat(module, bits, lanes.data(), nullptr);
+    }
+
     bool lower_structured_assignment(const AssignmentExpression& assignment)
     {
         if (lowered_structured.contains(&assignment))
@@ -5598,7 +5727,7 @@ struct ModuleImporter
                          path.c_str(), line);
             return false;
         }
-        sn_obj_id_t rhs = lower_expression(assignment.right());
+        sn_obj_id_t rhs = lower_structured_rhs(assignment);
         bool success = rhs != SN_INVALID_ID && bind_lvalue(assignment.left(), rhs);
         lowering_structured.erase(&assignment);
         if (success)
