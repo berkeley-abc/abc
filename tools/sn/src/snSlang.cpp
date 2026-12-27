@@ -7445,7 +7445,7 @@ struct ModuleImporter
                     return true;
                 // An index within a subword cannot select a sibling subword.
                 // Use the same spans as a constant assignment for each possible index.
-                if ((first && first->isStruct()) || (second && width(*second) > 1) ||
+                if ((first && first->isStruct() && !first->hasFixedRange()) || (second && width(*second) > 1) ||
                     (!offset && !span && !element->constant_index))
                 {
                     sn_lvalue_t item{sn_lvalue_t::array_element_t{element->symbol, element->selector, index},
