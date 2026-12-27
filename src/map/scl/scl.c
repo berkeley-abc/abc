@@ -306,12 +306,6 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
     }
     if ( pLib == NULL )    
         return 1;
-    if ( Abc_SclLibClassNum(pLib) < 3 )
-    {
-        fprintf( pAbc->Err, "Library with only %d cell classes cannot be used.\n", Abc_SclLibClassNum(pLib) );
-        Abc_SclLibFree(pLib);
-        return 0;
-    }
     Abc_SclLoad( pLib, (SC_Lib **)&pAbc->pLibScl );
     // convert the library if needed
     if ( fShortNames )
@@ -326,11 +320,8 @@ int Scl_CommandReadLib( Abc_Frame_t * pAbc, int argc, char ** argv )
             pCell->area = 1;
     }
     // extract genlib library
-    if ( pAbc->pLibScl )
-    {
-        Abc_SclInstallGenlib( pAbc->pLibScl, Slew, Gain, fUseAll, nGatesMin );
+    if ( pAbc->pLibScl && Abc_SclInstallGenlib( pAbc->pLibScl, Slew, Gain, fUseAll, nGatesMin ) )
         Mio_LibraryTransferCellIds();
-    }
     return 0;
 
 usage:
@@ -616,11 +607,8 @@ int Scl_CommandReadScl( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( fDump )
         Abc_SclWriteLiberty( Extra_FileNameGenericAppend(pFileName, "_temp.lib"), (SC_Lib *)pAbc->pLibScl );
     // extract genlib library
-    if ( pAbc->pLibScl )
-    {
-        Abc_SclInstallGenlib( pAbc->pLibScl, 0, 0, 0, 0 );
+    if ( pAbc->pLibScl && Abc_SclInstallGenlib( pAbc->pLibScl, 0, 0, 0, 0 ) )
         Mio_LibraryTransferCellIds();
-    }
     return 0;
 
 usage:
