@@ -977,6 +977,7 @@ struct ModuleImporter
     std::vector<const AssignmentExpression*> structured_assignments;
     std::unordered_map<const ValueSymbol*, std::vector<const AssignmentExpression*>> structured_drivers;
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> partial_value_drivers;
+    std::unordered_map<const Expression*, sn_obj_id_t> recurrence_inputs;
     std::unordered_map<SelectedValue, std::vector<PartialDriver>, SelectedValueHash> partial_selected_drivers;
     std::unordered_set<const AssignmentExpression*> lowering_structured;
     std::unordered_set<const AssignmentExpression*> lowered_structured;
@@ -2687,62 +2688,6 @@ struct ModuleImporter
                root == &symbol && start == offset;
     }
 
-    // Recognizes a right-hand side in which every read of the symbol is a same-width constant slice used lane by
-    // lane (through ?:, ~ and bitwise operators) with one common nonzero shift. Bit i of the driven range then
-    // depends only on bit i + shift of the same range, so the dependencies are acyclic at the bit level. Any other
-    // use of the symbol makes the dependencies unknown or cyclic.
-    bool lane_shifted_reads(const Expression& expr, const ValueSymbol& symbol, uint32_t driven_offset,
-                            uint32_t width, std::vector<const Expression*>& reads, int64_t& shift)
-    {
-        auto reads_symbol = [&](const Expression& e) {
-            bool read = false;
-            e.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
-                if (&ref == &symbol)
-                    read = true;
-            });
-            return read;
-        };
-        if (!reads_symbol(expr))
-            return true;
-        if (const auto* conversion = expr.as_if<ConversionExpression>())
-            return conversion->operand().type->getBitWidth() == conversion->type->getBitWidth() &&
-                   lane_shifted_reads(conversion->operand(), symbol, driven_offset, width, reads, shift);
-        if (const auto* conditional = expr.as_if<ConditionalExpression>())
-        {
-            for (const auto& condition : conditional->conditions)
-                if (reads_symbol(*condition.expr))
-                    return false;
-            return lane_shifted_reads(conditional->left(), symbol, driven_offset, width, reads, shift) &&
-                   lane_shifted_reads(conditional->right(), symbol, driven_offset, width, reads, shift);
-        }
-        if (const auto* unary = expr.as_if<UnaryExpression>())
-            return unary->op == UnaryOperator::BitwiseNot &&
-                   lane_shifted_reads(unary->operand(), symbol, driven_offset, width, reads, shift);
-        if (const auto* binary = expr.as_if<BinaryExpression>())
-        {
-            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
-                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
-                return false;
-            return lane_shifted_reads(binary->left(), symbol, driven_offset, width, reads, shift) &&
-                   lane_shifted_reads(binary->right(), symbol, driven_offset, width, reads, shift);
-        }
-        const auto* range = expr.as_if<RangeSelectExpression>();
-        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
-            return false;
-        std::string error;
-        auto source = analyze_lvalue(*range, error);
-        const ValueSymbol* root = nullptr;
-        uint32_t start = 0;
-        if (!source || source->width != width || !static_lvalue_span(*source, root, start) || root != &symbol)
-            return false;
-        int64_t this_shift = int64_t(start) - int64_t(driven_offset);
-        if (!this_shift || (!reads.empty() && this_shift != shift))
-            return false;
-        reads.push_back(range);
-        shift = this_shift;
-        return true;
-    }
-
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -3385,8 +3330,6 @@ struct ModuleImporter
         }
         return SN_INVALID_ID;
     }
-
-    std::unordered_map<const Expression*, sn_obj_id_t> recurrence_inputs;
 
     sn_obj_id_t lower_expression(const Expression& expression)
     {
@@ -5644,6 +5587,62 @@ struct ModuleImporter
             register_structured_driver(member->value(), assignment);
     }
 
+    // Recognizes a right-hand side in which every read of the symbol is a same-width constant slice used lane by
+    // lane (through ?:, ~ and bitwise operators) with one common nonzero shift. Bit i of the driven range then
+    // depends only on bit i + shift of the same range, so the dependencies are acyclic at the bit level. Any other
+    // use of the symbol makes the dependencies unknown or cyclic.
+    bool lane_shifted_reads(const Expression& expr, const ValueSymbol& symbol, uint32_t driven_offset,
+                            uint32_t width, std::vector<const Expression*>& reads, int64_t& shift)
+    {
+        auto reads_symbol = [&](const Expression& e) {
+            bool read = false;
+            e.visitSymbolReferences([&](const Expression&, const Symbol& ref) {
+                if (&ref == &symbol)
+                    read = true;
+            });
+            return read;
+        };
+        if (!reads_symbol(expr))
+            return true;
+        if (const auto* conversion = expr.as_if<ConversionExpression>())
+            return conversion->operand().type->getBitWidth() == conversion->type->getBitWidth() &&
+                   lane_shifted_reads(conversion->operand(), symbol, driven_offset, width, reads, shift);
+        if (const auto* conditional = expr.as_if<ConditionalExpression>())
+        {
+            for (const auto& condition : conditional->conditions)
+                if (reads_symbol(*condition.expr))
+                    return false;
+            return lane_shifted_reads(conditional->left(), symbol, driven_offset, width, reads, shift) &&
+                   lane_shifted_reads(conditional->right(), symbol, driven_offset, width, reads, shift);
+        }
+        if (const auto* unary = expr.as_if<UnaryExpression>())
+            return unary->op == UnaryOperator::BitwiseNot &&
+                   lane_shifted_reads(unary->operand(), symbol, driven_offset, width, reads, shift);
+        if (const auto* binary = expr.as_if<BinaryExpression>())
+        {
+            if (binary->op != BinaryOperator::BinaryAnd && binary->op != BinaryOperator::BinaryOr &&
+                binary->op != BinaryOperator::BinaryXor && binary->op != BinaryOperator::BinaryXnor)
+                return false;
+            return lane_shifted_reads(binary->left(), symbol, driven_offset, width, reads, shift) &&
+                   lane_shifted_reads(binary->right(), symbol, driven_offset, width, reads, shift);
+        }
+        const auto* range = expr.as_if<RangeSelectExpression>();
+        if (!range || range->getSelectionKind() != RangeSelectionKind::Simple)
+            return false;
+        std::string error;
+        auto source = analyze_lvalue(*range, error);
+        const ValueSymbol* root = nullptr;
+        uint32_t start = 0;
+        if (!source || source->width != width || !static_lvalue_span(*source, root, start) || root != &symbol)
+            return false;
+        int64_t this_shift = int64_t(start) - int64_t(driven_offset);
+        if (!this_shift || (!reads.empty() && this_shift != shift))
+            return false;
+        reads.push_back(range);
+        shift = this_shift;
+        return true;
+    }
+
     sn_obj_id_t lower_structured_rhs(const AssignmentExpression& assignment)
     {
         const Expression& rhs = assignment.right();
@@ -5697,7 +5696,7 @@ struct ModuleImporter
             cofactors[value] = lower_expression(rhs);
             for (auto* read : reads)
                 recurrence_inputs.erase(read);
-            if (cofactors[value] == SN_INVALID_ID)
+            if (cofactors[value] == SN_INVALID_ID || sn_obj_width(module, cofactors[value]) != bits)
                 return SN_INVALID_ID;
         }
         auto bit = [&](sn_obj_id_t word, uint32_t i) {
