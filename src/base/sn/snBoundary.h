@@ -350,8 +350,11 @@ static inline sn_obj_id_t sn_boundary_resolve_external(sn_boundary_regs_t* regs,
     return result;
 }
 
-// Reconstructed objects carry hierarchical names ("inst.inst.leaf"), and unnamed loops the canonical driver name,
-// so a blast of the rebuilt module names its boundary bits exactly as the blast of the original hierarchy did.
+/**Function*************************************************************
+
+  Synopsis    [Rebuilds the dotted owner name used by the original blast.]
+
+***********************************************************************/
 static inline char* sn_boundary_hier_name(const sn_design_t* design, const sn_blast_boundary_t* boundary,
                                           uint32_t occurrence, const char* leaf)
 {
@@ -379,6 +382,11 @@ static inline char* sn_boundary_loop_name(const sn_design_t* design, const sn_bl
     return name.text;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Prepares boundary reconstruction and copies root metadata.]
+
+***********************************************************************/
 static inline void sn_boundary_regs_init(sn_boundary_regs_t* regs, sn_design_t* design,
                                          const sn_blast_boundary_t* boundary, sn_module_t* result,
                                          sn_obj_id_t* top_inputs)
@@ -388,6 +396,13 @@ static inline void sn_boundary_regs_init(sn_boundary_regs_t* regs, sn_design_t* 
     regs->boundary = boundary;
     regs->result = result;
     regs->top_inputs = top_inputs;
+    // The reconstructed definition still implements the same RTL module.
+    // Preserve its source identity even when it is a parameter specialization.
+    if (boundary->occurrences.size)
+    {
+        sn_module_id_t root = sn_vec_at(sn_blast_occurrence_t, &boundary->occurrences, 0).module;
+        sn_module_dup_module_metadata(result, sn_design_get_module_const(design, root));
+    }
     regs->reuse_scalars = false;
     regs->external_copies = boundary->occurrences.size
                                 ? (sn_obj_id_t**)calloc(boundary->occurrences.size, sizeof(sn_obj_id_t*))
@@ -914,9 +929,40 @@ static inline void sn_boundary_copy_annotations(sn_boundary_annotations_t* index
     }
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Qualifies newly copied SEC attributes using source paths.]
+
+  Description [Cache the path for consecutive objects in the same
+               occurrence. A missing source path invalidates the copied SEC
+               identities.]
+
+***********************************************************************/
+static inline void sn_boundary_prefix_sec(sn_boundary_regs_t* regs, uint32_t occurrence, size_t first,
+                                          uint32_t* previous, sn_blast_name_t* prefix)
+{
+    if (!occurrence || first == regs->result->attribute_records.size) return;
+    if (*previous != occurrence)
+    {
+        bool canonical = true;
+        *previous = occurrence;
+        prefix->size = 0;
+        sn_blast_append_occurrence_path(regs->design, regs->boundary, occurrence, prefix, &canonical, true);
+        if (!canonical) prefix->size = 0;
+    }
+    sn_module_prefix_sec_metadata(regs->result, first, prefix->size ? prefix->text : NULL);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Reconnects the boundary and restores names and annotations.]
+
+***********************************************************************/
 static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_obj_id_t* co_drivers)
 {
     sn_boundary_annotations_t annotations = {NULL, NULL, NULL};
+    sn_blast_name_t sec_prefix = {NULL, 0, 0};
+    uint32_t previous = SN_INVALID_ID;
     for (size_t i = 0; i < regs->boundary->primitives.size; i++)
     {
         const sn_blast_primitive_t* entry = &sn_vec_at(sn_blast_primitive_t, &regs->boundary->primitives, i);
@@ -945,20 +991,22 @@ static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_ob
         size_t first_attribute = regs->result->attribute_records.size;
         sn_boundary_copy_annotations(&annotations, regs->result, inst, module, entry->inst);
         char* state_prefix = sn_boundary_hier_name(regs->design, regs->boundary, entry->occurrence, "");
-        sn_module_prefix_state_names(regs->result, first_attribute, state_prefix);
+        sn_module_prefix_state_names(regs->result, first_attribute, state_prefix, module, true);
+        if (!gate) sn_boundary_prefix_sec(regs, entry->occurrence, first_attribute, &previous, &sec_prefix);
         free(state_prefix);
         free(inst_name);
         free(inputs);
         for (uint32_t output = 0; output < entry->output_count; output++)
         {
-            if (!gate || entry->output_count > 1)
+            // A single output is the owner itself, whose annotations we
+            // already copied and qualified above.
+            if (entry->output_count > 1)
                 sn_boundary_copy_annotations(&annotations, regs->result, sn_owner_output(regs->result, inst, output),
                                               module, sn_owner_output(module, entry->inst, output));
             sn_obj_pair_t pair = regs->primitive_pairs[regs->primitive_offsets[i] + output];
             sn_obj_connect(regs->result, pair.in, 0, sn_owner_output(regs->result, inst, output));
         }
     }
-    free(annotations.heads);
     for (size_t i = 0; i < regs->boundary->loops.size; i++)
     {
         const sn_blast_loop_t* entry = &sn_vec_at(sn_blast_loop_t, &regs->boundary->loops, i);
@@ -974,6 +1022,9 @@ static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_ob
         const sn_module_t* module = sn_design_get_module_const(regs->design, occurrence->module);
         sn_obj_id_t old_out = entry->reg_out;
         sn_obj_pair_t pair = regs->pairs[i];
+        size_t first_attribute = regs->result->attribute_records.size;
+        sn_boundary_copy_annotations(&annotations, regs->result, pair.out, module, old_out);
+        sn_boundary_prefix_sec(regs, entry->occurrence, first_attribute, &previous, &sec_prefix);
         sn_obj_id_t old_clock = sn_reg_fanin(module, old_out, SN_REG_CLOCK);
         if (old_clock != SN_INVALID_ID)
         {
@@ -1018,6 +1069,8 @@ static inline void sn_boundary_regs_finish(sn_boundary_regs_t* regs, const sn_ob
                                                 (uint32_t)i, SN_INVALID_ID, entry->width);
         sn_obj_connect(regs->result, pair.in, 0, data);
     }
+    free(sec_prefix.text);
+    free(annotations.heads);
     sn_boundary_prune_primitive_pairs(regs);
     free(regs->pairs);
     free(regs->loops);

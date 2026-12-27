@@ -117,13 +117,17 @@ static inline Gia_Man_t* sn_clock_from_mini(Mini_Aig_t* mini)
     return gia; // hash table remains active while next-state graphs are added
 }
 
-// Normally a closed edge-sampled projection: latches and unsupported clocks
-// refuse. The separate state_actions option emits only a combinational proof
-// signature with typed FF/latch triggers and guarded updates. It retains clock
-// inputs and cannot be used as a time-step/settling model. Neither mode mutates
-// SN, implicitly assumes reset, or expands Liberty functions into SN operators.
-// CI order: primary/opaque inputs, phase-normalized state. CO order: primary/
-// opaque outputs, state updates, then triggers in state_actions mode only.
+/**Function*************************************************************
+
+  Synopsis    [Builds a clock projection or a state-action signature.]
+
+  Description [The edge-sampled projection rejects latches and unsupported
+               clocks. The combinational signature retains clock inputs and
+               appends FF and latch triggers for proof only. Neither mode
+               assumes reset or modifies SN. State inputs follow primary and
+               opaque inputs. Updates follow primary and opaque outputs.]
+
+***********************************************************************/
 static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_module_id_t top,
                                                  sn_clock_options_t options, FILE* report,
                                                  const char** reason)
@@ -675,18 +679,34 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                 bool canonical = true;
                 sn_blast_occurrence_path(design, &boundary, state->occurrence, &name, &canonical);
                 sn_name_id_t logical_name = SN_INVALID_ID;
+                if (!state_name_maps[module->id])
+                    state_name_maps[module->id] = sn_module_state_name_map(module);
+                if (!state_name_maps[module->id])
+                {
+                    free(name.text);
+                    *reason = "allocation failure indexing logical state names";
+                    goto cleanup;
+                }
                 if (state->cell)
                 {
-                    if (!state_name_maps[module->id])
-                        state_name_maps[module->id] = sn_module_state_name_map(module);
-                    if (!state_name_maps[module->id])
-                    { free(name.text); *reason = "allocation failure indexing logical state names"; goto cleanup; }
                     logical_name = state_name_maps[module->id][state->object];
                     if (logical_name == SN_INVALID_ID - 1)
                     { free(name.text); *reason = "ambiguous or malformed sn_state_name correspondence"; goto cleanup; }
                 }
                 if (logical_name != SN_INVALID_ID)
                     sn_blast_name_append(&name, sn_name_get(&design->names, logical_name));
+                else if (!state->cell && sn_obj_name_id(module, state->object) != SN_INVALID_ID)
+                {
+                    char* bit_name = sn_register_bit_name(module, state->object, state_name_maps[module->id], state->bit);
+                    if (!bit_name)
+                    {
+                        free(name.text);
+                        *reason = "cannot construct the source bit name (check sn_register_range)";
+                        goto cleanup;
+                    }
+                    sn_blast_name_append(&name, bit_name);
+                    free(bit_name);
+                }
                 else
                 {
                     sn_blast_name_object(module, state->object, state->cell ? "cell" : "reg", &name, &canonical);

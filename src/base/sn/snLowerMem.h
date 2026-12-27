@@ -329,15 +329,24 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
     char* sec_source = NULL;
     size_t sec_path_length = 0;
     long long sec_first = 0;
+    long long word_base = 0;
+    sn_name_id_t word_range = SN_INVALID_ID;
     unsigned sec_depth = 0, sec_width = 0;
     int sec_left = 0, sec_right = 0;
     for (size_t j = 0; j < m->attribute_records.size; j++)
     {
         const sn_attribute_record_t* attr = &sn_vec_at(sn_attribute_record_t, &m->attribute_records, j);
-        if (attr->object != mem ||
-            strcmp(sn_name_get(&m->design->names, attr->name), "sn_sec_memory"))
-            continue;
+        if (attr->object != mem) continue;
+        const char* key = sn_name_get(&m->design->names, attr->name);
         const char* value = sn_name_get(&m->design->names, attr->value);
+        if (!strcmp(key, "sn_register_range")) word_range = attr->value;
+        if (!strcmp(key, "sn_memory_base"))
+        {
+            char* end;
+            long long first = strtoll(value, &end, 10);
+            if (!*end && first >= INT32_MIN && first <= INT32_MAX) word_base = first;
+        }
+        if (strcmp(key, "sn_sec_memory")) continue;
         const char* separator = strrchr(value, '|');
         char extra;
         if (sec_source || !separator || separator == value ||
@@ -365,9 +374,11 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
             words[i] = sn_lower_mem_const_slice(m, data, i * width, width);
             continue;
         }
-        snprintf(name, strlen(base) + 32, "%s_word%u", base, i);
+        snprintf(name, strlen(base) + 32, "%s[%lld]", base, word_base + i);
         sn_obj_pair_t reg = sn_module_add_reg_pair(m, width, sn_obj_is_signed(m, mem), name, NULL, clock);
         words[i] = reg.out;
+        if (word_range != SN_INVALID_ID)
+            sn_module_add_attribute_record(m, reg.out, "sn_register_range", sn_name_get(&m->design->names, word_range));
         if (sec_source)
         {
             size_t identity_size = sec_path_length + 96;
@@ -398,9 +409,8 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
         sn_obj_id_t valid = sn_lower_mem_const_slice(m, mask, i * width, width);
         sn_reg_set_init(m, reg.out, initial, valid);
     }
-    free(name);
-    free(base);
     free(sec_source);
+    unsigned registered_reads = 0;
     // Decode once per word/read port. A balanced OR tree combines disjoint
     // selected words without padding large, non-power-of-two memories.
     for (size_t k = 0; k < m->type_objects[SN_MEM_READ].size;)
@@ -432,13 +442,21 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
         sn_obj_id_t value = terms[0];
         if (rc != SN_INVALID_ID)
         {
-            sn_obj_pair_t reg = sn_module_add_reg_pair(m, width, sn_obj_is_signed(m, mem), NULL, NULL, rc);
+            // Move an existing read name to its state, or identify an
+            // implicit pipeline stage by the memory and read-port order.
+            snprintf(name, strlen(base) + 32, "%s_read%u", base, registered_reads++);
+            sn_name_id_t port_name = sn_obj_name_id(m, read);
+            sn_obj_pair_t reg = sn_module_add_reg_pair(m, width, sn_obj_is_signed(m, mem),
+                port_name == SN_INVALID_ID ? name : sn_obj_name(m, read), NULL, rc);
+            sn_vec_at(sn_name_id_t, &m->name_ids, read) = SN_INVALID_ID;
             sn_reg_set_fanin(m, reg.out, SN_REG_ENABLE, re);
             sn_reg_set_fanin(m, reg.out, SN_REG_DATA, value);
             value = reg.out;
         }
         sn_lower_mem_retype(m, read, SN_BUF, value);
     }
+    free(name);
+    free(base);
     free(terms);
     free(words);
     free(writers);

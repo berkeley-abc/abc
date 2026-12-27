@@ -1013,6 +1013,7 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, sn_obj_pair_t> sequential_registers;
     std::unordered_map<SelectedValue, sn_obj_pair_t, SelectedValueHash> sequential_selected_registers;
     std::unordered_map<sn_obj_id_t, SelectedValue> latch_declarations;
+    std::unordered_set<sn_obj_id_t> explicit_holds;
     std::unordered_map<const ValueSymbol*, sn_obj_id_t> combinational_placeholders;
     std::unordered_map<SelectedValue, sn_obj_id_t, SelectedValueHash> combinational_selected_placeholders;
     const XmrPlan& xmr_plan;
@@ -1224,13 +1225,21 @@ struct ModuleImporter
         return true;
     }
 
-    void add_module_metadata(const InstanceBodySymbol& instance_body)
+    /**Function*************************************************************
+
+      Synopsis    [Records the original definition of a specialized module.]
+
+    ***********************************************************************/
+    bool add_module_metadata(const InstanceBodySymbol& instance_body)
     {
         // Internal source identity survives parameter specialization and SN binary roundtrips.
         std::string definition(instance_body.getDefinition().name);
+        if (!register_name(instance_body.getDefinition(), definition, "sn_source_module"))
+            return false;
         sn_module_add_attribute_record(module, SN_INVALID_ID, "sn_source_module", definition.c_str());
         add_source_metadata(SN_INVALID_ID, instance_body.location);
         add_attribute_metadata(SN_INVALID_ID, instance_body.getDefinition());
+        return true;
     }
 
     void collect_declaration_order(const Scope& scope)
@@ -1314,9 +1323,62 @@ struct ModuleImporter
         }
     }
 
-    // The named writer can disambiguate a state variable from a buffered output.
-    // Restore its boundary identity for both FFs and inferred latches. This
-    // attribute supplies a name only, never behavior or initial state.
+    /**Function*************************************************************
+
+      Synopsis    [Returns the module-relative RTL path of a symbol.]
+
+      Description [Include generate scopes and array indices for both state and
+                   instances. Keep the spelling of direct escaped identifiers on
+                   re-import.]
+
+    ***********************************************************************/
+    std::string local_name(const Symbol& symbol, bool array_element = false) const
+    {
+        std::string name(symbol.name);
+        // A pasted escaped identifier can carry an interior backslash, which SN names cannot hold.
+        for (size_t at = name.find('\\'); at != std::string::npos; at = name.find('\\', at + 3))
+            name.replace(at, 1, "%5c");
+        if (array_element || (symbol.getParentScope() && &symbol.getParentScope()->asSymbol() != body))
+        {
+            std::string path = symbol.getHierarchicalPath();
+            std::string prefix = body->getHierarchicalPath() + ".";
+            if (path.starts_with(prefix))
+            {
+                // Slang prints an escaped component as a backslash followed
+                // by its spelling and a space. Encode punctuation within the
+                // component so a dot cannot be mistaken for a scope boundary.
+                name.clear();
+                bool escaped = false;
+                for (char c : std::string_view(path).substr(prefix.size()))
+                {
+                    if (!escaped && c == '\\')
+                        escaped = true;
+                    else if (escaped && c == ' ')
+                        escaped = false;
+                    else if (escaped && (c == '.' || c == '[' || c == ']' || c == '\\' || c == '%'))
+                    {
+                        constexpr char hex[] = "0123456789abcdef";
+                        name += '%';
+                        name += hex[static_cast<unsigned char>(c) >> 4];
+                        name += hex[c & 15];
+                    }
+                    else
+                        name += c;
+                }
+            }
+        }
+        return name;
+    }
+
+    /**Function*************************************************************
+
+      Synopsis    [Restores a printable name or layout from a Verilog attribute.]
+
+      Description [The named writer can rename a variable to avoid a buffered
+                   output. The annotation restores its identity without
+                   affecting its value or initialization.]
+
+    ***********************************************************************/
     bool register_name(const Symbol& target, std::string& name,
                        std::string_view attribute_name = "sn_register_name")
     {
@@ -1341,6 +1403,75 @@ struct ModuleImporter
                     return false;
                 }
             }
+        return true;
+    }
+
+    /**Function*************************************************************
+
+      Synopsis    [Encodes fixed dimensions and fields in declaration order.]
+
+      Description [Struct members appear most significant first. A scalar has no
+                   selector. Union members overlap, so unions retain integral
+                   bit positions.]
+
+    ***********************************************************************/
+    static std::string register_layout(const Type& original)
+    {
+        const Type& type = original.getCanonicalType();
+        if (const Type* element = type.getArrayElementType(); element && type.hasFixedRange())
+        {
+            auto range = type.getFixedRange();
+            return "[" + std::to_string(range.left) + ":" + std::to_string(range.right) +
+                   "]" + register_layout(*element);
+        }
+        if (type.isStruct())
+        {
+            std::string layout = "{";
+            for (const auto& field : type.as<Scope>().membersOfType<FieldSymbol>())
+            {
+                if (layout.size() > 1) layout += ',';
+                layout += std::to_string(width(field.getType())) + ".";
+                for (unsigned char c : field.name)
+                    if (std::isalnum(c) || c == '_' || c == '$') layout += char(c);
+                    else
+                    {
+                        constexpr char hex[] = "0123456789abcdef";
+                        layout += '%';
+                        layout += hex[c >> 4];
+                        layout += hex[c & 15];
+                    }
+                layout += register_layout(field.getType());
+            }
+            return layout + "}";
+        }
+        if (const auto* enumeration = type.as_if<EnumType>())
+            return register_layout(enumeration->baseType);
+        return width(type) > 1 ? "[" + std::to_string(width(type) - 1) + ":0]" : "";
+    }
+
+    /**Function*************************************************************
+
+      Synopsis    [Records the layout needed to recover RTL selectors.]
+
+      Description [Preserve the left:right encoding for simple ranges, including
+                   an explicit one-bit vector such as [0:0].]
+
+    ***********************************************************************/
+    bool add_register_range(sn_obj_id_t object, const ValueSymbol& symbol, const Type* type)
+    {
+        if (!type || !type->isFixedSize() || width(*type) != sn_obj_width(module, object))
+            return true;
+        std::string text = register_layout(*type);
+        if (text.starts_with('[') && text.find(']') == text.size() - 1)
+        {
+            text = text.substr(1, text.size() - 2);
+            if (width(*type) > 1 && text == std::to_string(width(*type) - 1) + ":0")
+                text.clear();
+        }
+        if (!register_name(symbol, text, "sn_register_range"))
+            return false;
+        if (!text.empty())
+            sn_module_add_attribute_record(module, object, "sn_register_range", text.c_str());
         return true;
     }
 
@@ -1886,14 +2017,48 @@ struct ModuleImporter
         return element_type && element_type->isSigned();
     }
 
-    static std::string selected_name(const SelectedValue& selected)
+    /**Function*************************************************************
+
+      Synopsis    [Finds the element type after the selected array indices.]
+
+    ***********************************************************************/
+    static const Type* selected_word_type(const SelectedValue& selected)
     {
-        std::string name(selected.symbol->name);
-        name += "_" + std::to_string(selected.index);
+        const Type* type = selected.symbol->getType().getArrayElementType();
+        return type && selected.has_bit() ? type->getArrayElementType() : type;
+    }
+
+    /**Function*************************************************************
+
+      Synopsis    [Names a selected word or lane with its RTL selectors.]
+
+    ***********************************************************************/
+    std::string selected_name(const SelectedValue& selected) const
+    {
+        std::string name = local_name(*selected.symbol);
+        // Partial struct writes and split lanes use bit offsets internally.
+        // Apply the same layout as a whole-word assignment before discarding
+        // the enclosing type. Ordinary selections already use RTL indices.
+        auto append = [&](const Type* type, int64_t index, bool lane = false) {
+            if (type && (lane || type->isStruct()) && index >= 0 && index < width(*type))
+            {
+                std::string layout = register_layout(*type);
+                std::string suffix(layout.size() + 32, '\0');
+                if (sn_register_bit_suffix(suffix.data(), layout.empty() ? nullptr : layout.c_str(),
+                                           width(*type), uint32_t(index)))
+                {
+                    name += suffix.c_str();
+                    return;
+                }
+            }
+            name += "[" + std::to_string(index) + "]";
+        };
+        const Type& outer = selected.symbol->getType();
+        append(&outer, selected.index);
         if (selected.has_bit())
-            name += "_" + std::to_string(selected.bit);
+            append(outer.getArrayElementType(), selected.bit);
         if (selected.has_lane())
-            name += "_bit_" + std::to_string(selected.lane);
+            append(selected_word_type(selected), selected.lane, true);
         return name;
     }
 
@@ -4573,6 +4738,11 @@ struct ModuleImporter
         return result;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Lowers a value symbol and caches its SN object.]
+
+    ***********************************************************************/
     sn_obj_id_t lower_value(const ValueSymbol& symbol)
     {
         auto loop_constant = active_loop_constants.find(&symbol);
@@ -4637,7 +4807,7 @@ struct ModuleImporter
                         uint32_t bits = width(symbol.getType());
                         if (!bits)
                             return SN_INVALID_ID;
-                        std::string name(symbol.name);
+                        std::string name = local_name(symbol);
                         sn_obj_pair_t pair = sn_module_add_loop_pair(module, bits, symbol.getType().isSigned(),
                                                                       name.c_str(), nullptr);
                         loop = continuous_loops.emplace(&symbol, pair).first;
@@ -4786,7 +4956,7 @@ struct ModuleImporter
                 uint32_t bits = width(symbol.getType());
                 if (!bits)
                     return SN_INVALID_ID;
-                std::string name(symbol.name);
+                std::string name = local_name(symbol);
                 sn_obj_pair_t pair = sn_module_add_loop_pair(module, bits, symbol.getType().isSigned(),
                                                               name.c_str(), nullptr);
                 loop = continuous_loops.emplace(&symbol, pair).first;
@@ -6308,6 +6478,11 @@ struct ModuleImporter
         return count;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Creates memory objects with their RTL address and word ranges.]
+
+    ***********************************************************************/
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -6340,14 +6515,25 @@ struct ModuleImporter
                              int(symbol->name.size()), symbol->name.data());
                 return false;
             }
-            std::string name(symbol->name);
+            std::string name = local_name(*symbol);
             sn_obj_pair_t pair = sn_module_add_mem_pair(module, bits, element_type->isSigned(), uint32_t(range.width()),
                                                         name.c_str(), nullptr);
             add_metadata(pair.out, *symbol);
+            // Verilog export normalizes the array and its addresses to
+            // zero. Restore the original subscript for naming only.
+            std::string base = range.lower() ? std::to_string(range.lower()) : "";
+            if (!register_name(*symbol, base, "sn_memory_base") ||
+                !add_register_range(pair.out, *symbol, element_type))
+                return false;
+            if (!base.empty())
+                sn_module_add_attribute_record(module, pair.out, "sn_memory_base", base.c_str());
             if (preserve_state)
             {
+                std::string identity;
+                if (!register_name(*symbol, identity, "sn_sec_memory"))
+                    return false;
                 auto path = sec_relative_path(*symbol, SecPathPolicy::General);
-                if (path && !path->empty())
+                if (identity.empty() && path && !path->empty())
                 {
                     const Type& word = element_type->getCanonicalType();
                     const auto* packed_array = word.as_if<PackedArrayType>();
@@ -6355,12 +6541,13 @@ struct ModuleImporter
                         (!packed_array || !packed_array->elementType.getCanonicalType().isPackedArray()))
                     {
                         ConstantRange packed = word.getFixedRange();
-                        std::string identity = *path + "|" + std::to_string(range.lower()) + ":" +
+                        identity = *path + "|" + std::to_string(range.lower()) + ":" +
                             std::to_string(range.width()) + ":" + std::to_string(packed.left) + ":" +
                             std::to_string(packed.right) + ":" + std::to_string(bits);
-                        sn_module_add_attribute_record(module, pair.out, "sn_sec_memory", identity.c_str());
                     }
                 }
+                if (!identity.empty())
+                    sn_module_add_attribute_record(module, pair.out, "sn_sec_memory", identity.c_str());
             }
             memories.emplace(symbol,
                              Memory{pair, range.lower(), uint32_t(range.width()), range.left,
@@ -8142,6 +8329,11 @@ struct ModuleImporter
         return false;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Creates registers for whole variables and selected elements.]
+
+    ***********************************************************************/
     bool add_sequential_targets(const std::vector<const ValueSymbol*>& targets,
                                 const std::vector<SelectedValue>& selected_targets,
                                 uint32_t flags, bool held, std::vector<sn_obj_id_t>& registers)
@@ -8163,13 +8355,13 @@ struct ModuleImporter
             uint32_t bits = width(target->getType());
             if (!bits)
                 return false;
-            std::string name(target->name);
+            std::string name = local_name(*target);
             if (!register_name(*target, name))
                 return false;
             sn_obj_pair_t pair = sn_module_add_reg_pair(module, bits, target->getType().isSigned(), name.c_str(),
                                                         nullptr, SN_INVALID_ID);
             add_metadata(pair.out, *target);
-            if (!add_sec_identity(pair.out, *target))
+            if (!add_register_range(pair.out, *target, &target->getType()) || !add_sec_identity(pair.out, *target))
                 return false;
             registers.push_back(pair.out);
             sn_reg_set_flags(module, pair.out, flags & SN_REG_CLOCK_NEGEDGE);
@@ -8208,6 +8400,8 @@ struct ModuleImporter
             std::string name = selected_name(target);
             sn_obj_pair_t pair =
                 sn_module_add_reg_pair(module, bits, selected_is_signed(target), name.c_str(), nullptr, SN_INVALID_ID);
+            if (!target.has_lane() && !add_register_range(pair.out, *target.symbol, selected_word_type(target)))
+                return false;
             add_metadata(pair.out, *target.symbol);
             registers.push_back(pair.out);
             sn_reg_set_flags(module, pair.out, flags & SN_REG_CLOCK_NEGEDGE);
@@ -8547,6 +8741,11 @@ struct ModuleImporter
         return true;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Prepares named feedback cuts for combinational assignments.]
+
+    ***********************************************************************/
     bool prepare_combinational_blocks()
     {
         for (const ProceduralBlockSymbol* procedural : procedural_blocks)
@@ -8592,7 +8791,7 @@ struct ModuleImporter
                 uint32_t bits = width(target->getType());
                 if (!bits)
                     return false;
-                std::string name(target->name);
+                std::string name = local_name(*target);
                 sn_obj_id_t placeholder =
                     sn_module_add_named_obj(module, SN_BUF, bits, target->getType().isSigned(), 1, name.c_str());
                 combinational_placeholders.emplace(target, placeholder);
@@ -10132,6 +10331,11 @@ struct ModuleImporter
         return !environment.scheduled && nonblocking_read_values ? nonblocking_read_values : &environment;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Lowers a procedural statement in the current environment.]
+
+    ***********************************************************************/
     bool lower_statement(const Statement& statement, ProceduralValues& environment)
     {
         ProceduralWriteGuard write_guard(active_procedural_writes, environment);
@@ -10381,6 +10585,15 @@ struct ModuleImporter
                 environment.assignment_target(assignment->isNonBlocking()).memory_writes.push_back(
                     {element->memory, address, value, enable, SN_INVALID_ID});
                 return true;
+            }
+            // The Verilog writer emits an explicit nonblocking self-hold
+            // so a disabled latch cancels a load pending in the same delta.
+            if (assignment->isNonBlocking() && !nonblocking_read_values && !lowering_initial_block)
+            {
+                const auto* lhs = assignment->left().as_if<NamedValueExpression>();
+                const auto* rhs = assignment->right().as_if<NamedValueExpression>();
+                if (lhs && rhs && &lhs->symbol == &rhs->symbol)
+                    explicit_holds.insert(value);
             }
             bool assigned = value != SN_INVALID_ID &&
                             assign_procedural_lvalue(assignment->left(), value,
@@ -11237,6 +11450,11 @@ struct ModuleImporter
         return false;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Lowers procedural blocks and resolves stored values.]
+
+    ***********************************************************************/
     bool lower_procedural_blocks()
     {
         const ProceduralBlockSymbol* last_combinational = nullptr;
@@ -11321,11 +11539,23 @@ struct ModuleImporter
                     dependency[object] = depends ? 3 : 2;
                     return depends;
                 };
+                // An explicit "if (enable) q <= data; else q <= q;" covers
+                // both branches but still holds state. Only recognize the
+                // direct hold, leaving general combinational feedback alone.
+                if (fully_assigned && explicit_holds.contains(placeholder) &&
+                    sn_obj_type(module, value) == SN_MUX &&
+                    sn_obj_fanin(module, value, SN_MUX_DEFAULT) == placeholder &&
+                    !depends_on(depends_on, sn_obj_fanin(module, value, SN_MUX_SELECT)) &&
+                    !depends_on(depends_on, sn_obj_fanin(module, value, SN_MUX_SELECTED)))
+                    fully_assigned = false;
                 if (fully_assigned)
                 {
                     if (depends_on(depends_on, value))
                     {
-                        sn_obj_pair_t loop = sn_module_add_loop_pair(module, bits, is_signed, nullptr, nullptr);
+                        // This cut belongs to the procedural target. Its
+                        // driver can be replaced by any gate during mapping.
+                        std::string cut = std::string("loop:") + sn_obj_name(module, placeholder);
+                        sn_obj_pair_t loop = sn_module_add_loop_pair(module, bits, is_signed, cut.c_str(), nullptr);
                         sn_obj_connect(module, loop.in, 0, value);
                         sn_obj_connect(module, placeholder, 0, loop.out);
                     }
@@ -11391,7 +11621,14 @@ struct ModuleImporter
                     return false;
                 sn_obj_pair_t latch = sn_module_add_reg_pair(module, bits, is_signed, name.c_str(), nullptr,
                                                               SN_INVALID_ID);
+                // Only the state owns this identifier. Leaving the same name
+                // on the temporary buffer makes the writer rename both.
+                sn_vec_at(sn_name_id_t, &module->name_ids, placeholder) = SN_INVALID_ID;
                 add_metadata(latch.out, target);
+                const Type* state_type = combinational_placeholders.contains(&target) ?
+                    &target.getType() : selected_word_type(selection);
+                if (!selection.has_lane() && !add_register_range(latch.out, target, state_type))
+                    return false;
                 latch_declarations.emplace(latch.out, selection);
                 sn_reg_set_flags(module, latch.out, SN_REG_LATCH);
                 uint32_t zero_word = 0;
@@ -12425,6 +12662,11 @@ struct ModuleImporter
         return SN_INVALID_ID;
     }
 
+    /**Function*************************************************************
+
+      Synopsis    [Declares a module or cell with its local instance path.]
+
+    ***********************************************************************/
     bool declare_inst(const InstanceSymbol& inst)
     {
         if (!inst.isModule())
@@ -12532,43 +12774,7 @@ struct ModuleImporter
         }
 
         std::vector<sn_obj_id_t> inputs(input_count, SN_INVALID_ID);
-        // Generate scopes and instance arrays are flattened inside an SN
-        // module. Keep their relative elaborated path, not just the repeated
-        // leaf name (for example bank[3].ram). Ordinary direct instances keep
-        // their raw identifier spelling, including escaped mapped names.
-        std::string name(inst.name);
-        // A pasted escaped identifier can carry an interior backslash, which SN names cannot hold.
-        for (size_t at = name.find('\\'); at != std::string::npos; at = name.find('\\', at + 3))
-            name.replace(at, 1, "%5c");
-        if (&inst.getParentScope()->asSymbol() != body || !inst.arrayPath.empty())
-        {
-            std::string path = inst.getHierarchicalPath();
-            std::string prefix = body->getHierarchicalPath() + ".";
-            if (path.starts_with(prefix))
-            {
-                // Slang prints an escaped component as a backslash followed
-                // by its spelling and a space. Encode punctuation within the
-                // component so a dot cannot be mistaken for a scope boundary.
-                name.clear();
-                bool escaped = false;
-                for (char c : std::string_view(path).substr(prefix.size()))
-                {
-                    if (!escaped && c == '\\')
-                        escaped = true;
-                    else if (escaped && c == ' ')
-                        escaped = false;
-                    else if (escaped && (c == '.' || c == '[' || c == ']' || c == '\\' || c == '%'))
-                    {
-                        constexpr char hex[] = "0123456789abcdef";
-                        name += '%';
-                        name += hex[static_cast<unsigned char>(c) >> 4];
-                        name += hex[c & 15];
-                    }
-                    else
-                        name += c;
-                }
-            }
-        }
+        std::string name = local_name(inst, !inst.arrayPath.empty());
         sn_obj_id_t object = cell != SN_LIB_NONE ?
             sn_module_add_library_gate(module, cell, inputs.data(), name.c_str(), nullptr) :
             sn_module_add_inst(module, module_it->second, input_count, inputs.data(), name.c_str(), nullptr);
@@ -13876,6 +14082,11 @@ endmodule
     sn_slang_liberty::add_library_source(driver, source, "<SN arithmetic models>");
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Elaborates the selected top and imports reachable definitions.]
+
+***********************************************************************/
 static sn_design_t* read_files_top(int file_count, const char* const* file_paths, const char* top_module,
                                    int define_count, const char* const* defines, int blackbox_count,
                                    const char* const* blackboxes, bool blackbox_empty_modules,
@@ -14220,7 +14431,6 @@ lower_modules:
         importer.preserve_state = preserve_state;
         importer.legacy = legacy;
         importer.approximate = approximate;
-        importer.add_module_metadata(*body);
         auto stage_start = clock::now();
         auto report_stage = [&](const char* stage) {
             if (std::getenv("SN_PROGRESS"))
@@ -14238,6 +14448,8 @@ lower_modules:
             sn_design_destroy(design);
             return nullptr;
         };
+        if (!importer.add_module_metadata(*body))
+            return stage_failed("module metadata");
         if (!importer.add_inputs(*body))
             return stage_failed("input creation");
         report_stage("input creation");

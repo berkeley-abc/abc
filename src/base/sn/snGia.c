@@ -1284,6 +1284,7 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
 {
     size_t nNames, nSlots;
     char ** pSlots;
+    sn_name_id_t ** pStateNames = ABC_CALLOC( sn_name_id_t *, pDesign->modules.size );
     unsigned * pSuffix = NULL;
     int nNonCanonical = 0, nDuplicates = 0;
     size_t i;
@@ -1308,7 +1309,7 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
         if ( fOmitLoops && (pBit->kind == SN_BLAST_BOUNDARY_LOOP_INPUT || pBit->kind == SN_BLAST_BOUNDARY_LOOP_OUTPUT) )
             continue;
         bool fCanonical = true;
-        char * pName = sn_blast_boundary_bit_name( pDesign, pBoundary, pBit, &fCanonical );
+        char * pName = sn_blast_boundary_bit_name_indexed( pDesign, pBoundary, pBit, &fCanonical, pStateNames );
         char ** pSlot = Sn_GiaNameSlot( pSlots, nSlots, pName );
         if ( *pSlot )
         {
@@ -1335,6 +1336,9 @@ void Sn_GiaSetNames( Gia_Man_t * pGia, const sn_design_t * pDesign,
         nNonCanonical += !fCanonical;
         Vec_PtrPush( fCi ? pGia->vNamesIn : pGia->vNamesOut, *pSlot );
     }
+    for ( i = 0; i < pDesign->modules.size; ++i )
+        free( pStateNames[i] );
+    ABC_FREE( pStateNames );
     ABC_FREE( pSuffix );
     ABC_FREE( pSlots );
     assert( Vec_PtrSize(pGia->vNamesIn) == Gia_ManCiNum(pGia) );

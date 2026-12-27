@@ -2196,6 +2196,11 @@ usage:
     return 1;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Surveys sequential cells or maps native registers and latches.]
+
+***********************************************************************/
 static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     Sn_Man_t * p, * pWork;
@@ -2205,16 +2210,19 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_ff_map_profile_t Profile = {0};
     sn_profile_t Timer;
     abctime Begin, Selected, Copied, Mapped, Checked;
-    int c, fVerbose = 0, fInfo = 0, fDiscardInit = 0, fExclusive = 0, fAsyncLoad = 0, Success;
+    int c, Success, fVerbose = 0, fInfo = 0;
+    int fDiscardInit = 0, fExclusive = 0, fAsyncLoad = 0, fAllowInverted = 0;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "dilmvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "dilmpvh")) != EOF )
         if ( c == 'i' ) fInfo ^= 1;
         else if ( c == 'v' ) fVerbose ^= 1;
         else if ( c == 'd' ) fDiscardInit ^= 1;
         else if ( c == 'm' ) fExclusive ^= 1;
         else if ( c == 'l' ) fAsyncLoad ^= 1;
+        else if ( c == 'p' ) fAllowInverted ^= 1;
         else goto usage;
-    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive || fAsyncLoad || fVerbose)) ) goto usage;
+    if ( argc != globalUtilOptind || (fInfo && (fDiscardInit || fExclusive || fAsyncLoad || fAllowInverted || fVerbose)) )
+        goto usage;
     if ( !Sn_CommandCheckDesign(pAbc) ) return 1;
     Profile.monitor = Sn_ProfileStart(&Timer,pAbc,"@map_ff",fVerbose);
     fVerbose = Profile.monitor != NULL;
@@ -2279,8 +2287,9 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( !pWork ) { ABC_FREE(pTargets); return 1; }
     Profile.now = Sn_ProfileTimeNs;
     Copied = fVerbose ? Abc_ClockHr() : 0;
-    Success = sn_design_map_ff_profile(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0,
-                                       fExclusive != 0, fAsyncLoad != 0, &Stats, pAbc->Err, fVerbose ? &Profile : NULL);
+    Success = sn_design_map_ff_configured(pWork->pDesign, pWork->Top, pTargets, fDiscardInit != 0,
+                                          fExclusive != 0, fAsyncLoad != 0, fAllowInverted != 0,
+                                          &Stats, pAbc->Err, fVerbose ? &Profile : NULL);
     Mapped = fVerbose ? Abc_ClockHr() : 0;
     Success = Success && sn_design_check(pWork->pDesign, pAbc->Err, false);
     Checked = fVerbose ? Abc_ClockHr() : 0;
@@ -2325,19 +2334,21 @@ static int Sn_CommandMapFf( Abc_Frame_t * pAbc, int argc, char ** argv )
         Abc_Print(1, "WARNING: asynchronous load on %zu bits assumes stable data before and throughout reset. "
                     "The mapped outputs follow data changes during reset. ABC did not verify stability.\n",
                     Stats.async_load_bits);
+    if ( Stats.inverted_state_bits )
+        Abc_Print(1, "WARNING: inverted state polarity on %zu bit%s in shared module definitions. "
+                    "Equivalence checking must account for sn_state_phase.\n",
+                    Stats.inverted_state_bits, Stats.inverted_state_bits == 1 ? "" : "s");
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_ff [-dlmv | -i] [-h]\n"
-                 "\t        maps native FF/latch bits or leaves the design unchanged on failure\n"
-                 "\t-d    : toggle discarding initialization for physical evaluation only [default = no]\n"
-                 "\t        discarding initialization can change behavior\n"
-                 "\t-l    : toggle mapping stable async load data to clear/preset [default = no]\n"
-                 "\t        data must be stable before and throughout reset, even between clock edges\n"
-                 "\t-m    : toggle assuming mutually exclusive async set and reset [default = no]\n"
-                 "\t        All dual async controls require -m. ABC does not verify non-overlap.\n"
-                 "\t-v    : toggle phase timing and slowest definition [default = no]\n"
-                 "\t-i    : survey selected sequential cells without changing the design\n"
-                 "\t-h    : print the command usage\n");
+    Abc_Print( -2, "usage: @map_ff [-dlmpv | -i] [-h]\n" );
+    Abc_Print( -2, "\t        maps FFs and latches to library cells, preserving RTL state polarity by default\n" );
+    Abc_Print( -2, "\t-d    : toggle discarding initialization for physical estimates only [default = no]\n" );
+    Abc_Print( -2, "\t-l    : toggle assuming async load data is stable before and throughout reset [default = no]\n" );
+    Abc_Print( -2, "\t-m    : toggle assuming mutually exclusive async set and reset [default = no]\n" );
+    Abc_Print( -2, "\t-p    : toggle allowing inverted state for a missing clear or preset [default = no]\n" );
+    Abc_Print( -2, "\t-v    : toggle reporting phase times and the slowest module [default = no]\n" );
+    Abc_Print( -2, "\t-i    : survey sequential cells without mapping (use alone)\n" );
+    Abc_Print( -2, "\t-h    : print the command usage\n" );
     return 1;
 }
 

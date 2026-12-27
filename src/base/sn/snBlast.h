@@ -2927,9 +2927,17 @@ static inline void sn_blast_name_object(const sn_module_t* module, sn_obj_id_t o
     }
 }
 
-// Appends "inst.inst." for the instance chain leading to occurrence; the root occurrence has an empty path.
-static inline void sn_blast_occurrence_path(const sn_design_t* design, const sn_blast_boundary_t* boundary,
-                                            uint32_t occurrence, sn_blast_name_t* name, bool* canonical)
+/**Function*************************************************************
+
+  Synopsis    [Appends the dotted path from the root to an occurrence.]
+
+  Description [A source path requires an SEC annotation at each step.
+               A physical path can use a generated instance name.]
+
+***********************************************************************/
+static inline void sn_blast_append_occurrence_path(const sn_design_t* design, const sn_blast_boundary_t* boundary,
+                                                   uint32_t occurrence, sn_blast_name_t* name, bool* canonical,
+                                                   bool source_only)
 {
     sn_vec_t chain;
     sn_vec_init(&chain);
@@ -2944,19 +2952,53 @@ static inline void sn_blast_occurrence_path(const sn_design_t* design, const sn_
             &sn_vec_at(sn_blast_occurrence_t, &boundary->occurrences, sn_vec_at(uint32_t, &chain, i));
         const sn_module_t* parent = sn_design_get_module_const(
             design, sn_vec_at(sn_blast_occurrence_t, &boundary->occurrences, entry->parent_occurrence).module);
-        sn_blast_name_object(parent, entry->parent_inst, "inst", name, canonical);
+        if (source_only)
+        {
+            const char* path = sn_module_sec_instance_path(parent, entry->parent_inst);
+            if (!path)
+            {
+                *canonical = false;
+                break;
+            }
+            sn_blast_name_append(name, path);
+        }
+        else
+            sn_blast_name_object(parent, entry->parent_inst, "inst", name, canonical);
         sn_blast_name_append(name, ".");
     }
     sn_vec_destroy(&chain);
 }
 
-// Appends "<owner>/<pin>" for a gate or "<owner>/<port>[bit]" for an instance.
+/**Function*************************************************************
+
+  Synopsis    [Appends the physical instance path, empty at the root.]
+
+***********************************************************************/
+static inline void sn_blast_occurrence_path(const sn_design_t* design, const sn_blast_boundary_t* boundary,
+                                            uint32_t occurrence, sn_blast_name_t* name, bool* canonical)
+{
+    sn_blast_append_occurrence_path(design, boundary, occurrence, name, canonical, false);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Appends a gate pin or instance port bit to its owner path.]
+
+***********************************************************************/
 static inline void sn_blast_owner_pin_name(const sn_design_t* design, const sn_module_t* module, sn_obj_id_t owner,
                                            bool is_output, uint32_t port, uint32_t bit, sn_blast_name_t* name,
-                                           bool* canonical)
+                                           bool* canonical, const sn_name_id_t* state_names)
 {
     bool gate = sn_obj_type(module, owner) == SN_GATE;
-    sn_blast_name_object(module, owner, gate ? "gate" : "inst", name, canonical);
+    // A local output-port alias disappears when the cell is promoted.
+    // Use the same logical owner for the opaque pins on both sides of @put.
+    sn_name_id_t id = gate && state_names ? state_names[owner] : SN_INVALID_ID;
+    const char* logical = id < SN_INVALID_ID - 1 ? sn_name_get(&design->names, id) : NULL;
+    if (logical && sn_obj_name_id(module, owner) != SN_INVALID_ID &&
+        sn_state_port_alias(module, id, logical, sn_obj_name(module, owner)))
+        sn_blast_name_append(name, logical);
+    else
+        sn_blast_name_object(module, owner, gate ? "gate" : "inst", name, canonical);
     sn_blast_name_append(name, "/");
     if (gate)
     {
@@ -2975,9 +3017,15 @@ static inline void sn_blast_owner_pin_name(const sn_design_t* design, const sn_m
     sn_blast_name_append_bit(name, bit);
 }
 
-// Canonical name of one bit of a signal: a named object, or a name derived structurally from a gate or instance
-// output, slice, buffer, cast, concatenation, or unnamed loop output over named signals. Returns false when no
-// such derivation exists; nothing is appended in that case.
+/**Function*************************************************************
+
+  Synopsis    [Derives a bit name from a named signal or driver.]
+
+  Description [Follow slices, buffers, casts, concatenations and unnamed
+               loops to a named signal or an output pin. Return false
+               without appending a name if no such driver exists.]
+
+***********************************************************************/
 static inline bool sn_blast_signal_name(const sn_design_t* design, const sn_module_t* module, sn_obj_id_t object,
                                         uint32_t bit, sn_blast_name_t* name, bool* canonical, unsigned depth)
 {
@@ -2996,12 +3044,13 @@ static inline bool sn_blast_signal_name(const sn_design_t* design, const sn_modu
         sn_obj_type_t owner_type = sn_obj_type(module, owner);
         if (owner_type != SN_GATE && owner_type != SN_INST)
             return false;
-        sn_blast_owner_pin_name(design, module, owner, true, sn_fan_output_index(module, object), bit, name, canonical);
+        sn_blast_owner_pin_name(design, module, owner, true, sn_fan_output_index(module, object),
+                                bit, name, canonical, NULL);
         return true;
     }
     if (type == SN_GATE || type == SN_INST)
     {
-        sn_blast_owner_pin_name(design, module, object, true, 0, bit, name, canonical);
+        sn_blast_owner_pin_name(design, module, object, true, 0, bit, name, canonical, NULL);
         return true;
     }
     if (type == SN_SLICE)
@@ -3063,9 +3112,18 @@ static inline void sn_blast_loop_base_name(const sn_design_t* design, const sn_m
 static const char* const sn_blast_reg_slot_names[SN_REG_FANIN_COUNT] = {"d", "clock", "enable", "set", "reset",
                                                                         "init", "mask", "reset_value"};
 
-// Returns the malloc'd canonical name of one boundary bit and clears *canonical when a fallback name was used.
-static inline char* sn_blast_boundary_bit_name(const sn_design_t* design, const sn_blast_boundary_t* boundary,
-                                               const sn_blast_boundary_bit_t* bit, bool* canonical)
+/**Function*************************************************************
+
+  Synopsis    [Allocates a boundary name using optional module name maps.]
+
+  Description [Cache state layouts by module when maps are supplied. Clear
+               the canonical flag when a fallback name is needed. The caller
+               frees the returned name and any cached maps.]
+
+***********************************************************************/
+static inline char* sn_blast_boundary_bit_name_indexed(const sn_design_t* design, const sn_blast_boundary_t* boundary,
+                                                       const sn_blast_boundary_bit_t* bit, bool* canonical,
+                                                       sn_name_id_t** maps)
 {
     sn_blast_name_t name = {NULL, 0, 0};
     bool ok = true;
@@ -3083,6 +3141,16 @@ static inline char* sn_blast_boundary_bit_name(const sn_design_t* design, const 
         return name.text;
     }
     sn_blast_occurrence_path(design, boundary, occurrence, &name, &ok);
+    const sn_name_id_t* names = NULL;
+    if (maps && (bit->kind == SN_BLAST_BOUNDARY_REG_INPUT || bit->kind == SN_BLAST_BOUNDARY_REG_OUTPUT ||
+                 bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_INPUT || bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT))
+    {
+        if (!maps[module->id])
+            maps[module->id] = sn_module_state_name_map(module);
+        names = maps[module->id];
+        if (!names)
+            ok = false;
+    }
     switch (bit->kind)
     {
     case SN_BLAST_BOUNDARY_TOP_PI:
@@ -3105,7 +3173,7 @@ static inline char* sn_blast_boundary_bit_name(const sn_design_t* design, const 
                 break;
             }
             sn_blast_owner_pin_name(design, module, entry->inst, bit->kind == SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT,
-                                    bit->port, bit->signal.bit, &name, &ok);
+                                    bit->port, bit->signal.bit, &name, &ok, names);
         }
         else
         {
@@ -3129,7 +3197,20 @@ static inline char* sn_blast_boundary_bit_name(const sn_design_t* design, const 
                 sn_blast_name_append(&name, bit->port < SN_REG_FANIN_COUNT ? sn_blast_reg_slot_names[bit->port]
                                                                             : "control");
             }
-            sn_blast_name_append_bit(&name, bit->signal.bit);
+            if (names && sn_obj_name_id(module, entry->reg_out) != SN_INVALID_ID)
+            {
+                char* label = sn_register_bit_name(module, entry->reg_out, names, bit->signal.bit);
+                if (label)
+                    sn_blast_name_append(&name, label + strlen(sn_obj_name(module, entry->reg_out)));
+                else
+                {
+                    ok = false;
+                    sn_blast_name_append_bit(&name, bit->signal.bit);
+                }
+                free(label);
+            }
+            else
+                sn_blast_name_append_bit(&name, bit->signal.bit);
         }
         else
         {
@@ -3178,6 +3259,17 @@ static inline char* sn_blast_boundary_bit_name(const sn_design_t* design, const 
     if (!ok)
         *canonical = false;
     return name.text;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Allocates a boundary name without looking up state layouts.]
+
+***********************************************************************/
+static inline char* sn_blast_boundary_bit_name(const sn_design_t* design, const sn_blast_boundary_t* boundary,
+                                               const sn_blast_boundary_bit_t* bit, bool* canonical)
+{
+    return sn_blast_boundary_bit_name_indexed(design, boundary, bit, canonical, NULL);
 }
 
 static inline void sn_blast_boundary_add_bit(sn_blast_hier_t* hierarchy, bool is_ci,

@@ -3656,7 +3656,8 @@ static inline void sn_collapse_record_name(sn_collapse_context_t* context, sn_ob
     if (!context->component_names) return;
     type = sn_obj_type(context->target, object);
     name = sn_obj_name_id(context->target, object);
-    if ((type != SN_GATE && type != SN_INST) || name == SN_INVALID_ID)
+    if ((type != SN_GATE && type != SN_INST && type != SN_REG_OUT && type != SN_MEM_OUT) ||
+        name == SN_INVALID_ID)
         return;
     record = sn_vec_push(sn_collapse_name_t, context->component_names);
     record->name = name;
@@ -3679,7 +3680,24 @@ static inline int sn_collapse_name_compare(const void* left, const void* right)
 
 /**Function*************************************************************
 
-  Synopsis    [Qualifies colliding promoted owners, preserving all unique names.]
+  Synopsis    [Identifies owners whose occurrence path is part of their proof identity.]
+
+***********************************************************************/
+static inline bool sn_collapse_boundary_owner(const sn_module_t* module, sn_obj_id_t object)
+{
+    sn_obj_type_t type = sn_obj_type(module, object);
+    if (type == SN_REG_OUT || type == SN_MEM_OUT) return true;
+    if (type == SN_INST)
+        return sn_module_is_blackbox(sn_design_get_module_const(module->design, sn_inst_module_id(module, object)));
+    if (type != SN_GATE || !module->design->library) return false;
+    uint32_t cell = sn_obj_gate_id(module, object);
+    return sn_library_opaque_boundary_mode(module->design->library, cell, true, true) ||
+           sn_library_latch_boundary(module->design->library, cell);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Qualifies promoted state and box paths, and other colliding owners.]
 
 ***********************************************************************/
 static inline void sn_collapse_resolve_names(sn_collapse_context_t* context)
@@ -3689,13 +3707,13 @@ static inline void sn_collapse_resolve_names(sn_collapse_context_t* context)
     sn_collapse_name_t* records;
     sn_name_mgr_t used;
     size_t i, j, k;
-    bool collision = false;
-    if (names->size < 2) return;
+    if (!names->size) return;
     records = sn_vec_data(sn_collapse_name_t, names);
     qsort(records, names->size, sizeof(*records), sn_collapse_name_compare);
-    for (i = 1; i < names->size; ++i)
-        if (records[i-1].name == records[i].name) collision = true;
-    if (!collision) return;
+    for (i = 0; i < names->size; ++i)
+        if ((i && records[i-1].name == records[i].name) ||
+            (records[i].prefix && sn_collapse_boundary_owner(module, records[i].object))) break;
+    if (i == names->size) return;
     sn_name_mgr_init(&used);
     // Reserve every original owner spelling, including names of later groups.
     for (i = 0; i < names->size; ++i)
@@ -3703,7 +3721,7 @@ static inline void sn_collapse_resolve_names(sn_collapse_context_t* context)
     for (i = 0; i < names->size; i = j)
     {
         for (j = i + 1; j < names->size && records[j].name == records[i].name; ++j) {}
-        if (j == i + 1) continue;
+        if (j == i + 1 && !sn_collapse_boundary_owner(module, records[i].object)) continue;
         for (k = i; k < j; ++k)
         {
             const char* prefix = sn_vec_data(char, context->name_prefixes) + records[k].prefix;
@@ -3734,9 +3752,46 @@ static inline void sn_collapse_resolve_names(sn_collapse_context_t* context)
     sn_name_mgr_destroy(&used);
 }
 
-// Qualify copied logical-state identities when moving objects out of a child
-// occurrence. Apply only to the just-copied records, not all earlier instances.
-static inline void sn_module_prefix_state_names(sn_module_t* module, size_t first, const char* prefix)
+static inline sn_obj_id_t sn_module_find_named_type_object(const sn_module_t* module, sn_obj_type_t type,
+                                                           sn_name_id_t name);
+
+/**Function*************************************************************
+
+  Synopsis    [Recognizes a mapped cell renamed to avoid an output port.]
+
+***********************************************************************/
+static inline bool sn_state_port_alias(const sn_module_t* source, sn_name_id_t logical,
+                                       const char* base, const char* physical)
+{
+    size_t n = strlen(base);
+    if (strncmp(physical, base, n) || !physical[n] ||
+        sn_module_find_named_type_object(source, SN_PO, logical) == SN_INVALID_ID)
+        return false;
+    const char* suffix = physical + n;
+    if (!strcmp(suffix, "_reg"))
+        return true;
+    // The mapper uses a numeric suffix if the RTL already owns q_reg.
+    if (strncmp(suffix, "__sn", 4) || suffix[4] < '1' || suffix[4] > '9')
+        return false;
+    for (const char* p = suffix + 5; *p; ++p)
+        if (*p < '0' || *p > '9')
+            return false;
+    // Preserve a real collision with an instance that survives flattening.
+    return sn_module_find_named_type_object(source, SN_GATE, logical) == SN_INVALID_ID &&
+           sn_module_find_named_type_object(source, SN_INST, logical) == SN_INVALID_ID;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Qualifies newly copied state names with their instance path.]
+
+  Description [Only attributes from first onward belong to this occurrence.
+               Boundary reconstruction has already qualified physical names.
+               Collapse resolves them after copying.]
+
+***********************************************************************/
+static inline void sn_module_prefix_state_names(sn_module_t* module, size_t first, const char* prefix,
+                                                 const sn_module_t* source, bool qualified)
 {
     if (!prefix || !prefix[0]) return;
     for (size_t i = first; i < module->attribute_records.size; ++i)
@@ -3749,15 +3804,28 @@ static inline void sn_module_prefix_state_names(sn_module_t* module, size_t firs
         assert(full);
         strcpy(full, prefix);
         strcat(full, leaf);
-        attr->value = sn_name_intern(&module->design->names, full);
+        sn_name_id_t logical = sn_name_intern(&module->design->names, full);
+        // A promoted cell no longer shares its scope with the old output
+        // port. Drop only aliases caused by that port. @put has already
+        // qualified the physical name, @collapse does so after this step.
+        const char* base = qualified ? full : leaf;
+        if (attr->object < module->obj_types.size && sn_obj_name_id(module, attr->object) != SN_INVALID_ID &&
+            sn_state_port_alias(source, attr->value, base, sn_obj_name(module, attr->object)))
+            sn_vec_at(sn_name_id_t, &module->name_ids, attr->object) = qualified ? logical : attr->value;
+        attr->value = logical;
         free(full);
     }
 }
 
-// A flattened register must retain the same key that hierarchical SEC builds:
-// source occurrence path followed by the module-relative register identity.
-// If an occurrence lacks explicit source identity, discard its copied keys so
-// correspondence refuses instead of guessing from generated instance names.
+/**Function*************************************************************
+
+  Synopsis    [Qualifies copied SEC identities with the source path.]
+
+  Description [Drop the copied identities when an instance lacks an explicit
+               source path. Generated instance names cannot establish SEC
+               correspondence.]
+
+***********************************************************************/
 static inline void sn_module_prefix_sec_metadata(sn_module_t* module, size_t first, const char* prefix)
 {
     size_t kept = first;
@@ -3765,7 +3833,7 @@ static inline void sn_module_prefix_sec_metadata(sn_module_t* module, size_t fir
     {
         sn_attribute_record_t attr = sn_vec_at(sn_attribute_record_t, &module->attribute_records, i);
         const char* name = sn_name_get(&module->design->names, attr.name);
-        if (!strcmp(name, "sn_sec_identity") || !strcmp(name, "sn_sec_memory"))
+        if (!strcmp(name, "sn_sec_identity") || !strcmp(name, "sn_sec_memory") || !strcmp(name, "sn_sec_instance"))
         {
             if (!prefix) continue;
             if (*prefix)
@@ -3848,6 +3916,11 @@ static inline bool sn_collapse_obj_is_copied(sn_obj_type_t type, bool is_top)
     return true;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Copies one occurrence and its descendants into the flat module.]
+
+***********************************************************************/
 static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_module_id_t source_module_id,
                                            const sn_obj_id_t* input_bindings, uint32_t input_count, bool is_top,
                                            sn_vec_t* output_bindings, const char* state_prefix,
@@ -3920,6 +3993,7 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
                 size_t first_attribute = context->target->attribute_records.size;
                 sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = new_object;
                 sn_module_dup_obj_metadata(context->target, new_object, source, old_object);
+                sn_module_prefix_sec_metadata(context->target, first_attribute, sec_prefix);
                 if (context->qualify_object)
                     context->qualify_object(context->target, new_object, first_attribute, state_prefix, sec_prefix);
                 sn_collapse_record_name(context, new_object, name_prefix);
@@ -3984,7 +4058,7 @@ static inline void sn_module_collapse_into(sn_collapse_context_t* context, sn_mo
         sn_vec_at(sn_obj_id_t, &source->copy_ids, old_object) = new_object;
         size_t first_attribute = context->target->attribute_records.size;
         sn_module_dup_obj_metadata(context->target, new_object, source, old_object);
-        sn_module_prefix_state_names(context->target, first_attribute, state_prefix);
+        sn_module_prefix_state_names(context->target, first_attribute, state_prefix, source, false);
         sn_module_prefix_sec_metadata(context->target, first_attribute, sec_prefix);
         if (context->qualify_object)
             context->qualify_object(context->target, new_object, first_attribute, state_prefix, sec_prefix);
@@ -4382,13 +4456,13 @@ typedef struct sn_verilog_writer_t
     const uint8_t* direct_inouts; // paired instance outputs and parent ports sharing a net
 } sn_verilog_writer_t;
 
-static inline void sn_write_verilog_sec_identity(FILE* out, const sn_verilog_writer_t* writer,
-                                                 sn_obj_id_t object, const char* attribute)
+/**Function*************************************************************
+
+  Synopsis    [Writes a printable identity as an escaped Verilog attribute.]
+
+***********************************************************************/
+static inline void sn_write_verilog_identity_value(FILE* out, const char* attribute, const char* value)
 {
-    if (!writer->sec_ids || writer->sec_ids[object] == SN_INVALID_ID ||
-        writer->sec_ids[object] == SN_INVALID_ID - 1) return;
-    sn_name_id_t id = writer->sec_ids[object];
-    const char* value = sn_name_get(&writer->module->design->names, id);
     if (!value[0]) return;
     for (const unsigned char* p = (const unsigned char*)value; *p; p++)
         if (*p < 32 || *p >= 127) return;
@@ -4399,6 +4473,18 @@ static inline void sn_write_verilog_sec_identity(FILE* out, const sn_verilog_wri
         fputc(*p, out);
     }
     fputs("\" *)\n", out);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Emits an object identity when its attribute is unambiguous.]
+
+***********************************************************************/
+static inline void sn_write_verilog_identity(FILE* out, const sn_verilog_writer_t* writer,
+                                            const sn_name_id_t* ids, sn_obj_id_t object, const char* attribute)
+{
+    if (!ids || ids[object] >= SN_INVALID_ID - 1) return;
+    sn_write_verilog_identity_value(out, attribute, sn_name_get(&writer->module->design->names, ids[object]));
 }
 
 // Internal names retain the compact historical spelling unless a user name collides with it. The fallback includes the
@@ -4853,6 +4939,11 @@ static inline bool sn_verilog_pin_reads_itself(const sn_module_t* module, sn_obj
     return true;
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Writes a module instance with its source identity and ports.]
+
+***********************************************************************/
 static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_writer_t* writer, sn_obj_id_t inst,
                                                const char* emitted_name)
 {
@@ -4861,7 +4952,7 @@ static inline void sn_write_verilog_inst_named_ctx(FILE* out, const sn_verilog_w
     sn_module_id_t child_id = sn_inst_module_id(module, inst);
     const sn_module_t* child = sn_design_get_module_const(module->design, child_id);
     assert(sn_obj_fanin_count(module, inst) == child->type_objects[SN_PI].size);
-    sn_write_verilog_sec_identity(out, writer, inst, "sn_sec_instance");
+    sn_write_verilog_identity(out, writer, writer->sec_ids, inst, "sn_sec_instance");
     fputs("  ", out);
     sn_write_verilog_module_identifier(out, child, sn_name_get(&module->design->names, child->name));
     fputc(' ', out);
@@ -5286,12 +5377,20 @@ static inline signed char* sn_module_state_phase_map(const sn_module_t* module)
 typedef enum sn_attribute_name_map_kind_t
 {
     SN_ATTRIBUTE_MAP_STATE_NAME,
-    SN_ATTRIBUTE_MAP_SEC_IDENTITY
+    SN_ATTRIBUTE_MAP_SEC_IDENTITY,
+    SN_ATTRIBUTE_MAP_MEMORY_BASE
 } sn_attribute_name_map_kind_t;
 
-// Missing = SN_INVALID_ID; malformed/duplicate = SN_INVALID_ID-1. SEC maps
-// are sparse for Verilog writing, but clock extraction needs a dense map even
-// when no identity attributes exist. Neither map changes circuit behavior.
+/**Function*************************************************************
+
+  Synopsis    [Indexes identity attributes by object ID.]
+
+  Description [SN_INVALID_ID marks a missing attribute. SN_INVALID_ID - 1
+               marks a duplicate or invalid value. Clock extraction needs a
+               dense map even if no attributes are present. The writer can
+               omit empty maps.]
+
+***********************************************************************/
 static inline sn_name_id_t* sn_module_attribute_name_map(const sn_module_t* module,
                                                          sn_attribute_name_map_kind_t kind, bool allocate_empty)
 {
@@ -5307,9 +5406,16 @@ static inline sn_name_id_t* sn_module_attribute_name_map(const sn_module_t* modu
         const sn_attribute_record_t* attr = &sn_vec_at(sn_attribute_record_t, &module->attribute_records, i);
         if (attr->object >= module->obj_types.size) continue;
         const char* name = sn_name_get(&module->design->names, attr->name);
-        bool matches = kind == SN_ATTRIBUTE_MAP_STATE_NAME ? !strcmp(name, "sn_state_name") :
-            ((sn_obj_type(module, attr->object) == SN_REG_OUT && !strcmp(name, "sn_sec_identity")) ||
-             (sn_obj_type(module, attr->object) == SN_INST && !strcmp(name, "sn_sec_instance")));
+        sn_obj_type_t type = sn_obj_type(module, attr->object);
+        bool matches;
+        if (kind == SN_ATTRIBUTE_MAP_STATE_NAME)
+            matches = !strcmp(name, type == SN_REG_OUT || type == SN_MEM_OUT ? "sn_register_range" : "sn_state_name");
+        else if (kind == SN_ATTRIBUTE_MAP_MEMORY_BASE)
+            matches = type == SN_MEM_OUT && !strcmp(name, "sn_memory_base");
+        else
+            matches = (type == SN_REG_OUT && !strcmp(name, "sn_sec_identity")) ||
+                      (type == SN_MEM_OUT && !strcmp(name, "sn_sec_memory")) ||
+                      (type == SN_INST && !strcmp(name, "sn_sec_instance"));
         if (!matches) continue;
         if (!ids)
         {
@@ -5329,10 +5435,111 @@ static inline sn_name_id_t* sn_module_attribute_name_map(const sn_module_t* modu
     return ids;
 }
 
-// Scalar logical-state identity, independent of the physical instance name.
+/**Function*************************************************************
+
+  Synopsis    [Indexes native register layouts and mapped bit names.]
+
+***********************************************************************/
 static inline sn_name_id_t* sn_module_state_name_map(const sn_module_t* module)
 {
     return sn_module_attribute_name_map(module, SN_ATTRIBUTE_MAP_STATE_NAME, true);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Translates an LSB offset into RTL field and index selectors.]
+
+  Description [The layout is a simple left:right range or a type such as
+               [1:0]{1.valid,8.data[7:0]}. Follow only the selected element
+               and field. The caller provides strlen(layout) + 32 bytes, or
+               32 for a missing layout.]
+
+***********************************************************************/
+static inline bool sn_register_bit_suffix(char* out, const char* layout, uint32_t width, uint32_t bit)
+{
+    if (bit >= width) return false;
+    if (!layout)
+    {
+        if (width == 1) *out = 0;
+        else sprintf(out, "[%u]", bit);
+        return true;
+    }
+    const char* p = layout;
+    while (*p && *p != ',' && *p != '}')
+    {
+        char* end;
+        if (*p == '{')
+        {
+            // Fields appear MSB first. Skip nested types within earlier fields.
+            ++p;
+            for (;;)
+            {
+                long long count = strtoll(p, &end, 10);
+                if (end == p || *end != '.' || count <= 0 || count > width) return false;
+                width -= (uint32_t)count;
+                p = end;
+                if (bit >= width)
+                {
+                    bit -= width;
+                    width = (uint32_t)count;
+                    size_t n = strcspn(p, "[{,}");
+                    if (n < 2 || !p[n]) return false;
+                    memcpy(out, p, n);
+                    out += n;
+                    p += n;
+                    break;
+                }
+                size_t depth = 0;
+                for (; *p; ++p)
+                {
+                    if (*p == '{') ++depth;
+                    if (!depth && (*p == ',' || *p == '}')) break;
+                    if (*p == '}') --depth;
+                }
+                if (*p != ',') return false;
+                ++p;
+            }
+            continue;
+        }
+        bool bracket = *p == '[';
+        if (bracket) ++p;
+        else if (p != layout) return false;
+        long long left = strtoll(p, &end, 10);
+        if (end == p || *end != ':' || left < INT32_MIN || left > INT32_MAX) return false;
+        p = end + 1;
+        long long right = strtoll(p, &end, 10);
+        if (end == p || *end != (bracket ? ']' : 0) || right < INT32_MIN || right > INT32_MAX)
+            return false;
+        long long count = (left >= right ? left - right : right - left) + 1;
+        if (count > width || width % count) return false;
+        width /= (uint32_t)count;
+        long long offset = bit / width;
+        out += sprintf(out, "[%lld]", left >= right ? right + offset : right - offset);
+        bit %= width;
+        p = end + bracket;
+    }
+    *out = 0;
+    return width == 1 && p != layout;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Allocates the RTL bit name with room for a collision suffix.]
+
+***********************************************************************/
+static inline char* sn_register_bit_name(const sn_module_t* module, sn_obj_id_t reg,
+                                         const sn_name_id_t* names, uint32_t bit)
+{
+    if (names[reg] == SN_INVALID_ID - 1) return NULL;
+    const char* base = sn_obj_name(module, reg);
+    const char* layout = names[reg] == SN_INVALID_ID ? NULL : sn_name_get(&module->design->names, names[reg]);
+    size_t n = strlen(base);
+    char* text = (char*)malloc(n + (layout ? strlen(layout) : 0) + 64);
+    if (!text) return NULL;
+    memcpy(text, base, n);
+    if (sn_register_bit_suffix(text + n, layout, sn_obj_width(module, reg), bit)) return text;
+    free(text);
+    return NULL;
 }
 
 static inline sn_name_id_t* sn_module_sec_identity_map(const sn_module_t* module)
@@ -5340,6 +5547,11 @@ static inline sn_name_id_t* sn_module_sec_identity_map(const sn_module_t* module
     return sn_module_attribute_name_map(module, SN_ATTRIBUTE_MAP_SEC_IDENTITY, false);
 }
 
+/**Function*************************************************************
+
+  Synopsis    [Writes a module with optional RTL names and proof attributes.]
+
+***********************************************************************/
 static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t* module, const char* emitted_name,
                                                    bool preserve_names)
 {
@@ -5411,6 +5623,18 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
             write_memories[write_id] = memory;
         }
     }
+    // The Verilog definitions of parameter variants must stay distinct.
+    // Expose the common RTL definition for module-by-module correspondence.
+    if (preserve_names)
+        for (size_t i = 0; i < module->attribute_records.size; ++i)
+        {
+            const sn_attribute_record_t* a = &sn_vec_at(sn_attribute_record_t, &module->attribute_records, i);
+            if (a->object != SN_INVALID_ID || strcmp(sn_name_get(&module->design->names, a->name), "sn_source_module"))
+                continue;
+            const char* source = sn_name_get(&module->design->names, a->value);
+            if (strcmp(source, emitted_name)) sn_write_verilog_identity_value(out, "sn_source_module", source);
+            break;
+        }
     if (sn_module_is_blackbox(module))
         fputs("(* blackbox *) ", out);
     fputs("module ", out);
@@ -5454,7 +5678,10 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
                 continue;
             bool output_reg = port_registers && port_registers[object] != SN_INVALID_ID;
             if (output_reg)
-                sn_write_verilog_sec_identity(out, writer, port_registers[object], "sn_sec_identity");
+            {
+                sn_write_verilog_identity(out, writer, sec_ids, port_registers[object], "sn_sec_identity");
+                sn_write_verilog_identity(out, writer, state_names, port_registers[object], "sn_register_range");
+            }
             // Plain ports are implicit wires. Omit the redundant keyword: structural
             // readers such as OpenSTA/OpenROAD reject "input wire" in this position.
             fprintf(out, "  %s %s", matching != SN_INVALID_ID ? "inout" : type == SN_PI ? "input" : "output",
@@ -5478,6 +5705,8 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
         return;
     }
 
+    sn_name_id_t* memory_bases = module->type_objects[SN_MEM_OUT].size ?
+        sn_module_attribute_name_map(module, SN_ATTRIBUTE_MAP_MEMORY_BASE, false) : NULL;
     for (sn_obj_id_t object = 0; object < module->obj_types.size; object++)
     {
         sn_obj_type_t type = sn_obj_type(module, object);
@@ -5492,6 +5721,9 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
         }
         if (type == SN_MEM_OUT)
         {
+            sn_write_verilog_identity(out, writer, sec_ids, object, "sn_sec_memory");
+            sn_write_verilog_identity(out, writer, memory_bases, object, "sn_memory_base");
+            sn_write_verilog_identity(out, writer, state_names, object, "sn_register_range");
             fputs("  reg ", out);
             sn_write_verilog_range(out, module, object);
             sn_write_verilog_generated_name_ctx(out, writer, "mem", object);
@@ -5509,7 +5741,10 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
         const char* reg_name = type == SN_REG_OUT && sn_obj_name_id(module, object) != SN_INVALID_ID
             ? sn_obj_name(module, object) : NULL;
         if (type == SN_REG_OUT)
-            sn_write_verilog_sec_identity(out, writer, object, "sn_sec_identity");
+        {
+            sn_write_verilog_identity(out, writer, sec_ids, object, "sn_sec_identity");
+            sn_write_verilog_identity(out, writer, state_names, object, "sn_register_range");
+        }
         if (writer->name_counts && reg_name && reg_name[0])
         {
             bool printable = true;
@@ -5676,6 +5911,7 @@ static inline void sn_module_write_verilog_as_named(FILE* out, const sn_module_t
     free(used);
     free(port_registers);
     free(direct_inouts);
+    free(memory_bases);
     free(state_phases);
     free(state_names);
     free(sec_ids);

@@ -30,7 +30,7 @@ ABC_NAMESPACE_HEADER_START
 typedef struct sn_ff_map_stats_t
 {
     size_t modules, registers, bits, latches, clock_inversions, inactive_ties;
-    size_t discarded_init_bits, exclusive_bits, async_load_bits;
+    size_t discarded_init_bits, exclusive_bits, async_load_bits, inverted_state_bits;
 } sn_ff_map_stats_t;
 
 typedef struct sn_ff_map_profile_t
@@ -174,29 +174,33 @@ static inline sn_obj_id_t sn_ff_latch_data(sn_module_t* module, sn_obj_id_t data
 
 /**Function*************************************************************
 
-  Synopsis    [Maps registers under explicit initialization and async-control assumptions.]
+  Synopsis    [Maps registers and latches with configurable state polarity.]
+
+  Description [Visit each shared definition once and keep its module ID.
+               The caller owns the working copy and discards it on failure.
+               Discarding initialization can change behavior. Inverted state
+               requires explicit permission and a missing clear or preset.]
 
 ***********************************************************************/
-// Mutates only a disposable replacement design. The command owns the outer
-// transaction and must discard it on any failure. Definitions are visited once
-// and replaced at stable IDs; repeated instances remain shared. Discarding
-// initialization is an explicit physical-evaluation relaxation, not equivalence preserving.
-static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
-                                            bool discard_init, bool assume_exclusive, bool allow_async_load,
-                                            sn_ff_map_stats_t* stats, FILE* diagnostics,
-                                            sn_ff_map_profile_t* profile)
+static inline bool sn_design_map_ff_configured(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                               bool discard_init, bool assume_exclusive, bool allow_async_load,
+                                               bool allow_inverted_state, sn_ff_map_stats_t* stats, FILE* diagnostics,
+                                               sn_ff_map_profile_t* profile)
 {
     sn_library_t* library = design->library;
     sn_seq_info_t* candidates = NULL;
-    // Select once per clock/latch kind and required asynchronous pin count.
+    // Clear and preset force different values of the Liberty state variable.
+    // Use the verified functions, independent of pin spelling and active level.
+    enum { FF_CLEAR = 1, FF_PRESET = 2, FF_BOTH = FF_CLEAR | FF_PRESET };
     // Strict area comparisons retain the first candidate on a library-order tie.
-    uint32_t best[2][3];
-    double areas[2][3];
-    int output_phases[2][3] = {{-1, -1, -1}, {-1, -1, -1}};
+    uint32_t best[2][4];
+    double areas[2][4];
+    int output_phases[2][4];
     uint8_t* reachable = NULL;
     sn_obj_id_t *replacement = NULL, *inverted = NULL, *bit_outputs = NULL;
+    sn_name_id_t* state_names = NULL;
     uint8_t* remove = NULL;
-    sn_vec_t pending;
+    sn_vec_t pending, used_names;
     const char* reason = NULL;
     sn_module_id_t module_id = root;
     sn_obj_id_t reg = SN_INVALID_ID;
@@ -206,6 +210,7 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
     if (profile) profile->stamp = profile->now();
     memset(stats, 0, sizeof(*stats));
     sn_vec_init(&pending);
+    sn_vec_init(&used_names);
     if (!library || !target_cells || !sn_library_compile(library))
     {
         reason = "no checked mapping-target library";
@@ -226,21 +231,22 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
             goto cleanup;
         }
     for (unsigned kind = 0; kind < 2; ++kind)
-        for (unsigned pins = 0; pins < 3; ++pins)
+        for (unsigned need = 0; need <= FF_BOTH; ++need)
         {
-            best[kind][pins] = SN_LIB_NONE;
-            areas[kind][pins] = HUGE_VAL;
+            best[kind][need] = SN_LIB_NONE;
+            areas[kind][need] = HUGE_VAL;
+            output_phases[kind][need] = -1;
         }
     for (uint32_t cell = 0; cell < library->cell_count; ++cell)
     {
         const sn_seq_info_t* info = &candidates[cell];
         if (!target_cells[cell] || !info->state || info->map_reason) continue;
-        unsigned pins = (unsigned)(info->clear != 0) + (unsigned)(info->preset != 0);
+        unsigned controls = (info->clear ? FF_CLEAR : 0) | (info->preset ? FF_PRESET : 0);
         const sn_library_cell_t* entry = &library->cells[cell];
         double area = entry->model->cells[entry->local_id].area;
-        for (unsigned need = 0; need <= pins; ++need)
+        for (unsigned need = 0; need <= FF_BOTH; ++need)
         {
-            if (area >= areas[info->latch][need]) continue;
+            if ((controls & need) != need || area >= areas[info->latch][need]) continue;
             areas[info->latch][need] = area;
             best[info->latch][need] = cell;
         }
@@ -273,13 +279,24 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
         if (profile) start = profile->stamp = profile->now();
         replacement = (sn_obj_id_t*)malloc(object_count * sizeof(*replacement));
         inverted = (sn_obj_id_t*)malloc(object_count * sizeof(*inverted));
-        if (!replacement || !inverted)
+        state_names = sn_module_state_name_map(module);
+        if (!replacement || !inverted || !state_names)
         {
             reason = "allocation failure in register replacement";
             goto cleanup;
         }
-        for (size_t object = 0; object < object_count; ++object)
+        // Reserve surviving names, including escaped identifiers that
+        // already look like register bits. A module stamp avoids clearing
+        // a design-wide table for every definition.
+        sn_vec_resize(sn_module_id_t, &used_names, design->names.names.size);
+        for (sn_obj_id_t object = 0; object < object_count; ++object)
+        {
             replacement[object] = inverted[object] = SN_INVALID_ID;
+            sn_name_id_t id = sn_obj_name_id(module, object);
+            if (id != SN_INVALID_ID && sn_obj_type(module, object) != SN_REG_OUT &&
+                sn_obj_type(module, object) != SN_REG_IN)
+                sn_vec_at(sn_module_id_t, &used_names, id) = module_id + 1;
+        }
         // The REG vector never grows or shrinks in this loop. Removal is one
         // filtered topological copy after every consumer has been redirected.
         for (size_t index = 0; index < register_count; ++index)
@@ -375,7 +392,25 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
                     }
                     ++stats->discarded_init_bits;
                 }
-                unsigned need = dual ? 2 : (unsigned)(async_reset || async_set);
+                // Keep IQ equal to the RTL bit. Inverters can correct either
+                // data or output polarity, but cannot change the value forced
+                // asynchronously inside the cell.
+                unsigned need = dual ? FF_BOTH : (async_reset || async_set) ?
+                    (reset_bit ? FF_PRESET : FF_CLEAR) : 0;
+                bool phase = false;
+                if (best[latch][need] == SN_LIB_NONE && (need == FF_CLEAR || need == FF_PRESET))
+                {
+                    unsigned opposite = need == FF_CLEAR ? FF_PRESET : FF_CLEAR;
+                    if (!allow_inverted_state || best[latch][opposite] == SN_LIB_NONE)
+                    {
+                        reason = need == FF_CLEAR ? "no legal asynchronous clear to preserve state polarity" :
+                                                   "no legal asynchronous preset to preserve state polarity";
+                        goto cleanup;
+                    }
+                    need = opposite;
+                    phase = true;
+                    ++stats->inverted_state_bits;
+                }
                 uint32_t chosen = best[latch][need];
                 if (chosen == SN_LIB_NONE)
                 {
@@ -392,7 +427,6 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
                     output_phases[latch][need] = (int)(output & 1);
                 }
                 bool output_phase = output_phases[latch][need] != 0;
-                bool phase = need == 1 ? reset_bit != (candidate->clear == 0) : output_phase;
                 uint32_t pin_count = library->cells[chosen].input_count;
                 sn_obj_id_t pins[4]; // clock, data, clear, preset; every role is distinct
                 if (pin_count > 4)
@@ -414,12 +448,15 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
                         sn_module_add_const(module, 1, false, &zero, NULL) : sn_ff_bit(module, reset_value, bit);
                     next = sn_module_add_mux(module, active, value, next, NULL);
                 }
+                // Correct a complemented Liberty next_state at D, and a
+                // complemented output at the fanout, independently.
                 if (phase != ((candidate->data & 1) != 0))
                     next = sn_ff_invert(module, next, inverted, object_count);
                 pins[(candidate->data >> 1) - 1] = next;
                 bool invert_clock = ((candidate->clock & 1) != 0) != (!latch && (flags & SN_REG_CLOCK_NEGEDGE));
                 pins[(candidate->clock >> 1) - 1] = invert_clock ? sn_ff_invert(module, clock, inverted, object_count) : clock;
                 stats->clock_inversions += invert_clock;
+                sn_expr_lit_t active_port = 0;
                 if (async_load)
                 {
                     sn_obj_id_t active = flags & SN_REG_RESET_NEGEDGE ? sn_ff_invert(module, reset, inverted, object_count) : reset;
@@ -428,17 +465,15 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
                     sn_obj_id_t to_zero_inputs[2] = {active, sn_ff_invert(module, value, inverted, object_count)};
                     sn_obj_id_t to_one = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, to_one_inputs, NULL);
                     sn_obj_id_t to_zero = sn_module_add_operator(module, SN_BIT_AND, 1, false, 2, to_zero_inputs, NULL);
-                    sn_obj_id_t clear_active = phase ? to_one : to_zero;
-                    sn_obj_id_t preset_active = phase ? to_zero : to_one;
                     pins[(candidate->clear >> 1) - 1] = (candidate->clear & 1) ?
-                        sn_ff_invert(module, clear_active, inverted, object_count) : clear_active;
+                        sn_ff_invert(module, to_zero, inverted, object_count) : to_zero;
                     pins[(candidate->preset >> 1) - 1] = (candidate->preset & 1) ?
-                        sn_ff_invert(module, preset_active, inverted, object_count) : preset_active;
+                        sn_ff_invert(module, to_one, inverted, object_count) : to_one;
                 }
                 else if (dual)
                 {
-                    sn_expr_lit_t reset_pin = phase ? candidate->preset : candidate->clear;
-                    sn_expr_lit_t set_pin = phase ? candidate->clear : candidate->preset;
+                    sn_expr_lit_t reset_pin = candidate->clear;
+                    sn_expr_lit_t set_pin = candidate->preset;
                     pins[(reset_pin >> 1) - 1] = !!(flags & SN_REG_RESET_NEGEDGE) != (reset_pin & 1) ?
                         sn_ff_invert(module, reset, inverted, object_count) : reset;
                     pins[(set_pin >> 1) - 1] = !!(flags & SN_REG_SET_NEGEDGE) != (set_pin & 1) ?
@@ -461,12 +496,10 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
                         control = force_one;
                         active_low = false;
                     }
-                    sn_expr_lit_t port = candidate->clear ? candidate->clear : candidate->preset;
-                    pins[(port >> 1) - 1] = active_low != ((port & 1) != 0) ?
+                    active_port = need == FF_PRESET ? candidate->preset : candidate->clear;
+                    pins[(active_port >> 1) - 1] = active_low != ((active_port & 1) != 0) ?
                         sn_ff_invert(module, control, inverted, object_count) : control;
                 }
-                sn_expr_lit_t active_port = async_reset || async_set ?
-                    (candidate->clear ? candidate->clear : candidate->preset) : 0;
                 sn_expr_lit_t async_ports[] = {candidate->clear, candidate->preset};
                 for (unsigned port = 0; port < 2 && !dual; ++port)
                     if (async_ports[port] && async_ports[port] != active_port)
@@ -475,22 +508,56 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
                         pins[(async_ports[port] >> 1) - 1] = sn_module_add_const(module, 1, false, &inactive, NULL);
                         ++stats->inactive_ties;
                     }
-                char name[80];
-                snprintf(name, sizeof(name), "sn_ff_%u_%u", reg, bit);
-                sn_obj_id_t gate = sn_module_add_library_gate(module, chosen, pins, name, NULL);
+                // Give the physical cell the logical bit's name as well.
+                // External readers need not understand SN proof attributes.
+                char fallback[80];
+                char* state_name = NULL;
+                if (sn_obj_name_id(module, reg) != SN_INVALID_ID && sn_obj_name(module, reg)[0])
+                {
+                    state_name = sn_register_bit_name(module, reg, state_names, bit);
+                    if (!state_name)
+                    {
+                        reason = "cannot construct the source bit name (check sn_register_range)";
+                        goto cleanup;
+                    }
+                }
+                else
+                    snprintf(fallback, sizeof(fallback), "sn_ff_%u_%u", reg, bit);
+                char* physical = state_name ? state_name : fallback;
+                size_t length = strlen(physical);
+                // Scalar output registers share a name with a port. Verilog
+                // requires a distinct instance identifier in that scope.
+                sn_name_id_t reg_name = sn_obj_name_id(module, reg);
+                bool port_alias = state_name && width == 1 &&
+                    sn_vec_at(sn_module_id_t, &used_names, reg_name) == module_id + 1 &&
+                    !strcmp(state_name, sn_obj_name(module, reg)) &&
+                    sn_module_find_named_type_object(module, SN_PO, reg_name) != SN_INVALID_ID;
+                if (port_alias) strcpy(physical + length, "_reg");
+                unsigned suffix = 0;
+                sn_name_id_t id;
+                // Even if a later scalar has not been mapped yet, it owns
+                // its exact RTL name ahead of any synthesized alias.
+                while ((id = sn_name_find(&design->names, physical)) < used_names.size &&
+                       (sn_vec_at(sn_module_id_t, &used_names, id) == module_id + 1 ||
+                        ((port_alias || suffix) &&
+                         sn_module_find_named_type_object(module, SN_REG_OUT, id) != SN_INVALID_ID)))
+                    snprintf(physical + length, 32, "__sn%u", ++suffix);
+                sn_obj_id_t gate = sn_module_add_library_gate(module, chosen, pins, physical, NULL);
+                id = sn_obj_name_id(module, gate);
+                // A scalar cell now has the register name. Its feedback
+                // wire must not compete for the same Verilog identifier.
+                if (port_alias || id == sn_obj_name_id(module, feedback.out))
+                    sn_vec_at(sn_name_id_t, &module->name_ids, feedback.out) = SN_INVALID_ID;
+                if (id >= used_names.size)
+                    sn_vec_resize(sn_module_id_t, &used_names, (size_t)id + 1);
+                sn_vec_at(sn_module_id_t, &used_names, id) = module_id + 1;
+                physical[length] = 0;
                 // Proof correspondence only: logical source Q = cell IQ XOR
                 // phase. This survives SN round trips and combinational @put;
                 // it does not claim any physical initialization requirement.
                 sn_module_add_attribute_record(module, gate, "sn_state_phase", phase ? "1" : "0");
-                if (sn_obj_name_id(module, reg) != SN_INVALID_ID)
+                if (state_name)
                 {
-                    // Preserve the logical source bit separately from the
-                    // generated physical cell instance name. Copy pool text
-                    // before adding an attribute can grow the name manager.
-                    const char* source_name = sn_obj_name(module, reg);
-                    char* state_name = (char*)malloc(strlen(source_name) + 32);
-                    if (!state_name) { reason = "allocation failure naming mapped state"; goto cleanup; }
-                    sprintf(state_name, "%s[%u]", source_name, bit);
                     sn_module_add_attribute_record(module, gate, "sn_state_name", state_name);
                     free(state_name);
                 }
@@ -537,6 +604,7 @@ static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t 
         if (profile) profile->compact += sn_ff_map_elapsed(profile);
         sn_design_replace_appended_module(design, module_id, name, rebuilt);
         free(remove); remove = NULL;
+        free(state_names); state_names = NULL;
         free(replacement); replacement = NULL;
         free(inverted); inverted = NULL;
         if (profile)
@@ -560,11 +628,27 @@ cleanup:
     free(candidates);
     free(reachable);
     free(replacement);
+    free(state_names);
     free(inverted);
     free(bit_outputs);
     free(remove);
     sn_vec_destroy(&pending);
+    sn_vec_destroy(&used_names);
     return !reason;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Maps with RTL state polarity and optional phase timing.]
+
+***********************************************************************/
+static inline bool sn_design_map_ff_profile(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
+                                            bool discard_init, bool assume_exclusive, bool allow_async_load,
+                                            sn_ff_map_stats_t* stats, FILE* diagnostics,
+                                            sn_ff_map_profile_t* profile)
+{
+    return sn_design_map_ff_configured(design, root, target_cells, discard_init, assume_exclusive,
+                                       allow_async_load, false, stats, diagnostics, profile);
 }
 
 static inline bool sn_design_map_ff_internal(sn_design_t* design, sn_module_id_t root, const uint8_t* target_cells,
