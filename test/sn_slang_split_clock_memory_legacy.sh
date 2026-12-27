@@ -52,4 +52,20 @@ sed 's/mem\[2\]/mem[d]/' dut.sv > dynamic.sv
 check exact.sv 'reg = +2/' 0 -c -x
 check dynamic.sv 'mem = +1/' 0 -c -x
 
+cat > loop.sv <<'SV'
+module top(input logic clka, clkb, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] mem [0:3];
+  always_ff @(posedge clka) mem[1] <= d;
+  always_ff @(posedge clkb) mem[2] <= ~d;
+  always_comb begin
+    q = 0;
+    for (int i = 1; i <= 2; i++) q ^= mem[i];
+  end
+endmodule
+SV
+check loop.sv 'reg = +2/' 0
+sed 's/i <= 2/i <= 3/' loop.sv > hole.sv
+check hole.sv 'mem = +1/' 0
+check hole.sv 'reg = +2/' 1 -c -x
+
 echo "PASS"
