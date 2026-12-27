@@ -987,6 +987,12 @@ struct ModuleImporter
     std::unordered_set<SelectedValue, SelectedValueHash> initial_words;
     std::unordered_set<const ValueSymbol*> split_symbols;
     std::unordered_set<SelectedValue, SelectedValueHash> split_words;
+    std::unordered_set<SelectedValue, SelectedValueHash> dynamic_field_words;
+    std::unordered_set<SelectedValue, SelectedValueHash> dynamic_whole_words;
+    std::unordered_set<SelectedValue, SelectedValueHash> keep_whole_words;
+    // Only active while separating fixed writes from possible dynamic writes to a shared word.
+    using FieldMasks = std::unordered_map<SelectedValue, std::vector<uint32_t>, SelectedValueHash>;
+    FieldMasks* field_masks = nullptr;
     std::unordered_set<SelectedValue, SelectedValueHash> undriven_selected_values;
     std::unordered_map<SelectedValue, const Expression*, SelectedValueHash> selected_assignments;
     std::unordered_map<SelectedValue, std::vector<const Expression*>, SelectedValueHash>
@@ -7422,6 +7428,19 @@ struct ModuleImporter
         return false;
     }
 
+    // The selector can be nested under several member accesses of one struct element.
+    static std::optional<SelectedValue> fixed_struct_word(const sn_lvalue_t& base)
+    {
+        const sn_lvalue_t* at = &base;
+        while (const auto* member = std::get_if<sn_lvalue_t::member_t>(&at->descriptor))
+            at = member->inner.get();
+        const auto* element = std::get_if<sn_lvalue_t::array_element_t>(&at->descriptor);
+        const Type* type = element ? element->symbol->getType().getArrayElementType() : nullptr;
+        if (type && type->isStruct() && element->constant_index)
+            return SelectedValue{element->symbol, *element->constant_index};
+        return std::nullopt;
+    }
+
     bool collect_dynamic_lvalue_roots(const sn_lvalue_t& lvalue, std::vector<const ValueSymbol*>& targets,
                                       std::vector<SelectedValue>& selected_targets,
                                       std::unordered_set<const ValueSymbol*>& seen,
@@ -7445,8 +7464,16 @@ struct ModuleImporter
                     return true;
                 // An index within a subword cannot select a sibling subword.
                 // Use the same spans as a constant assignment for each possible index.
-                if ((first && first->isStruct() && !first->hasFixedRange()) || (second && width(*second) > 1) ||
-                    (!offset && !span && !element->constant_index))
+                SelectedValue word{element->symbol, index};
+                if (field_masks && keep_whole_words.contains(word))
+                    return !element->constant_index ||
+                           (offset <= UINT32_MAX &&
+                            mark_assignment_mask(*field_masks, word, lvalue.width, uint32_t(offset), span));
+                bool field_bit = first && first->isStruct() && element->constant_index && span == 1 &&
+                                 !keep_whole_words.contains(word);
+                if (field_bit)
+                    dynamic_field_words.insert(word);
+                if (field_bit || (second && width(*second) > 1) || (!offset && !span && !element->constant_index))
                 {
                     sn_lvalue_t item{sn_lvalue_t::array_element_t{element->symbol, element->selector, index},
                                      lvalue.width, true};
@@ -7454,6 +7481,8 @@ struct ModuleImporter
                            collect_analyzed_procedural_lvalue(item, targets, selected_targets, seen, selected_seen,
                                                               uint32_t(offset), span);
                 }
+                if (first && first->isStruct())
+                    dynamic_whole_words.insert(word);
                 return collect_dynamic_lvalue_roots(
                     sn_lvalue_t{sn_lvalue_t::variable_t{element->symbol}, width(type), true}, targets,
                     selected_targets, seen, selected_seen,
@@ -7480,8 +7509,16 @@ struct ModuleImporter
             uint32_t stride = input_element ? width(*input_element) : 1;
             if (!stride)
                 return false;
+            // A narrow unsigned index cannot drive the upper bits of a field. Leave those
+            // bits available to other processes, just as for a constant part select.
+            uint32_t index_bits = 0;
+            if (select->element && !span && lvalue.width == 1 && select->selector &&
+                !select->selector->type->isSigned() && fixed_struct_word(*select->inner))
+                index_bits = select->selector->type->getBitWidth();
             for (int64_t index = range.lower(); index <= range.upper(); index++)
             {
+                if (index_bits && !index_is_representable(index, index_bits, false))
+                    continue;
                 ConstantRange selected{int32_t(index), int32_t(index)};
                 if (!select->element)
                 {
@@ -8575,6 +8612,16 @@ struct ModuleImporter
             mark_part(entry.first);
         for (const auto& entry : selected_assignments)
             mark_part(entry.first);
+        // Packed struct fields use a second index rather than a split lane.
+        // A whole-word driver must not hide those assignments either.
+        for (const SelectedValue& word : dynamic_field_words)
+            if (split_elements.contains(word) && has_direct_selected_driver(word) &&
+                !undriven_selected_values.contains(word))
+            {
+                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%s'\n",
+                             selected_name(word).c_str());
+                return false;
+            }
         for (PendingState& state : pending)
             std::erase_if(state.held_parts, [&](const SelectedValue& part) {
                 if (!part.symbol->getType().isIntegral())
@@ -8749,6 +8796,28 @@ struct ModuleImporter
     ***********************************************************************/
     bool prepare_combinational_blocks()
     {
+        struct Pending
+        {
+            const ProceduralBlockSymbol* procedural;
+            std::vector<const ValueSymbol*> targets;
+            std::vector<SelectedValue> selected;
+            bool recollect = false;
+        };
+        std::vector<Pending> pending;
+        auto collect = [&](Pending& block) {
+            std::unordered_set<const ValueSymbol*> seen;
+            std::unordered_set<SelectedValue, SelectedValueHash> selected_seen;
+            if (!collect_sequential_targets(block.procedural->getBody(), block.targets, block.selected, seen,
+                                            selected_seen, false))
+                return false;
+            std::erase_if(block.selected, [&](const SelectedValue& target) {
+                if (seen.contains(target.symbol))
+                    return true;
+                return (target.has_bit() && selected_seen.contains({target.symbol, target.index})) ||
+                       (target.has_lane() && selected_seen.contains(target.word()));
+            });
+            return true;
+        };
         for (const ProceduralBlockSymbol* procedural : procedural_blocks)
         {
             if (is_sequential_block(*procedural))
@@ -8763,19 +8832,104 @@ struct ModuleImporter
                 std::fprintf(stderr, "sn-slang: only combinational always blocks are currently supported\n");
                 return false;
             }
-            std::vector<const ValueSymbol*> targets;
-            std::vector<SelectedValue> selected_targets;
-            std::unordered_set<const ValueSymbol*> seen;
-            std::unordered_set<SelectedValue, SelectedValueHash> selected_seen;
-            if (!collect_sequential_targets(procedural->getBody(), targets, selected_targets, seen, selected_seen,
-                                            false))
+            pending.push_back({procedural, {}, {}});
+            if (!collect(pending.back()))
                 return false;
-            std::erase_if(selected_targets, [&](const SelectedValue& target) {
-                if (seen.contains(target.symbol))
-                    return true;
-                return (target.has_bit() && selected_seen.contains({target.symbol, target.index})) ||
-                       (target.has_lane() && selected_seen.contains(target.word()));
-            });
+        }
+        // A selector's type bounds its possible values, but not every value need
+        // occur. Check shared words before allocating either bit or word drivers.
+        if (!dynamic_field_words.empty())
+        {
+            std::unordered_set<SelectedValue, SelectedValueHash> parts;
+            for (const Pending& block : pending)
+                for (const SelectedValue& target : block.selected)
+                {
+                    SelectedValue word{target.symbol, target.index};
+                    if ((target.has_bit() || target.has_lane()) && dynamic_field_words.contains(word) &&
+                        (dynamic_whole_words.contains(word) || !parts.insert(target).second))
+                        keep_whole_words.insert(word);
+                }
+        }
+        if (!keep_whole_words.empty())
+        {
+            // Collect the fixed positions even in a block whose part select
+            // normally subsumes them into a single whole-word placeholder.
+            using Owner = const ProceduralBlockSymbol*;
+            std::unordered_map<SelectedValue, Owner, SelectedValueHash> fixed;
+            std::unordered_set<SelectedValue, SelectedValueHash> possible;
+            std::vector<std::pair<Owner, FieldMasks>> variable;
+            auto conflict = [&](const SelectedValue& bit) {
+                std::fprintf(stderr, "sn-slang: multiple drivers for '%s'\n", selected_name(bit).c_str());
+                return false;
+            };
+            for (Pending& block : pending)
+            {
+                if (std::none_of(block.selected.begin(), block.selected.end(), [&](const SelectedValue& target) {
+                        return keep_whole_words.contains({target.symbol, target.index});
+                    }))
+                    continue;
+                block.recollect = true;
+                Pending probe{block.procedural, {}, {}};
+                field_masks = &variable.emplace_back(block.procedural, FieldMasks{}).second;
+                bool ok = collect(probe);
+                field_masks = nullptr;
+                if (!ok)
+                    return false;
+                for (const SelectedValue& target : probe.selected)
+                {
+                    SelectedValue word{target.symbol, target.index};
+                    if (!keep_whole_words.contains(word))
+                        continue;
+                    // Packed fields use a bit index, unpacked fields a lane.
+                    uint32_t bit = target.has_lane() ? target.lane : target.has_bit() ? uint32_t(target.bit) : 0;
+                    uint32_t end = bit + selected_width(target);
+                    for (; bit < end; bit++)
+                        if (!fixed.emplace(word.at_lane(bit), block.procedural).second)
+                            return conflict(word.at_lane(bit));
+                }
+            }
+            // Reject a dynamic write if every reachable bit has another fixed
+            // driver. Otherwise retain the original whole-word handling and warn
+            // once if the writes might alias.
+            std::unordered_set<SelectedValue, SelectedValueHash> uncertain;
+            for (const auto& [owner, masks] : variable)
+                for (const auto& [word, mask] : masks)
+                {
+                    bool available = false, overlap = false;
+                    for (uint32_t i = 0; i < mask.size(); i++)
+                        for (uint32_t bits = mask[i]; bits; bits &= bits - 1)
+                        {
+                            SelectedValue bit = word.at_lane(32 * i + std::countr_zero(bits));
+                            auto it = fixed.find(bit);
+                            if (it != fixed.end() && it->second != owner)
+                                overlap = true;
+                            else
+                                available = true;
+                            if (!possible.insert(bit).second)
+                                overlap = true;
+                        }
+                    if (!available && overlap)
+                        return conflict(word);
+                    if (overlap)
+                        uncertain.insert(word);
+                }
+            for (const SelectedValue& word : uncertain)
+                std::fprintf(stderr, "sn-slang: warning: a variable index into '%s' may reach bits driven by "
+                                     "another process; retaining whole-word handling\n", selected_name(word).c_str());
+            for (const SelectedValue& word : keep_whole_words)
+                dynamic_field_words.erase(word);
+        }
+        for (Pending& block : pending)
+        {
+            auto& targets = block.targets;
+            auto& selected_targets = block.selected;
+            if (block.recollect)
+            {
+                targets.clear();
+                selected_targets.clear();
+                if (!collect(block))
+                    return false;
+            }
             // always_comb describes sensitivity and intent; it does not assign
             // omitted branches or unselected bits. Preserve their hold behavior
             // just as for always @* / always_latch, never substitute zero.
@@ -8803,7 +8957,15 @@ struct ModuleImporter
                 if (combinational_placeholders.contains(target.symbol))
                     continue;
                 if (combinational_selected_placeholders.contains(target))
-                    continue;
+                {
+                    // A selected struct bit is already the smallest unit of
+                    // ownership. Two processes cannot drive disjoint parts of it.
+                    if ((!target.has_bit() && !target.has_lane()) ||
+                        !dynamic_field_words.contains({target.symbol, target.index}))
+                        continue;
+                    std::fprintf(stderr, "sn-slang: multiple drivers for '%s'\n", selected_name(target).c_str());
+                    return false;
+                }
                 if (undriven_selected_values.erase(target))
                     selected_values.erase(target);
                 if (selected_values.contains(target) || selected_assignments.contains(target))
@@ -9134,18 +9296,22 @@ struct ModuleImporter
                 uint32_t stride = input_element ? width(*input_element) : 1;
                 if (!stride || !current.width || current.width % stride)
                     return false;
-                // Only the new, separately bound array-word case needs partial
-                // targets. Preserve the established selection rule for other lvalues.
+                // A shared word still needs the in-range portion of a part select.
+                // Clip to the field before translating its offset into the struct.
+                bool clip = element_range;
+                if (&current == &lvalue && !select->element && !keep_whole_words.empty())
+                    if (auto word = fixed_struct_word(*select->inner); word && keep_whole_words.contains(*word))
+                        clip = true;
                 int64_t extra = current.width / stride - 1;
                 bool up = select->selection_kind == RangeSelectionKind::IndexedUp;
-                int64_t first = std::max<int64_t>(INT32_MIN, int64_t(range.lower()) - (element_range && up ? extra : 0));
-                int64_t last = std::min<int64_t>(INT32_MAX, int64_t(range.upper()) + (element_range && !up ? extra : 0));
+                int64_t first = std::max<int64_t>(INT32_MIN, int64_t(range.lower()) - (clip && up ? extra : 0));
+                int64_t last = std::min<int64_t>(INT32_MAX, int64_t(range.upper()) + (clip && !up ? extra : 0));
                 auto add = [&](int32_t index, auto next) {
                     int64_t ordinal = range.isDescending() ? int64_t(index) - range.right
                                                            : int64_t(range.right) - index;
                     if (up != range.isDescending())
                         ordinal -= extra;
-                    if (!element_range && (ordinal < 0 || ordinal + extra >= range.width()))
+                    if (!clip && (ordinal < 0 || ordinal + extra >= range.width()))
                         return true;
                     int64_t start = ordinal * stride + int64_t(offset);
                     int64_t stop = start + sn_obj_width(module, rhs);
@@ -9218,7 +9384,7 @@ struct ModuleImporter
                     bool element_wise = last < uint32_t(range.width());
                     for (uint32_t ordinal = first; element_wise && ordinal <= last; ordinal++)
                         element_wise = has_selected_target(environment, element_at(ordinal)) ||
-                                       split_words.contains(element_at(ordinal)) ||
+                                       (value_width == 1 && dynamic_field_words.contains(element_at(ordinal))) ||
                                        (child && width(*child) > 1);
                     if (element_wise)
                     {
