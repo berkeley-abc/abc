@@ -979,6 +979,17 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> partial_value_drivers;
     std::unordered_map<SelectedValue, std::vector<PartialDriver>, SelectedValueHash> partial_selected_drivers;
     std::unordered_set<const AssignmentExpression*> lowering_structured;
+    // Reads of a field whose drivers are bound after the structured assignment that is being lowered. The buffer is
+    // connected to the field's own drivers by close_field_forwards(), so no loop is needed.
+    struct FieldForward
+    {
+        const ValueSymbol* root;
+        uint32_t offset;
+        uint32_t bits;
+        bool is_signed;
+        sn_obj_id_t placeholder;
+    };
+    std::vector<FieldForward> field_forwards;
     std::unordered_set<const AssignmentExpression*> lowered_structured;
     std::vector<std::pair<const ValueSymbol*, const Expression*>> variable_initializers;
     std::unordered_set<const ValueSymbol*> collected_declaration_initializers;
@@ -2687,6 +2698,67 @@ struct ModuleImporter
                root == &symbol && start == offset;
     }
 
+    // True when an assignment of the symbol is being lowered and none of those assignments drives a bit of the range.
+    bool only_disjoint_structured_in_flight(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
+    {
+        auto drivers = structured_drivers.find(&symbol);
+        if (drivers == structured_drivers.end())
+            return false;
+        bool in_flight = false;
+        for (const AssignmentExpression* assignment : drivers->second)
+        {
+            if (!lowering_structured.contains(assignment))
+                continue;
+            std::string error;
+            auto lvalue = analyze_lvalue(assignment->left(), error);
+            const ValueSymbol* root = nullptr;
+            uint32_t driver_offset = 0;
+            if (!lvalue || !static_lvalue_span(*lvalue, root, driver_offset) || root != &symbol)
+                return false;
+            if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
+                uint64_t(driver_offset) < uint64_t(offset) + bits)
+                return false;
+            in_flight = true;
+        }
+        return in_flight;
+    }
+
+    sn_obj_id_t forward_field_read(const ValueSymbol& root, uint32_t offset, uint32_t bits, bool is_signed)
+    {
+        for (const FieldForward& forward : field_forwards)
+            if (forward.root == &root && forward.offset == offset && forward.bits == bits)
+                return forward.placeholder;
+        std::string name = local_name(root) + "[" + std::to_string(offset) + "+:" + std::to_string(bits) + "]";
+        sn_obj_id_t placeholder = sn_module_add_named_obj(module, SN_BUF, bits, is_signed, 1, name.c_str());
+        field_forwards.push_back({&root, offset, bits, is_signed, placeholder});
+        return placeholder;
+    }
+
+    bool close_field_forwards()
+    {
+        for (size_t i = 0; i < field_forwards.size(); ++i)
+        {
+            FieldForward forward = field_forwards[i];
+            if (sn_obj_fanin(module, forward.placeholder, 0) != SN_INVALID_ID)
+                continue;
+            std::vector<PartialDriver> drivers;
+            if (auto it = partial_value_drivers.find(forward.root); it != partial_value_drivers.end())
+                drivers = it->second;
+            const Type& type = forward.root->getType();
+            sn_obj_id_t value = SN_INVALID_ID;
+            if (!type.hasFixedRange() || append_selected_drivers(*forward.root, type, width(type), drivers))
+                value = slice_partial_drivers(drivers, forward.offset, forward.bits, forward.is_signed);
+            if (value == SN_INVALID_ID)
+            {
+                std::fprintf(stderr, "sn-slang: cannot resolve the read of a field of '%.*s' that is driven later\n",
+                             int(forward.root->name.size()), forward.root->name.data());
+                return false;
+            }
+            sn_obj_connect(module, forward.placeholder, 0, value);
+        }
+        return true;
+    }
+
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
     {
         auto drivers = structured_drivers.find(&symbol);
@@ -3276,6 +3348,30 @@ struct ModuleImporter
         return cacheable;
     }
 
+    sn_obj_id_t slice_partial_drivers(const std::vector<PartialDriver>& drivers, uint32_t driver_offset,
+                                      uint32_t bits, bool is_signed)
+    {
+        std::vector<PartialDriver> pieces;
+        uint32_t covered = 0;
+        for (const auto& driver : drivers)
+        {
+            uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
+            uint64_t end = std::min(uint64_t(driver_offset) + bits, uint64_t(driver.offset) + driver.width);
+            if (first < end)
+            {
+                uint32_t part = uint32_t(end - first);
+                uint32_t start = uint32_t(first - driver.offset);
+                sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
+                    : sn_module_add_slice(module, driver.value, int32_t(start + part - 1), int32_t(start), nullptr);
+                pieces.push_back({uint32_t(first - driver_offset), part, value});
+                covered += part;
+            }
+        }
+        if (bits && covered == bits)
+            return materialize_partial_drivers(bits, is_signed, pieces);
+        return SN_INVALID_ID;
+    }
+
     // Reads bits [offset, offset + bits) of a symbol from the partial drivers that already cover
     // them; returns SN_INVALID_ID when the range is not completely covered.
     sn_obj_id_t lower_partial_driven_range(const ValueSymbol* root, uint32_t offset, uint32_t bits,
@@ -3304,30 +3400,7 @@ struct ModuleImporter
                 }
             }
         }
-        if (drivers)
-        {
-            std::vector<PartialDriver> pieces;
-            uint32_t covered = 0;
-            for (const auto& driver : *drivers)
-            {
-                uint64_t first = std::max(uint64_t(driver_offset), uint64_t(driver.offset));
-                uint64_t end = std::min(uint64_t(driver_offset) + bits,
-                                        uint64_t(driver.offset) + driver.width);
-                if (first < end)
-                {
-                    uint32_t part = uint32_t(end - first);
-                    uint32_t start = uint32_t(first - driver.offset);
-                    sn_obj_id_t value = start == 0 && part == driver.width ? driver.value
-                        : sn_module_add_slice(module, driver.value, int32_t(start + part - 1),
-                                              int32_t(start), nullptr);
-                    pieces.push_back({uint32_t(first - driver_offset), part, value});
-                    covered += part;
-                }
-            }
-            if (bits && covered == bits)
-                return materialize_partial_drivers(bits, is_signed, pieces);
-        }
-        return SN_INVALID_ID;
+        return drivers ? slice_partial_drivers(*drivers, driver_offset, bits, is_signed) : SN_INVALID_ID;
     }
 
     sn_obj_id_t lower_expression(const Expression& expression)
@@ -4595,6 +4668,9 @@ struct ModuleImporter
                 if (partial != SN_INVALID_ID)
                     return partial;
             }
+            if (lvalue && root && bits && !active_procedural_values &&
+                only_disjoint_structured_in_flight(*root, root_offset, bits))
+                return forward_field_read(*root, root_offset, bits, member->type->isSigned());
             sn_obj_id_t value = lower_expression(member->value());
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
                 offset + bits > sn_obj_width(module, value) || offset + bits > uint64_t(INT32_MAX) + 1)
@@ -12641,7 +12717,7 @@ struct ModuleImporter
                 return false;
             sn_obj_connect(module, input, 0, word);
         }
-        return true;
+        return close_field_forwards();
     }
 
     // Scalar cells store pins in Liberty order. RTL stubs can declare them
