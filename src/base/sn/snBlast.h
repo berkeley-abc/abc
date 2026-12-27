@@ -116,7 +116,7 @@ typedef struct sn_blast_options_t
     void* lower_context;
     // @blast2 only. Permit a compact but potentially deeper GF(256) ROM implementation.
     bool field_rom;
-    bool opaque_multistate_gates; // Explicit @blast -f, @blast2 -f or conditional @cec -b.
+    bool opaque_multistate_gates; // Explicit @blast -f, @blast2 -f, @map_cell -f or conditional @cec -b.
     bool simple_aig; // @blast -n preserves individual ANDs, including constant fanins.
     // Optional enter/leave hook for uncached evaluations. Returns the caller's type.
     sn_obj_type_t (*profile)(sn_blast_ctx_t*, sn_obj_type_t, bool);
