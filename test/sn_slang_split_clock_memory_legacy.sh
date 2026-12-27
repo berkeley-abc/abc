@@ -64,8 +64,33 @@ module top(input logic clka, clkb, input logic [3:0] d, output logic [3:0] q);
 endmodule
 SV
 check loop.sv 'reg = +2/' 0
+sed 's/for (int i = .*/q = mem[1] ^ mem[2];/' loop.sv > fixed.sv
+"$SN" -V -M top -o fixed.sn fixed.sv > fixed.log 2>&1 || { cat fixed.log; fail "fixed reference"; }
+"$ABC" -c '@cec dut.sn fixed.sn' > proof.log 2>&1 || { cat proof.log; fail "loop proof"; }
+grep -q 'Networks are equivalent' proof.log || { cat proof.log; fail "loop differs from fixed reads"; }
+sed 's/mem\[i\]/mem[i + d[0]]/' loop.sv > offset.sv
+check offset.sv 'mem = +1/' 0 -c -x
 sed 's/i <= 2/i <= 3/' loop.sv > hole.sv
 check hole.sv 'mem = +1/' 0
 check hole.sv 'reg = +2/' 1 -c -x
+
+# A declaration initializer changes the induction variable; the second read reaches unwritten mem[3].
+cat > init.sv <<'SV'
+module top(input logic clka, clkb, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] mem [0:3];
+  always_ff @(posedge clka) mem[0] <= d;
+  always_ff @(posedge clka) mem[1] <= d + 4'd1;
+  always_ff @(posedge clkb) mem[2] <= ~d;
+  always_comb begin
+    q = 0;
+    for (int i = 0; i < 3; i++) begin
+      automatic int k = (i = i + 1);
+      q ^= mem[i];
+    end
+  end
+endmodule
+SV
+check init.sv 'mem = +1/' 0
+check init.sv 'mem = +1/' 0 -c -x
 
 echo "PASS"

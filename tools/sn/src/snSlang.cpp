@@ -6102,9 +6102,11 @@ struct ModuleImporter
             auto* var = loop.loopVars[0];
             auto* step = loop.steps[0]->unwrapImplicitConversions().as_if<UnaryExpression>();
             if (!step || (step->op != UnaryOperator::Postincrement && step->op != UnaryOperator::Preincrement) ||
-                referenced_value(step->operand()) != var || !var->getInitializer())
+                referenced_value(step->operand()) != var || !var->getInitializer() || !var->getType().isIntegral())
                 return visitDefault(loop);
             AssignedSymbols written;
+            written.visit_initializers = true;
+            loop.stopExpr->visit(written);
             loop.body.visit(written);
             if (written.has_call || written.unresolved_target || written.assigned.contains(var))
                 return visitDefault(loop);
@@ -6120,8 +6122,11 @@ struct ModuleImporter
                     break;
                 if (!stop.isTrue())
                 {
+                    // The final condition is evaluated once more than the body.
+                    // Its reads cannot use the body's set of indices.
+                    loop.visitExprs(*this);
                     loop_indices.emplace(var, std::move(indices));
-                    visitDefault(loop);
+                    loop.body.visit(*this);
                     loop_indices.erase(var);
                     return;
                 }
@@ -6256,6 +6261,8 @@ struct ModuleImporter
         std::unordered_set<const ValueSymbol*> assigned;
         bool has_call = false;
         bool unresolved_target = false;
+        // Also look into initializers of block-local and nested loop variables (off for the unroller check).
+        bool visit_initializers = false;
         // The values named by targets this visitor cannot resolve. Any of them may be written.
         std::unordered_set<const ValueSymbol*> unresolved;
 
@@ -6303,6 +6310,21 @@ struct ModuleImporter
         {
             has_call = true;
             visitDefault(expression);
+        }
+
+        void handle(const VariableDeclStatement& statement)
+        {
+            if (const Expression* init = visit_initializers ? statement.symbol.getInitializer() : nullptr)
+                init->visit(*this);
+        }
+
+        void handle(const ForLoopStatement& loop)
+        {
+            if (visit_initializers)
+                for (const auto* variable : loop.loopVars)
+                    if (const Expression* init = variable->getInitializer())
+                        init->visit(*this);
+            visitDefault(loop);
         }
 
         void handle(const UnaryExpression& expression)
