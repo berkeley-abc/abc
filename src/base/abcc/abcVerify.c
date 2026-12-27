@@ -2386,8 +2386,10 @@ int Abc_CommandInduction( Abc_Frame_t * pAbc, int argc, char ** argv )
     pAbc->Status = Abc_NtkDarInduction( pNtk, nTimeOut, nFramesMax, nConfMax, fUnique, fUniqueAll, fGetCex, fVerbose, fVeryVerbose );
     if ( fGetCex )
     {
+        int fHasCex = (pNtk->pSeqModel != NULL);
         Abc_FrameReplaceCex( pAbc, &pNtk->pSeqModel );
-        Abc_Print( 1,"The current CEX in ABC is set to be the CEX to induction.\n" );
+        if ( fHasCex )
+            Abc_Print( 1,"The current CEX in ABC is set to be the CEX to induction.\n" );
     }
     return 0;
 usage:
