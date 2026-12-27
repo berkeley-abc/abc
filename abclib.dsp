@@ -1366,6 +1366,10 @@ SOURCE=.\src\base\sn\snAigClass.h
 # End Source File
 # Begin Source File
 
+SOURCE=.\src\base\sn\snStructure.h
+# End Source File
+# Begin Source File
+
 SOURCE=.\src\base\sn\snShift.h
 # End Source File
 # Begin Source File

@@ -108,6 +108,8 @@ void Cec_ManSatStop( Cec_ManSat_t * p )
         sat_solver_delete( p->pSat );
     Vec_IntFree( p->vCex );
     Vec_IntFree( p->vVisits );
+    Vec_IntErase( &p->vSuperStack );
+    ABC_FREE( p->pSuperMarks );
     Vec_PtrFree( p->vUsedNodes );
     Vec_PtrFree( p->vFanins );
     ABC_FREE( p->pSatVars );

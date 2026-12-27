@@ -25,6 +25,7 @@
 #include "snBlast.h"
 #include "snPortConst.h"
 #include "snAigClass.h"
+#include "snStructure.h"
 
 ABC_NAMESPACE_HEADER_START
 
@@ -37,7 +38,7 @@ typedef struct sn_map_cell_stats_t
 {
     uint32_t mapped_modules, primitive_modules, empty_modules;
     uint64_t input_ands, mapping_ands, constant_loop_bits, output_cells;
-    uint32_t reused_modules;
+    uint32_t reused_modules, reused_structures, cached_partitions;
     uint64_t reused_ands, constant_inputs, constant_outputs;
     sn_module_id_t failed_module;
 } sn_map_cell_stats_t;
@@ -200,9 +201,18 @@ static inline Mini_Aig_t* sn_map_cell_partition(const sn_design_t* d, sn_module_
     return aig;
 }
 
+typedef struct sn_map_partition_t
+{
+    sn_blast_boundary_t boundary;
+    Mini_Aig_t* aig;
+    uint64_t raw, folded;
+} sn_map_partition_t;
+
 typedef struct sn_map_class_t
 {
-    sn_module_id_t id, representative;
+    sn_module_id_t id, representative, source;
+    bool repeated;
+    sn_map_partition_t* saved;
     unsigned ands;
 } sn_map_class_t;
 
@@ -216,6 +226,41 @@ static inline int sn_map_class_compare(const void* a, const void* b)
 
 /**Function*************************************************************
 
+  Synopsis    [Finds identical word-level partitions before bit blasting.]
+
+***********************************************************************/
+static inline void sn_map_cell_structures(const sn_design_t* d, const uint8_t* reachable,
+    const sn_port_facts_t* facts, sn_map_class_t* order)
+{
+    st__table* table = st__init_table(Sn_StructCompare, Sn_StructHash);
+    for (sn_module_id_t id = 0; id < d->modules.size; ++id)
+    {
+        const sn_module_t* m = sn_design_get_module_const(d, id);
+        order[id].id = order[id].representative = order[id].source = id;
+        if (!reachable[id] || sn_module_is_technology_primitive(m)) continue;
+        const uint32_t* ports = facts ? facts->ports[id] : NULL;
+        size_t count = ports ? ports[m->type_objects[SN_PI].size] - ports[0] : 0;
+        order[id].source = Sn_StructFind(table, m, count ? facts->values + ports[0] : NULL, count);
+        if (order[id].source != id) order[order[id].source].repeated = true;
+    }
+    Sn_StructFree(table);
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Bounds the memory retained between classification and mapping.]
+
+***********************************************************************/
+static inline size_t sn_map_partition_bytes(const sn_blast_boundary_t* b, const Mini_Aig_t* aig)
+{
+    return sizeof(sn_map_partition_t) + sizeof(*aig) + (size_t)aig->nCap * sizeof(int) +
+        b->occurrences.cap * sizeof(sn_blast_occurrence_t) + b->primitives.cap * sizeof(sn_blast_primitive_t) +
+        b->registers.cap * sizeof(sn_blast_register_t) + b->loops.cap * sizeof(sn_blast_loop_t) +
+        (b->cis.cap + b->cos.cap) * sizeof(sn_blast_boundary_bit_t);
+}
+
+/**Function*************************************************************
+
   Synopsis    [Groups equal partitions so only one mapped network is retained.]
 
 ***********************************************************************/
@@ -225,11 +270,21 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
 {
     st__table* classes = st__init_table(Sn_AigKeyCompare,Sn_AigKeyHash);
     bool ok = classes != NULL;
+    size_t remaining = 32u << 20;
+    sn_map_cell_structures(d, reachable, facts, order);
     for (sn_module_id_t id = 0; ok && id < d->modules.size; ++id)
     {
         if (monitor) sn_profile_progress(monitor, "classify", "definitions", id, d->modules.size);
-        order[id].id = order[id].representative = id;
         if (!reachable[id] || sn_module_is_technology_primitive(sn_design_get_module_const(d,id))) continue;
+        const sn_map_class_t* source = &order[order[id].source];
+        if (source->id != id)
+        {
+            order[id].representative = source->representative;
+            order[id].ands = source->ands;
+            order[id].saved = source->saved;
+            ++stats->reused_structures;
+            continue;
+        }
         sn_blast_boundary_t boundary;
         sn_blast_boundary_init(&boundary);
         uint64_t raw, folded;
@@ -243,6 +298,24 @@ static inline bool sn_map_cell_classes(sn_design_t* d, const uint8_t* reachable,
             if (!key) { ok = false; *reason = "cannot classify partition AIG"; }
             else { order[id].representative = key->Representative; order[id].ands = (unsigned)key->Ands; }
             if (gia) Gia_ManStop(gia);
+            // With child instances cut, only the root module ID changes.
+            // Save only repeated small partitions, keeping the ordinary
+            // re-extraction path available when the budget is exhausted.
+            size_t bytes = sn_map_partition_bytes(&boundary, aig);
+            if (ok && order[id].repeated && boundary.occurrences.size == 1 && bytes <= remaining)
+            {
+                sn_map_partition_t* part = (sn_map_partition_t*)malloc(sizeof(*part));
+                if (part)
+                {
+                    part->boundary = boundary;
+                    part->aig = aig;
+                    part->raw = raw;
+                    part->folded = folded;
+                    order[id].saved = part;
+                    remaining -= bytes;
+                    continue;
+                }
+            }
         }
         if (aig) Mini_AigStop(aig);
         sn_blast_boundary_destroy(&boundary);
@@ -337,7 +410,21 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
         sn_blast_boundary_t boundary;
         sn_blast_boundary_init(&boundary);
         uint64_t raw, folded;
-        Mini_Aig_t* aig = sn_map_cell_partition(design,id,constants,&boundary,&raw,&folded,reason,profile,opaque_multistate);
+        sn_map_partition_t* part = reuse ? order[index].saved : NULL;
+        Mini_Aig_t* aig;
+        if (part)
+        {
+            // Borrow descriptors for this build only. The builder reads names,
+            // state metadata and source annotations from the current module.
+            boundary = part->boundary;
+            sn_vec_at(sn_blast_occurrence_t, &boundary.occurrences, 0).module = id;
+            raw = part->raw;
+            folded = part->folded;
+            aig = part->aig;
+            ++stats->cached_partitions;
+        }
+        else
+            aig = sn_map_cell_partition(design,id,constants,&boundary,&raw,&folded,reason,profile,opaque_multistate);
         if (!aig) { sn_blast_boundary_destroy(&boundary); goto cleanup; }
         if (!boundary.cos.size)
         {
@@ -368,7 +455,7 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
             network = map(context, id, sn_name_get(&design->names, original_name), aig);
         }
         abctime mapped = profile ? Abc_ClockHr() : 0;
-        Mini_AigStop(aig);
+        if (!part) Mini_AigStop(aig);
         bool ports = network && (size_t)Abc_NtkCiNum(network) == boundary.cis.size &&
                      (size_t)Abc_NtkCoNum(network) == boundary.cos.size;
         // Only the built-in mapper checks names on the GIA itself. Other
@@ -403,7 +490,7 @@ static inline bool sn_design_map_cell_hierarchy_bound(sn_design_t* design, sn_mo
             if (profile) profile->construct += Abc_ClockHr() - started;
         }
         else *reason = "mapping failed or changed partition port correspondence";
-        sn_blast_boundary_destroy(&boundary);
+        if (!part) sn_blast_boundary_destroy(&boundary);
         if (!reuse || index + 1 == count || order[index].representative != order[index+1].representative)
         {
             sn_ntk_plan_destroy(&plan);
@@ -435,6 +522,14 @@ cleanup:
     sn_ntk_plan_destroy(&plan);
     sn_ntk_gates_destroy(&gates);
     if (network) Abc_NtkDelete(network);
+    if (order)
+        for (size_t i = 0; i < count; ++i)
+            if (order[i].saved && order[i].id == order[i].source)
+            {
+                sn_blast_boundary_destroy(&order[i].saved->boundary);
+                Mini_AigStop(order[i].saved->aig);
+                free(order[i].saved);
+            }
     free(order);
     sn_port_facts_free(&facts);
     sn_vec_destroy(&pending);

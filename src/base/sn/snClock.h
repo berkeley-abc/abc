@@ -39,6 +39,7 @@ typedef struct sn_clock_options_t
     // sequential AIG, or delta-cycle/glitch proof. Requires transition + names.
     bool state_actions;
     bool cec; // compare async actions as functions, allow stateless designs
+    const char* cec_side; // diagnostic only
     bool physical_names; // ignore logical aliases on physical cells
     bool* opaque_used; // record actual opaque cuts separately from proved children
     const uint64_t* cell_cuts; // @cec only, prechecked unsupported Liberty cells by ID
@@ -83,7 +84,12 @@ static inline int sn_clock_control(Gia_Man_t* gia, const sn_blast_register_t* re
     return reg->control_co_begin[slot] == SN_INVALID_ID ? absent : sn_clock_co(gia, reg->control_co_begin[slot]);
 }
 
-static inline bool sn_clock_names_unique(Vec_Ptr_t* names)
+/**Function*************************************************************
+
+  Synopsis    [Returns the first pair of conflicting positions, if any.]
+
+***********************************************************************/
+static inline bool sn_clock_names_unique(Vec_Ptr_t* names, int* pair)
 {
     sn_name_mgr_t seen;
     bool unique = true;
@@ -91,8 +97,13 @@ static inline bool sn_clock_names_unique(Vec_Ptr_t* names)
     for (int i = 0; i < Vec_PtrSize(names); ++i)
     {
         const char* name = (const char*)Vec_PtrEntry(names, i);
-        if (sn_name_find(&seen, name) != SN_INVALID_ID) { unique = false; break; }
-        sn_name_intern(&seen, name);
+        // Before the first repetition, interned IDs equal name positions.
+        int first = (int)sn_name_intern(&seen, name);
+        if (first == i) continue;
+        pair[0] = first;
+        pair[1] = i;
+        unique = false;
+        break;
     }
     sn_name_mgr_destroy(&seen);
     return unique;
@@ -152,6 +163,71 @@ static inline bool sn_clock_box(const sn_blast_boundary_t* boundary, uint32_t ow
 {
     const sn_blast_primitive_t* p = &sn_vec_at(sn_blast_primitive_t, &boundary->primitives, owner);
     return p->module != SN_INVALID_ID || p->explicit_cut;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Recovers a conflicting CEC name's physical owner on failure.]
+
+  Description [Walk the same port order as the signature writer. This avoids
+               allocating per-terminal provenance on successful checks.]
+
+***********************************************************************/
+static inline void sn_clock_conflict(FILE* out, const sn_design_t* d, const sn_blast_boundary_t* b,
+    const sn_vec_t* states, Vec_Int_t* aliases, int direction, int first_state, int index)
+{
+    uint32_t occurrence = 0, object = SN_INVALID_ID, bit = 0, port = SN_INVALID_ID;
+    const char* kind = NULL;
+    if (index >= first_state && states->size)
+    {
+        const sn_clock_state_t* s = &sn_vec_at(sn_clock_state_t, states, (index - first_state) % states->size);
+        occurrence = s->occurrence;
+        object = s->object;
+        bit = s->bit;
+        kind = s->cell ? "cell" : s->latch ? "latch" : "register";
+    }
+    else
+    {
+        const sn_vec_t* bits = direction ? &b->cos : &b->cis;
+        int next = 0;
+        for (int boxes = 0; boxes < 2 && !kind; ++boxes)
+            for (size_t i = 0; i < bits->size; ++i)
+            {
+                const sn_blast_boundary_bit_t* terminal = &sn_vec_at(sn_blast_boundary_bit_t, bits, i);
+                if (boxes)
+                {
+                    if (terminal->kind != (direction ? SN_BLAST_BOUNDARY_PRIMITIVE_INPUT : SN_BLAST_BOUNDARY_PRIMITIVE_OUTPUT) ||
+                        !sn_clock_box(b, terminal->owner) || next++ != index) continue;
+                    const sn_blast_primitive_t* prim = &sn_vec_at(sn_blast_primitive_t, &b->primitives, terminal->owner);
+                    kind = prim->module == SN_INVALID_ID ? "cell pin" : "instance pin";
+                    occurrence = prim->occurrence;
+                    object = prim->inst;
+                }
+                else
+                {
+                    if (terminal->kind != (direction ? SN_BLAST_BOUNDARY_TOP_PO : SN_BLAST_BOUNDARY_TOP_PI) ||
+                        (!direction && Vec_IntEntry(aliases, (int)i) >= 0) || next++ != index) continue;
+                    kind = direction ? "output port" : "input port";
+                    occurrence = terminal->signal.occurrence;
+                    object = terminal->signal.object;
+                }
+                bit = terminal->signal.bit;
+                port = terminal->port;
+                break;
+            }
+    }
+    if (!kind) return;
+    const sn_blast_occurrence_t* occ = &sn_vec_at(sn_blast_occurrence_t, &b->occurrences, occurrence);
+    const sn_module_t* m = sn_design_get_module_const(d, occ->module);
+    sn_blast_name_t path = {NULL, 0, 0};
+    bool canonical = true;
+    sn_blast_occurrence_path(d, b, occurrence, &path, &canonical);
+    sn_blast_name_object(m, object, "obj", &path, &canonical);
+    fprintf(out, "@cec:   [%d] %s %s (module %s m%u, occurrence %u, object %u, bit %u",
+        index, kind, path.text, sn_name_get(&d->names, m->name), m->id, occurrence, object, bit);
+    if (port != SN_INVALID_ID) fprintf(out, ", port %u", port);
+    fprintf(out, ").\n");
+    free(path.text);
 }
 
 /**Function*************************************************************
@@ -940,8 +1016,24 @@ static inline Gia_Man_t* sn_design_clock_abstract(const sn_design_t* design, sn_
                     Vec_PtrPush(result->vNamesOut, label);
                 }
     }
-    if (!sn_clock_names_unique(result->vNamesIn) || !sn_clock_names_unique(result->vNamesOut))
-    { *reason = "duplicate boundary names; preserve generated-scope identities before clock abstraction"; goto cleanup; }
+    for (int direction = 0; direction < 2; ++direction)
+    {
+        int pair[2];
+        Vec_Ptr_t* names = direction ? result->vNamesOut : result->vNamesIn;
+        if (sn_clock_names_unique(names, pair)) continue;
+        if (options.cec && report)
+        {
+            const sn_module_t* m = sn_design_get_module_const(design, top);
+            int first = direction ? named_outputs : Vec_PtrSize(names) - (int)states.size;
+            fprintf(report, "@cec: duplicate %s boundary on %s in %s (m%u): %s\n",
+                direction ? "output" : "input", options.cec_side ? options.cec_side : "design",
+                sn_name_get(&design->names, m->name), top, (const char*)Vec_PtrEntry(names, pair[0]));
+            for (int k = 0; k < 2; ++k)
+                sn_clock_conflict(report, design, &boundary, &states, aliases, direction, first, pair[k]);
+        }
+        *reason = "duplicate boundary names; preserve generated-scope identities before clock abstraction";
+        goto cleanup;
+    }
     if (options.init_bits)
         for (size_t i = 0; i < states.size; ++i)
         {

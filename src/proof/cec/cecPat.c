@@ -409,36 +409,46 @@ void Cec_ManPatSavePatternCSat( Cec_ManPat_t * pMan, Vec_Int_t * vPat )
 
 /**Function*************************************************************
 
-  Synopsis    [Packs patterns into array of simulation info.]
+  Synopsis    [Finds and fills the first compatible pattern position.]
 
-  Description []
-               
-  SideEffects []
+  Description [Intersect the available positions one word at a time.
+  The first bit of each series is reserved for the all-zero pattern.
+  Using the lowest available bit preserves the original packing order.]
 
-  SeeAlso     []
-
-*************************************`**********************************/
-int Cec_ManPatCollectTry( Vec_Ptr_t * vInfo, Vec_Ptr_t * vPres, int iBit, int * pLits, int nLits )
+***********************************************************************/
+static int Cec_ManPatPack( Vec_Ptr_t * vInfo, Vec_Ptr_t * vPres, Vec_Int_t * vPat, int nWords, int nWordsInit )
 {
-    unsigned * pInfo, * pPres;
-    int i;
-    for ( i = 0; i < nLits; i++ )
+    int w, Lit, i;
+    for ( w = 0; w < nWords; w++ )
     {
-        pInfo = (unsigned *)Vec_PtrEntry(vInfo, Abc_Lit2Var(pLits[i]));
-        pPres = (unsigned *)Vec_PtrEntry(vPres, Abc_Lit2Var(pLits[i]));
-        if ( Abc_InfoHasBit( pPres, iBit ) && 
-             Abc_InfoHasBit( pInfo, iBit ) == Abc_LitIsCompl(pLits[i]) )
-             return 0;
+        unsigned Mask = w % nWordsInit ? ~0u : ~1u;
+        Vec_IntForEachEntry( vPat, Lit, i )
+        {
+            unsigned Info = ((unsigned *)Vec_PtrEntry(vInfo, Abc_Lit2Var(Lit)))[w];
+            unsigned Pres = ((unsigned *)Vec_PtrEntry(vPres, Abc_Lit2Var(Lit)))[w];
+            Mask &= ~Pres | (Abc_LitIsCompl(Lit) ? ~Info : Info);
+            if ( !Mask )
+                break;
+        }
+        if ( Mask )
+        {
+            unsigned Bit = Mask & (0u - Mask);
+            Vec_IntForEachEntry( vPat, Lit, i )
+            {
+                unsigned * pInfo = (unsigned *)Vec_PtrEntry(vInfo, Abc_Lit2Var(Lit));
+                unsigned * pPres = (unsigned *)Vec_PtrEntry(vPres, Abc_Lit2Var(Lit));
+                pPres[w] |= Bit;
+                if ( Abc_LitIsCompl(Lit) )
+                    pInfo[w] &= ~Bit;
+                else
+                    pInfo[w] |= Bit;
+            }
+            return 32 * w + Gia_WordFindFirstBit( Bit );
+        }
     }
-    for ( i = 0; i < nLits; i++ )
-    {
-        pInfo = (unsigned *)Vec_PtrEntry(vInfo, Abc_Lit2Var(pLits[i]));
-        pPres = (unsigned *)Vec_PtrEntry(vPres, Abc_Lit2Var(pLits[i]));
-        Abc_InfoSetBit( pPres, iBit );
-        if ( Abc_InfoHasBit( pInfo, iBit ) == Abc_LitIsCompl(pLits[i]) )
-            Abc_InfoXorBit( pInfo, iBit );
-    }
-    return 1;
+    // The caller doubles capacity as soon as the last slot is used.
+    assert( 0 );
+    return 32 * nWords;
 }
 
 /**Function*************************************************************
@@ -467,11 +477,16 @@ Vec_Ptr_t * Cec_ManPatCollectPatterns( Cec_ManPat_t *  pMan, int nInputs, int nW
     Vec_PtrCleanSimInfo( vPres, 0, nWords );
     while ( pMan->iStart < Vec_StrSize(pMan->vStorage) )
     {
+        if ( pMan->TimeToStop && !(nPatterns & 255) && Abc_Clock() >= pMan->TimeToStop )
+        {
+            Vec_PtrFree( vPres );
+            Vec_PtrFree( vInfo );
+            pMan->iStart = iStartOld;
+            return NULL;
+        }
         nPatterns++;
         Cec_ManPatRestore( pMan, vPat );
-        for ( k = 1; k < nBits; k++, k += ((k % (32 * nWordsInit)) == 0) )
-            if ( Cec_ManPatCollectTry( vInfo, vPres, k, (int *)Vec_IntArray(vPat), Vec_IntSize(vPat) ) )
-                break;
+        k = Cec_ManPatPack( vInfo, vPres, vPat, nWords, nWordsInit );
         kMax = Abc_MaxInt( kMax, k );
         if ( k == nBits-1 )
         {
@@ -517,7 +532,6 @@ Vec_Ptr_t * Cec_ManPatPackPatterns( Vec_Int_t * vCexStore, int nInputs, int nReg
     int k, nSize, iStart, kMax = 0, nPatterns = 0;
     int nWords = nWordsInit;
     int nBits = 32 * nWords;
-//    int RetValue;
     assert( nRegs <= nInputs );
     vPat  = Vec_IntAlloc( 100 );
 
@@ -542,13 +556,7 @@ Vec_Ptr_t * Cec_ManPatPackPatterns( Vec_Int_t * vCexStore, int nInputs, int nReg
         for ( k = 0; k < nSize; k++ )
             Vec_IntPush( vPat, Vec_IntEntry( vCexStore, iStart++ ) );
         // add pattern to storage
-        for ( k = 1; k < nBits; k++, k += ((k % (32 * nWordsInit)) == 0) )
-            if ( Cec_ManPatCollectTry( vInfo, vPres, k, (int *)Vec_IntArray(vPat), Vec_IntSize(vPat) ) )
-                break;
-
-//        k = kMax + 1;
-//        RetValue = Cec_ManPatCollectTry( vInfo, vPres, k, (int *)Vec_IntArray(vPat), Vec_IntSize(vPat) );
-//        assert( RetValue == 1 );
+        k = Cec_ManPatPack( vInfo, vPres, vPat, nWords, nWordsInit );
 
         kMax = Abc_MaxInt( kMax, k );
         if ( k == nBits-1 )

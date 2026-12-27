@@ -432,6 +432,7 @@ static int Cec_ManVerifyInt( Gia_Man_t * pInit, Cec_ParCec_t * pPars,
                              Cec_ParLimit_t * pLimits, Gia_Man_t ** ppReduced )
 {
     int fDumpUndecided = 0;
+    Cec_ParLimit_t SweepLimits, * pReport = NULL;
     Cec_ParFra_t ParsFra, * pParsFra = &ParsFra;
     Gia_Man_t * p, * pNew;
     int RetValue;
@@ -469,6 +470,20 @@ static int Cec_ManVerifyInt( Gia_Man_t * pInit, Cec_ParCec_t * pPars,
     // sweep for equivalences
     Cec_ManFraSetDefaultParams( pParsFra );
     pParsFra->pLimits      = pLimits;
+    // A timed report still uses the ordinary fallback if time remains.
+    // Pass its deadline down to simulation and SAT without selecting the
+    // caller-controlled fallback of Cec_ManVerifyWithLimits.
+    if ( ppReduced && !pLimits && pPars->TimeLimit > 0 )
+    {
+        memset( &SweepLimits, 0, sizeof(SweepLimits) );
+        SweepLimits.TimeToStop = clkTotal + (abctime)pPars->TimeLimit * CLOCKS_PER_SEC;
+        pReport = &SweepLimits;
+        if ( Cec_ManIsStopped(pReport) )
+        {
+            *ppReduced = p;
+            return -1;
+        }
+    }
     pParsFra->nItersMax    = 1000;
     pParsFra->nBTLimit     = pPars->nBTLimit;
     pParsFra->TimeLimit    = pPars->TimeLimit;
@@ -477,7 +492,7 @@ static int Cec_ManVerifyInt( Gia_Man_t * pInit, Cec_ParCec_t * pPars,
     pParsFra->fVeryVerbose = pPars->fVeryVerbose;
     pParsFra->fCheckMiter  = 1;
     pParsFra->fDualOut     = 1;
-    pNew = Cec_ManSatSweeping( p, pParsFra, pPars->fSilent );
+    pNew = Cec_ManSatSweepingInt( p, pParsFra, pPars->fSilent, pReport );
     // Sweeping records IDs in the preprocessed AIG; return IDs in pInit.
     if ( pPars->fUseOrigIds && p->vIdsEquiv )
     {
@@ -580,8 +595,8 @@ int Cec_ManVerify( Gia_Man_t * pInit, Cec_ParCec_t * pPars )
 
   Synopsis    [Runs ordinary &cec and retains the reduced pairs on unknown.]
 
-  Description [The caller owns *ppReduced when non-NULL. The solver path,
-               including the legacy fallback, is identical to Cec_ManVerify.]
+  Description [The caller owns *ppReduced when non-NULL. Timed reports
+  also check the budget within a sweep before the legacy fallback.]
 
 ***********************************************************************/
 int Cec_ManVerifyWithReport( Gia_Man_t * pInit, Cec_ParCec_t * pPars, Gia_Man_t ** ppReduced )

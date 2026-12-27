@@ -93,24 +93,88 @@ static inline bool sn_lower_mem_constant_rom(const sn_module_t* m, sn_obj_id_t m
     return true;
 }
 
+typedef struct sn_lower_mem_index_t
+{
+    size_t count;
+    size_t* reads;
+    size_t* attributes;
+} sn_lower_mem_index_t;
+
+/**Function*************************************************************
+
+  Synopsis    [Groups read ports and original attributes by memory.]
+
+  Description [Store one head per original object and one link per entry.
+  Links are one-based. Reverse insertion preserves port and record order,
+  even as expansion appends registers and their annotations.]
+
+***********************************************************************/
+static inline bool sn_lower_mem_index(sn_lower_mem_index_t* index, const sn_module_t* m, bool attributes)
+{
+    size_t count = index->count = m->obj_types.size;
+    size_t reads = m->type_objects[SN_MEM_READ].size;
+    size_t attrs = attributes ? m->attribute_records.size : 0;
+    if (!m->type_objects[SN_MEM_OUT].size) return true;
+    if (reads > SIZE_MAX - count || attrs > SIZE_MAX - count) return false;
+    if (reads)
+    {
+        index->reads = (size_t*)calloc(count + reads, sizeof(size_t));
+        if (!index->reads) return false;
+        for (size_t i = reads; i-- > 0;)
+        {
+            sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], i);
+            sn_obj_id_t mem = sn_obj_fanin(m, read, SN_MEM_READ_MEMORY);
+            if (mem >= count) continue;
+            index->reads[count + i] = index->reads[mem];
+            index->reads[mem] = i + 1;
+        }
+    }
+    if (attrs)
+    {
+        index->attributes = (size_t*)calloc(count + attrs, sizeof(size_t));
+        if (!index->attributes) return false;
+        for (size_t i = attrs; i-- > 0;)
+        {
+            sn_obj_id_t mem = sn_vec_at(sn_attribute_record_t, &m->attribute_records, i).object;
+            if (mem >= count || sn_obj_type(m, mem) != SN_MEM_OUT) continue;
+            index->attributes[count + i] = index->attributes[mem];
+            index->attributes[mem] = i + 1;
+        }
+    }
+    return true;
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Removes retyped objects from their old lists in one stable pass.]
+
+***********************************************************************/
+static inline void sn_lower_mem_compact(sn_module_t* m)
+{
+    const sn_obj_type_t types[] = {SN_MEM_OUT, SN_MEM_IN, SN_MEM_READ, SN_MEM_WRITE};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++)
+    {
+        sn_vec_t* list = &m->type_objects[types[t]];
+        size_t kept = 0;
+        for (size_t i = 0; i < list->size; i++)
+        {
+            sn_obj_id_t obj = sn_vec_at(sn_obj_id_t, list, i);
+            if (sn_obj_type(m, obj) != types[t]) continue;
+            if (sn_obj_type_has_dense_index(types[t]))
+                sn_vec_at(uint32_t, &m->obj_data, obj) = (uint32_t)kept;
+            sn_vec_at(sn_obj_id_t, list, kept++) = obj;
+        }
+        list->size = kept;
+    }
+}
+
 // Preserve all existing object IDs until the final topo rebuild. Ports and
 // untouched states retain their type ordering; removed memory boundaries are
 // harmless unused constants, and memory reads become buffers of the new logic.
 static inline void sn_lower_mem_retype(sn_module_t* m, sn_obj_id_t obj, sn_obj_type_t type,
                                         sn_obj_id_t fanin)
 {
-    sn_obj_type_t old = sn_obj_type(m, obj);
-    sn_vec_t* list = &m->type_objects[old];
-    size_t k = 0;
-    while (k < list->size && sn_vec_at(sn_obj_id_t, list, k) != obj) k++;
-    assert(k < list->size);
-    for (size_t i = k + 1; i < list->size; i++)
-    {
-        sn_obj_id_t moved = sn_vec_at(sn_obj_id_t, list, i);
-        sn_vec_at(sn_obj_id_t, list, i - 1) = moved;
-        if (sn_obj_type_has_dense_index(old)) sn_vec_at(uint32_t, &m->obj_data, moved) = (uint32_t)i - 1;
-    }
-    list->size--;
+    // Defer removal until all reads have used their original list indices.
     sn_vec_at(sn_obj_type_t, &m->obj_types, obj) = type;
     sn_vec_at(uint32_t, &m->obj_data, obj) = (uint32_t)m->type_objects[type].size;
     if (type == SN_CONST0)
@@ -211,7 +275,8 @@ static inline uint32_t sn_lower_mem_reach_of(const sn_module_t* m, sn_obj_id_t a
   Synopsis    [Finds the shortest prefix containing every addressable word.]
 
 ***********************************************************************/
-static inline uint32_t sn_lower_mem_reachable_depth(const sn_module_t* m, sn_obj_id_t mem)
+static inline uint32_t sn_lower_mem_reachable_depth(const sn_module_t* m, sn_obj_id_t mem,
+                                                     const sn_lower_mem_index_t* index)
 {
     uint32_t depth = sn_obj_mem_depth(m, mem), reach = 0, writes = sn_obj_mem_write_count(m, mem);
     bool has_port = writes != 0;
@@ -221,10 +286,9 @@ static inline uint32_t sn_lower_mem_reachable_depth(const sn_module_t* m, sn_obj
         uint32_t r = sn_lower_mem_reach_of(m, sn_obj_fanin(m, write, SN_MEM_WRITE_ADDRESS), depth);
         if (r > reach) reach = r;
     }
-    for (size_t k = 0; k < m->type_objects[SN_MEM_READ].size && reach < depth; k++)
+    for (size_t k = index->reads ? index->reads[mem] : 0; k && reach < depth; k = index->reads[index->count + k - 1])
     {
-        sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], k);
-        if (sn_obj_fanin(m, read, SN_MEM_READ_MEMORY) != mem) continue;
+        sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], k - 1);
         has_port = true;
         uint32_t r = sn_lower_mem_reach_of(m, sn_obj_fanin(m, read, SN_MEM_READ_ADDRESS), depth);
         if (r > reach) reach = r;
@@ -294,10 +358,11 @@ static inline sn_obj_id_t* sn_lower_mem_writer_map(const sn_module_t* m, sn_obj_
                with unknown bits uses disabled registers on a constant clock.]
 
 ***********************************************************************/
-static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const char** error)
+static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem,
+                                       const sn_lower_mem_index_t* index, const char** error)
 {
     uint32_t width = sn_obj_width(m, mem), depth = sn_obj_mem_depth(m, mem);
-    uint32_t reach = sn_lower_mem_reachable_depth(m, mem);
+    uint32_t reach = sn_lower_mem_reachable_depth(m, mem, index);
     uint32_t write_count = sn_obj_mem_write_count(m, mem);
     sn_obj_id_t* writers = NULL;
     *error = NULL;
@@ -333,10 +398,9 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
     sn_name_id_t word_range = SN_INVALID_ID;
     unsigned sec_depth = 0, sec_width = 0;
     int sec_left = 0, sec_right = 0;
-    for (size_t j = 0; j < m->attribute_records.size; j++)
+    for (size_t j = index->attributes ? index->attributes[mem] : 0; j; j = index->attributes[index->count + j - 1])
     {
-        const sn_attribute_record_t* attr = &sn_vec_at(sn_attribute_record_t, &m->attribute_records, j);
-        if (attr->object != mem) continue;
+        const sn_attribute_record_t* attr = &sn_vec_at(sn_attribute_record_t, &m->attribute_records, j - 1);
         const char* key = sn_name_get(&m->design->names, attr->name);
         const char* value = sn_name_get(&m->design->names, attr->value);
         if (!strcmp(key, "sn_register_range")) word_range = attr->value;
@@ -413,10 +477,9 @@ static inline bool sn_lower_mem_expand(sn_module_t* m, sn_obj_id_t mem, const ch
     unsigned registered_reads = 0;
     // Decode once per word/read port. A balanced OR tree combines disjoint
     // selected words without padding large, non-power-of-two memories.
-    for (size_t k = 0; k < m->type_objects[SN_MEM_READ].size;)
+    for (size_t k = index->reads ? index->reads[mem] : 0; k; k = index->reads[index->count + k - 1])
     {
-        sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], k);
-        if (sn_obj_fanin(m, read, SN_MEM_READ_MEMORY) != mem) { k++; continue; }
+        sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], k - 1);
         sn_obj_id_t addr = sn_obj_fanin(m, read, SN_MEM_READ_ADDRESS);
         sn_obj_id_t rc = sn_obj_fanin(m, read, SN_MEM_READ_CLOCK);
         sn_obj_id_t re = sn_obj_fanin(m, read, SN_MEM_READ_ENABLE);
@@ -484,6 +547,7 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
     sn_module_id_t* children = (sn_module_id_t*)malloc((ninst + 1) * sizeof(sn_module_id_t));
     assert(chosen && children);
     bool changed = false;
+    sn_lower_mem_index_t index = {0, NULL, NULL};
     for (size_t i = 0; i < nmem; i++)
     {
         sn_obj_id_t mem = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_OUT], i);
@@ -493,7 +557,16 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
         {
             // Expansion computes its own bound. Only scan here for preview or a possible overflow.
             if (ctx->preview || (uint64_t)width * depth > UINT32_MAX)
-                depth = sn_lower_mem_reachable_depth(m, mem);
+            {
+                if (!index.count && !sn_lower_mem_index(&index, m, false))
+                {
+                    fprintf(ctx->out, "Cannot index memory read ports.\n");
+                    ctx->valid = false;
+                    free(full);
+                    break;
+                }
+                depth = sn_lower_mem_reachable_depth(m, mem, &index);
+            }
             uint64_t bits = (uint64_t)width * depth;
             bool multi = sn_obj_mem_write_count(m, mem) > 1;
             const char* error = NULL;
@@ -524,10 +597,9 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
                 if (!sn_lower_mem_constant_rom(m, mem)) ctx->storage_bits += bits;
                 if (ctx->memories <= 32 && !(ctx->profile && ctx->profile->compact)) fprintf(ctx->out, "  %s: %u x %u = %llu storage bits%s\n",
                     full, depth, width, (unsigned long long)bits, multi ? " (highest enabled port wins on collision)" : "");
-                for (size_t r = 0; r < m->type_objects[SN_MEM_READ].size; r++)
+                for (size_t r = index.reads ? index.reads[mem] : 0; r; r = index.reads[index.count + r - 1])
                 {
-                    sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], r);
-                    if (sn_obj_fanin(m, read, SN_MEM_READ_MEMORY) != mem) continue;
+                    sn_obj_id_t read = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_READ], r - 1);
                     sn_obj_id_t addr = sn_obj_fanin(m, read, SN_MEM_READ_ADDRESS);
                     if (!sn_lower_mem_const_addr(m, addr))
                         ctx->mux_bits += (uint64_t)width * sn_lower_mem_reach_of(m, addr, depth);
@@ -537,6 +609,8 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
         }
         free(full);
     }
+    free(index.reads);
+    bool expand = changed;
     for (size_t i = 0; i < ninst; i++)
     {
         sn_obj_id_t inst = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_INST], i);
@@ -567,12 +641,18 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
             sn_obj_set_data(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), children[i]);
         }
         sn_profile_phase(ctx->profile, "expand");
-        for (size_t i = 0; i < nmem; i++)
+        sn_lower_mem_index_t ports = {0, NULL, NULL};
+        if (expand && !sn_lower_mem_index(&ports, target, true))
+        {
+            fprintf(ctx->out, "Cannot index memory ports and attributes.\n");
+            ctx->valid = false;
+        }
+        for (size_t i = 0; ctx->valid && i < nmem; i++)
             if (chosen[i])
             {
                 sn_obj_id_t old = sn_vec_at(sn_obj_id_t, &m->type_objects[SN_MEM_OUT], i);
                 const char* error;
-                if (!sn_lower_mem_expand(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), &error))
+                if (!sn_lower_mem_expand(target, sn_vec_at(sn_obj_id_t, &m->copy_ids, old), &ports, &error))
                 {
                     fprintf(ctx->out, "Cannot lower memory: %s.\n", error);
                     ctx->valid = false;
@@ -580,6 +660,9 @@ static inline sn_module_id_t sn_lower_mem_visit(sn_lower_mem_t* ctx, sn_module_i
                 }
                 if (ctx->profile) ++ctx->expanded;
             }
+        free(ports.reads);
+        free(ports.attributes);
+        if (expand) sn_lower_mem_compact(target);
         sn_profile_phase(ctx->profile, "reorder");
         if (ctx->valid) sn_design_reorder_module_topo(ctx->design, result);
         if (ctx->profile) ++ctx->rebuilt;

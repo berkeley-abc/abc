@@ -310,7 +310,7 @@ static int Sn_CecRead( Sn_Cec_t * p, Sn_CecSide_t * pSide, char * pFile )
   Synopsis    [Resolves the original/current, reference/current or file/file pair.]
 
   Description [Returns 1 when both sides are ready, 0 on an error and -1
-               when the design saved by -S has not changed since the read.]
+               when the design saved by -s has not changed since the read.]
 
 ***********************************************************************/
 static int Sn_CecInputs( Sn_Cec_t * p, Sn_Man_t * pSn, int nFiles, char ** ppFiles )
@@ -340,12 +340,12 @@ static int Sn_CecInputs( Sn_Cec_t * p, Sn_Man_t * pSn, int nFiles, char ** ppFil
                     fprintf(p->pOut, "@cec: no SN changes since the read. Nothing to compare.\n");
                     return -1;
                 }
-                fprintf(p->pErr, "@cec: no SN changes since the read. Use @cec -S before synthesis and @put after GIA edits.\n");
+                fprintf(p->pErr, "@cec: no SN changes since the read. Use @cec -s before synthesis and @put after GIA edits.\n");
                 return 0;
             }
             if ( !pSn->pCecSpec )
             {
-                fprintf(p->pErr, "@cec: original SN unavailable. Supply a reference file or use @cec -S before synthesis.\n");
+                fprintf(p->pErr, "@cec: original SN unavailable. Supply a reference file or use @cec -s before synthesis.\n");
                 return 0;
             }
             p->Side[0].pDesign = pSn->pCecSpec;
@@ -631,11 +631,12 @@ bad:
 
 ***********************************************************************/
 static Gia_Man_t * Sn_CecMiter( Sn_Cec_t * p, Gia_Man_t * a, Gia_Man_t * b,
-                               int * pIn, int * pOut, const sn_module_t * pTop )
+                               int * pIn, int * pOut, const sn_module_t * pTop, Vec_Int_t * vPairs )
 {
     Gia_Man_t * m;
     Gia_Obj_t * pObj;
     int i, k, Care = 1, nIns = Abc_MaxInt(6, Gia_ManCiNum(a));
+    if ( !Gia_ManCoNum(a) || Gia_ManCoNum(a) != Gia_ManCoNum(b) ) return NULL;
     if ( Gia_ManObjNum(a) > INT_MAX - Gia_ManObjNum(b) - 8 ) return NULL;
     m = Gia_ManStart(Gia_ManObjNum(a) + Gia_ManObjNum(b) + 8);
     m->pName = Abc_UtilStrsav((char *)"sn_cec");
@@ -667,8 +668,13 @@ static Gia_Man_t * Sn_CecMiter( Sn_Cec_t * p, Gia_Man_t * a, Gia_Man_t * b,
         }
     }
     Gia_ManHashStop(m);
+    // Keep all signed drivers on the two models for replay. Only distinct
+    // pairs need solver outputs, in their original observation order.
     for ( i = 0; i < Gia_ManCoNum(a); ++i )
     {
+        if ( Gia_ManCo(a, i)->Value == Gia_ManCo(b, pOut[i])->Value )
+            continue;
+        Vec_IntPush(vPairs, i);
         Gia_ManAppendCo(m, Gia_ManCo(a, i)->Value);
         Gia_ManAppendCo(m, Gia_ManCo(b, pOut[i])->Value);
     }
@@ -680,7 +686,7 @@ static Gia_Man_t * Sn_CecMiter( Sn_Cec_t * p, Gia_Man_t * a, Gia_Man_t * b,
   Synopsis    [Replays a witness on the exact unsimplified pairs and locates a named difference.]
 
 ***********************************************************************/
-static int Sn_CecReplay( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * a, const char * pLocal )
+static int Sn_CecReplay( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * a, Gia_Man_t * b, int * pOut, const char * pLocal )
 {
     Abc_Cex_t * c = m->pCexComb;
     Gia_Obj_t * n;
@@ -693,8 +699,8 @@ static int Sn_CecReplay( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * a, const char 
         n->Value = Gia_ObjFanin0Copy(n) & Gia_ObjFanin1Copy(n);
     for ( i = 0; i < Gia_ManCoNum(a); ++i )
     {
-        r = Gia_ObjFanin0Copy(Gia_ManCo(m, 2*i));
-        t = Gia_ObjFanin0Copy(Gia_ManCo(m, 2*i+1));
+        r = Gia_ObjLitCopy(m, Gia_ManCo(a, i)->Value);
+        t = Gia_ObjLitCopy(m, Gia_ManCo(b, pOut[i])->Value);
         if ( r == t ) continue;
         if ( pLocal )
             fprintf(p->pOut, "@cec: local difference in %s under free ports at ", pLocal);
@@ -731,13 +737,13 @@ static inline int Sn_CecPairEqual( Gia_Man_t * m, int i )
   Synopsis    [Reports pairs still distinct in the returned reduced miter.]
 
 ***********************************************************************/
-static void Sn_CecOpenPairs( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g )
+static void Sn_CecOpenPairs( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g, Vec_Int_t * vPairs )
 {
-    int i, nOpen = 0;
-    if ( Gia_ManCoNum(m) != 2 * Gia_ManCoNum(g) ) return;
-    for ( i = 0; i < Gia_ManCoNum(g); ++i )
+    int i, k, nOpen = 0;
+    if ( Gia_ManCoNum(m) != 2 * Vec_IntSize(vPairs) ) return;
+    Vec_IntForEachEntry( vPairs, i, k )
     {
-        if ( Sn_CecPairEqual(m, i) )
+        if ( Sn_CecPairEqual(m, k) )
             continue;
         if ( ++nOpen <= 12 || p->fVerbose )
             fprintf(p->pOut, "@cec: unresolved %s.\n", (char *)Vec_PtrEntry(g->vNamesOut, i));
@@ -870,12 +876,16 @@ static int Sn_CecExport( Sn_Cec_t * p )
   Synopsis    [Checks structural equality before calling ordinary &cec.]
 
 ***********************************************************************/
-static int Sn_CecProve( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g )
+static int Sn_CecProve( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g, Vec_Int_t * vPairs )
 {
     Cec_ParCec_t Pars;
     Gia_Man_t * pReduced = NULL;
     int Status, i, nPairs = Gia_ManCoNum(m) / 2;
-    if ( !nPairs || Gia_ManCoNum(m) % 2 || Gia_ManRegNum(m) || (g && Gia_ManCoNum(g) != nPairs) )
+    if ( Gia_ManCoNum(m) % 2 || Gia_ManRegNum(m) )
+        return -2;
+    if ( !g && !nPairs )
+        return -2;
+    if ( g && (!Gia_ManCoNum(g) || Vec_IntSize(vPairs) != nPairs || nPairs > Gia_ManCoNum(g)) )
         return -2;
     Cec_ManCecSetDefaultParams(&Pars);
     // The driver reports the verdict after replay. Intermediate checks
@@ -889,21 +899,26 @@ static int Sn_CecProve( Sn_Cec_t * p, Gia_Man_t * m, Gia_Man_t * g )
         if ( Pars.TimeLimit <= 0 )
         {
             fprintf(p->pOut, "@cec: time budget exhausted before this solver call.\n");
-            if ( g ) Sn_CecOpenPairs(p, m, g);
+            if ( g ) Sn_CecOpenPairs(p, m, g, vPairs);
             return -1;
         }
     }
-    // Both sides now share one literal space. Keep the complete miter
-    // and the original observation indices if any pair needs a solver.
-    for ( i = 0; i < nPairs; ++i )
-        if ( !Sn_CecPairEqual(m, i) ) break;
-    if ( i == nPairs )
+    // Internal loop and control checks have no named observation map.
+    if ( !g )
     {
-        if ( p->fVerbose ) fprintf(p->pOut, "@cec: all %d pairs match structurally.\n", nPairs);
+        for ( i = 0; i < nPairs; ++i )
+            if ( !Sn_CecPairEqual(m, i) ) break;
+        if ( i == nPairs ) return 1;
+    }
+    else if ( !nPairs )
+    {
+        if ( p->fVerbose ) fprintf(p->pOut, "@cec: all %d pairs match structurally.\n", Gia_ManCoNum(g));
         return 1;
     }
-    Status = g ? Cec_ManVerifyWithReport(m, &Pars, &pReduced) : Cec_ManVerify(m, &Pars);
-    if ( Status < 0 && g ) Sn_CecOpenPairs(p, pReduced ? pReduced : m, g);
+    else if ( p->fVerbose )
+        fprintf(p->pOut, "@cec: sending %d of %d pairs to &cec.\n", nPairs, Gia_ManCoNum(g));
+    Status = Cec_ManVerifyWithReport(m, &Pars, &pReduced);
+    if ( Status < 0 && g ) Sn_CecOpenPairs(p, pReduced ? pReduced : m, g, vPairs);
     if ( pReduced ) Gia_ManStop(pReduced);
     return Status;
 }
@@ -958,7 +973,7 @@ static bool Sn_CecTryCut( Sn_Cec_t * p, Gia_Man_t * g, int * pAlias, Vec_Int_t *
     m = sn_gia_substitute_cis(g, pAlias, pPairs, 2*nBits, &reason, &cycle);
     if ( !m ) goto restore;
     while ( Gia_ManCiNum(m) < 6 ) Gia_ManAppendCi(m);
-    Success = Sn_CecProve(p, m, NULL) == 1;
+    Success = Sn_CecProve(p, m, NULL, NULL) == 1;
 restore:
     Vec_IntForEachEntry( vCuts, iCut, i )
         pAlias[iCut] = Success ? pPairs[2*i] : pDrivers[i];
@@ -1079,7 +1094,7 @@ static int Sn_CecExclusion( void * pContext, Gia_Man_t * g, int First, int Count
     while ( Gia_ManCiNum(cone) < 6 ) Gia_ManAppendCi(cone);
     m = Gia_ManTransformToDual(cone);
     Gia_ManStop(cone);
-    Status = Sn_CecProve(p, m, NULL);
+    Status = Sn_CecProve(p, m, NULL, NULL);
     if ( Status == 1 )
         fprintf(p->pOut, "@cec: proved clear/preset exclusion on %d state bits.\n", Vec_IntSize(vPos));
     else if ( m->pCexComb && (unsigned)m->pCexComb->iPo < (unsigned)Vec_IntSize(vPos) )
@@ -1449,7 +1464,7 @@ done:
 static int Sn_CecScope( Sn_Cec_t * p, sn_module_id_t x, sn_module_id_t y, int fChildren )
 {
     Gia_Man_t * g[2] = {NULL, NULL}, * m = NULL;
-    Vec_Int_t * vRefs[2] = {NULL, NULL};
+    Vec_Int_t * vRefs[2] = {NULL, NULL}, * vPairs = NULL;
     int * pIn = NULL, * pOut = NULL;
     sn_clock_options_t Opt;
     bool fOpaque = false;
@@ -1479,6 +1494,7 @@ static int Sn_CecScope( Sn_Cec_t * p, sn_module_id_t x, sn_module_id_t y, int fC
                 fChildren ? " (child ports cut)" : "");
         Opt.port_refs[0] = vRefs[0] = fPorts ? Vec_IntAlloc(100) : NULL;
         Opt.port_refs[1] = vRefs[1] = fPorts ? Vec_IntAlloc(100) : NULL;
+        Opt.cec_side = i ? "implementation" : "reference";
         Opt.cell_cuts = p->fCells ? p->Side[i].pCuts : NULL;
         g[i] = sn_design_clock_abstract(d, id, Opt, p->pOut, &reason);
         if ( !g[i] )
@@ -1516,11 +1532,12 @@ static int Sn_CecScope( Sn_Cec_t * p, sn_module_id_t x, sn_module_id_t y, int fC
     fprintf(p->pOut, "@cec: matched %d inputs and %d observations by name (%d and %d reordered).\n",
             Gia_ManCiNum(g[0]), Gia_ManCoNum(g[0]), nIn, nOut);
     if ( p->fMatchOnly && !(p->pReset && fRoot) ) { Status = 1; goto done; }
-    m = Sn_CecMiter(p, g[0], g[1], pIn, pOut, fRoot ? top : NULL);
+    vPairs = Vec_IntAlloc(16);
+    m = Sn_CecMiter(p, g[0], g[1], pIn, pOut, fRoot ? top : NULL, vPairs);
     if ( !m ) goto done;
     if ( p->fMatchOnly ) { Status = 1; goto done; }
-    Status = Sn_CecProve(p, m, g[0]);
-    if ( Status == 0 && !Sn_CecReplay(p, m, g[0], fChildren ? sn_check_module_name(top) : NULL) )
+    Status = Sn_CecProve(p, m, g[0], vPairs);
+    if ( Status == 0 && !Sn_CecReplay(p, m, g[0], g[1], pOut, fChildren ? sn_check_module_name(top) : NULL) )
     {
         fprintf(p->pErr, "@cec: no replayable witness, withholding mismatch verdict.\n");
         Status = -1;
@@ -1530,6 +1547,7 @@ static int Sn_CecScope( Sn_Cec_t * p, sn_module_id_t x, sn_module_id_t y, int fC
 done:
     ABC_FREE(pIn);
     ABC_FREE(pOut);
+    Vec_IntFreeP(&vPairs);
     Vec_IntFreeP(&vRefs[0]);
     Vec_IntFreeP(&vRefs[1]);
     if ( m ) Gia_ManStop(m);
@@ -1686,12 +1704,13 @@ int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv )
     pAbc->nFrames = 0;
     Abc_FrameReplaceCex(pAbc, &empty);
     Vec_IntFreeP(&pAbc->vStatuses);
-    if ( argc == 2 && !strcmp(argv[1], "-S") )
+    // Accept the original spelling in existing synthesis scripts.
+    if ( argc == 2 && (!strcmp(argv[1], "-s") || !strcmp(argv[1], "-S")) )
     {
         Sn_Man_t * pSn = Sn_AbcGetMan(pAbc);
         if ( !pSn || pSn->Revision != pSn->CecReadRevision )
         {
-            fprintf(p->pErr, "@cec: use -S immediately after reading a design, before synthesis.\n");
+            fprintf(p->pErr, "@cec: use -s immediately after reading a design, before synthesis.\n");
             return 1;
         }
         pSn->fCecSave = 1;
@@ -1805,10 +1824,10 @@ int Sn_CommandCec( Abc_Frame_t * pAbc, int argc, char ** argv )
     if ( (Status == 0 || Status == -1) && !fStop && !p->fMatchOnly ) Ret = 0;
     goto done;
 usage:
-    Abc_Print(-2, "usage: @cec -S | @cec [-M top] [-D def] [-F file] [-B box] [-L lib] [-G list] [-R list] [-O file] [-A ops] [-TC num] [-acubpmkenvh] [ref [impl]]\n"
+    Abc_Print(-2, "usage: @cec -s | @cec [-M top] [-D def] [-F file] [-B box] [-L lib] [-G list] [-R list] [-O file] [-A ops] [-TC num] [-acubpmkenvh] [ref [impl]]\n"
                   "\t          name-matched combinational equivalence of SN designs using &cec\n"
                   "\t          try a trailing _reg on unmatched FF and latch names after exact matches\n"
-                  "\t-S       : retain the current read for later checks, before synthesis\n"
+                  "\t-s       : retain the current read for later checks, before synthesis\n"
                   "\t-M <str> : select top module [default = design top]\n"
                   "\t-D <str> : HDL macro definition, repeatable\n"
                   "\t-F <str> : additional HDL source for each HDL operand, repeatable\n"
@@ -1819,6 +1838,7 @@ usage:
                   "\t-O <str> : write proved observation pairs to a new CSV file\n"
                   "\t-A <str> : reproduce @wrap_arith on a reference file with -m (mul[,add][,mod])\n"
                   "\t-T <num> : approximate proof time limit in seconds [default = 0, unlimited]\n"
+                  "\t           unfinished sweeps are discarded on timeout (legacy fallback may overrun)\n"
                   "\t-C <num> : SAT conflicts per node [default = 1000]\n"
                   "\t-a       : toggle lowering all native memories on both sides [default = no]\n"
                   "\t-c       : toggle same-clock multi-write lowering with -a [default = no]\n"
@@ -1833,7 +1853,8 @@ usage:
                   "\t-h       : print the command usage\n"
                   "\tref impl : HDL or binary SN. One file compares with current SN.\n"
                   "\t           No files compares saved and current SN (after @put for GIA edits).\n"
-                  "\tExample: @slang -s -p design.sv; @cec -S; @blast -c; &dc2; @put; @cec\n"
+                  "\t           Diagnostics can include design names even with set snprofile.\n"
+                  "\tExample: @slang -s -p design.sv; @cec -s; @blast -c; &dc2; @put; @cec\n"
                   "\tExample: @cec -M top -L cells.lib rtl.sv mapped.v\n");
 done:
     Sn_CecClosePoints(p);

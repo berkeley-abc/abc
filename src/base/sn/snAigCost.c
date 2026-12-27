@@ -19,6 +19,7 @@
 ***********************************************************************/
 #include "snAigCost.h"
 #include "snAigClass.h"
+#include "snStructure.h"
 #include "snBlast.h"
 #include "snCheck.h"
 #include "aig/gia/gia.h"
@@ -351,7 +352,7 @@ typedef struct Snac_Shift_t_
 typedef struct Snac_Profile_t_
 {
     st__table * pClasses;
-    unsigned * pSizes;
+    unsigned * pSizes, * pReps;
     sn_vec_t Shifts;
 } Snac_Profile_t;
 
@@ -370,6 +371,7 @@ static int Snac_ProfileModule( Snac_Profile_t * p, const sn_module_t * m, Gia_Ma
 {
     Sn_AigKey_t * key = Sn_AigClassAdd(p->pClasses,pGia,m->id);
     if ( !key ) return 0;
+    p->pReps[m->id] = key->Representative;
     ++p->pSizes[key->Representative];
     if ( !pConstBits ) return 1;
     sn_shift_use_t * uses = sn_shift_uses(m);
@@ -697,6 +699,25 @@ int Sn_AigCostComputeModuleLocal( const sn_design_t * pDesign, unsigned Module,
 
 /**Function*************************************************************
 
+  Synopsis    [Copies characterized data at identical local object IDs.]
+
+  Description [Each definition still owns its arrays. Occurrence counts
+               are computed independently after all local costs are known.]
+
+***********************************************************************/
+static int Snac_CopyLocal( Sn_AigCostModule_t * p, const Sn_AigCostModule_t * q )
+{
+    *p = *q;
+    p->pObjectAreas = (double *)Snac_Alloc(p->nObjects, sizeof(double));
+    p->pObjectLevels = (unsigned *)Snac_Alloc(p->nObjects, sizeof(unsigned));
+    if ( !p->pObjectAreas || !p->pObjectLevels ) return 0;
+    memcpy(p->pObjectAreas, q->pObjectAreas, p->nObjects * sizeof(double));
+    memcpy(p->pObjectLevels, q->pObjectLevels, p->nObjects * sizeof(unsigned));
+    return 1;
+}
+
+/**Function*************************************************************
+
   Synopsis    [Collects exact local costs and checked hierarchy totals.]
 
 ***********************************************************************/
@@ -705,6 +726,8 @@ int Sn_AigCostComputeMonitored( const sn_design_t * pDesign, unsigned Top, int f
 {
     FILE * out = monitor ? monitor->out : NULL;
     Snac_Profile_t Profile;
+    st__table * pStructures = NULL;
+    unsigned nReused = 0;
     memset(&Profile,0,sizeof(Profile));
     Sn_AigCost_t * p = NULL;
     Snac_Frame_t * pStack = NULL;
@@ -733,17 +756,30 @@ int Sn_AigCostComputeMonitored( const sn_design_t * pDesign, unsigned Top, int f
     {
         Profile.pClasses = st__init_table(Sn_AigKeyCompare,Sn_AigKeyHash);
         Profile.pSizes = (unsigned *)Snac_Alloc(p->nModules,sizeof(unsigned));
-        if ( !Profile.pClasses || !Profile.pSizes ) goto memory;
+        Profile.pReps = (unsigned *)Snac_Alloc(p->nModules,sizeof(unsigned));
+        if ( !Profile.pClasses || !Profile.pSizes || !Profile.pReps ) goto memory;
     }
     if ( !Snac_Order(pDesign,Top,pState,pStack,pOrder,&nOrder) ) goto hierarchy;
     if ( fAll ) for ( i = 0; i < p->nModules; ++i )
         if ( !Snac_Order(pDesign,i,pState,pStack,pOrder,&nOrder) ) goto hierarchy;
+    pStructures = st__init_table(Sn_StructCompare, Sn_StructHash);
     for ( i = 0; i < nOrder; ++i )
     {
         unsigned Id = pOrder[i];
+        const sn_module_t * m = sn_design_get_module_const(pDesign,Id);
         Sn_AigCostModule_t * pModule = p->pModules+Id;
+        // Shift profiling also records temporary, per-operator observations.
+        int fObserve = out && (m->type_objects[SN_SHL].size || m->type_objects[SN_SHR].size ||
+                                m->type_objects[SN_ASHL].size || m->type_objects[SN_ASHR].size);
+        unsigned Rep = fObserve ? Id : Sn_StructFind(pStructures, m, NULL, 0);
         if ( monitor ) sn_profile_progress(monitor,"characterize","definitions",i,nOrder);
-        if ( !Snac_Module(sn_design_get_module_const(pDesign,Id),pModule,FlopArea,SramArea,pError,nError,out ? &Profile : NULL) ) goto done;
+        if ( Rep != Id && p->pModules[Rep].Known )
+        {
+            if ( !Snac_CopyLocal(pModule, p->pModules+Rep) ) goto memory;
+            if ( out ) ++Profile.pSizes[Profile.pReps[Rep]];
+            ++nReused;
+        }
+        else if ( !Snac_Module(m,pModule,FlopArea,SramArea,pError,nError,out ? &Profile : NULL) ) goto done;
         if ( pModule->Known ) ++p->nCharacterized; else ++p->nOpaque;
         if ( p->MaxLevels < pModule->Levels ) p->MaxLevels = pModule->Levels;
         if ( !Snac_Add(&p->Ands,pModule->Ands) || !Snac_Add(&p->FlopBits,pModule->FlopBits) ||
@@ -772,6 +808,9 @@ int Sn_AigCostComputeMonitored( const sn_design_t * pDesign, unsigned Top, int f
         }
     }
     if ( out ) Snac_PrintProfile(&Profile,p,out,monitor->compact);
+    if ( out && nReused )
+        fprintf(out, "%s@aig_cost profile   %u definitions reused before AIG construction.\n",
+                sn_profile_prefix(monitor), nReused);
     *ppResult = p; p = NULL; ok = 1;
     goto done;
 memory:
@@ -781,6 +820,8 @@ hierarchy:
 overflow:
     Snac_Error(pError,nError,"AIG characterization occurrence/area overflow");
 done:
+    Sn_StructFree(pStructures);
+    free(Profile.pReps);
     Sn_AigClassesFree(Profile.pClasses); free(Profile.pSizes); sn_vec_destroy(&Profile.Shifts);
     free(pOrder); free(pStack); free(pState); Sn_AigCostFree(p);
     return ok;

@@ -43,11 +43,11 @@ typedef struct Sn_Man_t_ Sn_Man_t;
 struct Sn_Man_t_
 {
     sn_design_t *      pDesign;
-    int                fCecSave; // @cec -S requested before synthesis
+    int                fCecSave; // @cec -s requested before synthesis
     sn_design_t *      pCecSpec; // original SN, retained only on request
     sn_module_id_t     CecTop;
     Vec_Ptr_t *        vCecLower; // memory normalization steps in command order
-    int                CecWrap; // SN_WRAP_* operator hierarchy for @cec -H
+    int                CecWrap; // SN_WRAP_* operator hierarchy for @cec -m
     void *             pExtra;
     const Sn_ManExtraHooks_t * pExtraHooks;
     sn_module_id_t     Top;
@@ -74,6 +74,8 @@ struct Sn_Man_t_
     ABC_UINT64_T       BlastToken;
     sn_vec_t           TargetModels; // ordered source size/hash identities; independent of design-local model IDs
     ABC_UINT64_T       TargetGenlibSignature;
+    Vec_Str_t *        vTargetScl; // immutable mapping snapshot, including mixed-corner targets
+    int                TargetFlags;
 };
 
 extern uint64_t * Sn_DesignCountModuleOccurrences( const sn_design_t * pDesign, sn_module_id_t Top );

@@ -60,6 +60,7 @@ struct Cec_ManPat_t_
     int              nPatLitsMin;    // total number of literals in minimized recent patterns
     int              nPatLitsMinAll; // total number of literals in minimized all patterns
     int              nSeries;        // simulation series
+    abctime          TimeToStop;     // optional deadline for a timed miter
     int              fVerbose;       // verbose stats
     // runtime statistics
     abctime          timeFind;       // detecting the pattern  
@@ -89,6 +90,8 @@ struct Cec_ManSat_t_
     int              nRecycles;      // the number of times SAT solver was recycled
     int              nCallsSince;    // the number of calls since the last recycle
     Vec_Ptr_t *      vFanins;        // fanins of the CNF node
+    unsigned char *  pSuperMarks;    // visited polarities of each supergate node
+    Vec_Int_t        vSuperStack;    // DFS stack of literals
     // counter-examples
     Vec_Int_t *      vCex;           // the latest counter-example
     Vec_Int_t *      vVisits;        // temporary array for visited nodes  
@@ -116,7 +119,7 @@ struct Cec_ManSim_t_
     // parameters
     Gia_Man_t *      pAig;           // the AIG to be used for simulation
     Cec_ParSim_t *   pPars;          // simulation parameters 
-    Cec_ParLimit_t * pLimits;        // optional limits for the initial simulation rounds
+    Cec_ParLimit_t * pLimits;        // optional limits for simulation rounds
     int              nWords;         // the number of simulation words
     // recycable memory
     int *            pSimInfo;       // simulation information offsets
@@ -560,6 +563,8 @@ extern int                  Cec_ManSimClassesRefine( Cec_ManSim_t * p );
 extern int                  Cec_ManSimSimulateRound( Cec_ManSim_t * p, Vec_Ptr_t * vInfoCis, Vec_Ptr_t * vInfoCos );
 extern int                  Cec_ManSimSimulateRoundSavePhase( Cec_ManSim_t * p, Vec_Ptr_t * vInfoCis, Vec_Ptr_t * vInfoCos, unsigned * pSave );
 extern int                  Cec_ManSimRefineMappedFrame( Cec_ManSim_t * p, unsigned * pValues, Vec_Int_t * vLits, int iBase, int nWords );
+/*=== cecCore.c =============================================================*/
+extern Gia_Man_t *          Cec_ManSatSweepingInt( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSilent, Cec_ParLimit_t * pReport );
 /*=== cecIso.c ============================================================*/
 extern int *                Cec_ManDetectIsomorphism( Gia_Man_t * p );
 /*=== cecMan.c ============================================================*/
@@ -587,6 +592,7 @@ extern void                 Cec_ManSeqDeriveInfoInitRandom( Vec_Ptr_t * vInfo, G
 extern int                  Cec_ManCountNonConstOutputs( Gia_Man_t * pAig );
 extern int                  Cec_ManCheckNonTrivialCands( Gia_Man_t * pAig );
 /*=== cecSolve.c ============================================================*/
+extern void                 Cec_ManSatCollectSuper( Cec_ManSat_t * p, Gia_Obj_t * pRoot, int fUseMuxes );
 extern int                  Cec_ObjSatVarValue( Cec_ManSat_t * p, Gia_Obj_t * pObj );
 extern void                 Cec_ManSatSolve( Cec_ManPat_t * pPat, Gia_Man_t * pAig, Cec_ParSat_t * pPars, Vec_Int_t * vIdsOrig, Vec_Int_t * vMiterPairs, Vec_Int_t * vEquivPairs, int f0Proved );
 extern void                 Cec_ManSatSolveCSat( Cec_ManPat_t * pPat, Gia_Man_t * pAig, Cec_ParSat_t * pPars );

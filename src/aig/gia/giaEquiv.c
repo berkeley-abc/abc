@@ -935,6 +935,27 @@ void Gia_ManEquivUpdatePointers( Gia_Man_t * p, Gia_Man_t * pNew )
 
 /**Function*************************************************************
 
+  Synopsis    [Assigns the smallest mapped ID as the class representative.]
+
+  Description [Repeated IDs need no filtering.  Repeating an assignment
+  has no effect, and Gia_ManDeriveNexts orders the members by ID.]
+
+***********************************************************************/
+static inline void Gia_ManEquivSetClass( Gia_Man_t * p, Vec_Int_t * vClass, int fDfs )
+{
+    int i, Id, Repr;
+    assert( !fDfs || Vec_IntSize(vClass) > 1 );
+    if ( Vec_IntSize(vClass) < 2 )
+        return;
+    Repr = Vec_IntFindMin( vClass );
+    assert( !fDfs || Vec_IntFindMax(vClass) > Repr );
+    Vec_IntForEachEntry( vClass, Id, i )
+        if ( Id != Repr )
+            Gia_ObjSetRepr( p, Id, Repr );
+}
+
+/**Function*************************************************************
+
   Synopsis    [Removes pointers to the unmarked nodes..]
 
   Description []
@@ -948,7 +969,7 @@ void Gia_ManEquivDeriveReprs( Gia_Man_t * p, Gia_Man_t * pNew, Gia_Man_t * pFina
 {
     Vec_Int_t * vClass;
     Gia_Obj_t * pObj, * pObjNew;
-    int i, k, iNode, iRepr, iPrev;
+    int i, k;
     // start representatives
     pFinal->pReprs = ABC_CALLOC( Gia_Rpr_t, Gia_ManObjNum(pFinal) );
     for ( i = 0; i < Gia_ManObjNum(pFinal); i++ )
@@ -975,18 +996,9 @@ void Gia_ManEquivDeriveReprs( Gia_Man_t * p, Gia_Man_t * pNew, Gia_Man_t * pFina
             if ( !~pObj->Value )
                 continue;
             pObjNew = Gia_ManObj( pNew, Abc_Lit2Var(pObj->Value) );
-            Vec_IntPushUnique( vClass, Abc_Lit2Var(pObjNew->Value) );
+            Vec_IntPush( vClass, Abc_Lit2Var(pObjNew->Value) );
         }
-        if ( Vec_IntSize( vClass ) < 2 )
-            continue;
-        Vec_IntSort( vClass, 0 );
-        iRepr = iPrev = Vec_IntEntry( vClass, 0 );
-        Vec_IntForEachEntryStart( vClass, iNode, k, 1 )
-        {
-            Gia_ObjSetRepr( pFinal, iNode, iRepr );
-            assert( iPrev < iNode );
-            iPrev = iNode;
-        }
+        Gia_ManEquivSetClass( pFinal, vClass, 0 );
     }
     Vec_IntFree( vClass );
     pFinal->pNexts = Gia_ManDeriveNexts( pFinal );
@@ -1007,7 +1019,7 @@ Gia_Man_t * Gia_ManEquivRemapDfs( Gia_Man_t * p )
 {
     Gia_Man_t * pNew;
     Vec_Int_t * vClass;
-    int i, k, iNode, iRepr, iPrev;
+    int i, k;
     pNew = Gia_ManDupDfs( p );
     // start representatives
     pNew->pReprs = ABC_CALLOC( Gia_Rpr_t, Gia_ManObjNum(pNew) );
@@ -1022,16 +1034,8 @@ Gia_Man_t * Gia_ManEquivRemapDfs( Gia_Man_t * p )
     {
         Vec_IntClear( vClass );
         Gia_ClassForEachObj( p, i, k )
-            Vec_IntPushUnique( vClass, Abc_Lit2Var(Gia_ManObj(p, k)->Value) );
-        assert( Vec_IntSize( vClass ) > 1 );
-        Vec_IntSort( vClass, 0 );
-        iRepr = iPrev = Vec_IntEntry( vClass, 0 );
-        Vec_IntForEachEntryStart( vClass, iNode, k, 1 )
-        {
-            Gia_ObjSetRepr( pNew, iNode, iRepr );
-            assert( iPrev < iNode );
-            iPrev = iNode;
-        }
+            Vec_IntPush( vClass, Abc_Lit2Var(Gia_ManObj(p, k)->Value) );
+        Gia_ManEquivSetClass( pNew, vClass, 1 );
     }
     Vec_IntFree( vClass );
     pNew->pNexts = Gia_ManDeriveNexts( pNew );

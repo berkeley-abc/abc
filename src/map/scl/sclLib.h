@@ -828,6 +828,7 @@ extern SC_Lib *      Abc_SclReadLiberty( char * pFileName, int fVerbose, int fVe
 extern SC_Lib *      Abc_SclReadFromGenlib( void * pLib );
 extern SC_Lib *      Abc_SclReadFromStr( Vec_Str_t * vOut );
 extern SC_Lib *      Abc_SclReadFromFile( char * pFileName );
+extern Vec_Str_t *   Abc_SclWriteToStr( SC_Lib * p );
 extern void          Abc_SclWriteScl( char * pFileName, SC_Lib * p );
 extern void          Abc_SclWriteLiberty( char * pFileName, SC_Lib * p );
 extern int           Abc_SclMergeCollect( SC_Lib * pFirst, SC_Lib * pNext, SC_LibMerge * pMerge );

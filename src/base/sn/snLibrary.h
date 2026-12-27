@@ -134,21 +134,36 @@ static inline sn_library_t* sn_library_retain(sn_library_t* library)
         library->references++;
     return library;
 }
-static inline void sn_library_release(sn_library_t* library)
+
+/**Function*************************************************************
+
+  Synopsis    [Drops derived expressions without disturbing the parsed models.]
+
+***********************************************************************/
+static inline void sn_library_clear_compilation(sn_library_t* library)
 {
-    if (!library || --library->references)
-        return;
     if (library->functions)
         for (uint32_t cell_index = 0; cell_index < library->cell_count; cell_index++)
         {
             sn_expr_destroy(&library->functions[cell_index]);
             sn_expr_destroy(&library->transitions[cell_index]);
+            library->cells[cell_index].unsupported_reason = NULL;
         }
+    free(library->functions);
+    free(library->transitions);
+    library->functions = library->transitions = NULL;
+    library->unsupported_count = 0;
+    library->blast_scratch_count = 0;
+    library->compiled = false;
+}
+static inline void sn_library_release(sn_library_t* library)
+{
+    if (!library || --library->references)
+        return;
+    sn_library_clear_compilation(library);
     free(library->cells);
     free(library->pins);
     free(library->cell_buckets);
-    free(library->functions);
-    free(library->transitions);
     for (uint32_t index = 0; index < library->model_count; index++)
         sn_lib_destroy(library->models[index]);
     free(library->models);

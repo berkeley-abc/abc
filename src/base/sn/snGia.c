@@ -22,6 +22,7 @@
 #include "snBlast2.h"
 #include "snStitch.h"
 #include "snWireConst.h"
+#include "snStructure.h"
 ABC_NAMESPACE_IMPL_START
 
 /**Function*************************************************************
@@ -509,7 +510,9 @@ typedef struct Sn_GiaDef_t_
     sn_blast_plan_t Plan;
     Sn_GiaTemplate_t * pTemplate;
     struct Sn_GiaDef_t_ * pNext;
+    struct Sn_GiaDef_t_ * pShared; // optional template from an identical leaf
     // Topological SN modules have PI object IDs 0..nPins-1.
+    int nValues;
     uint8_t ** ppPins; // 0, 1, or 2 for an unknown bit. NULL for the generic plan.
     sn_vec_t Sites; // Constant bindings from the already planned parents.
     sn_module_id_t Id;
@@ -519,6 +522,7 @@ typedef struct Sn_GiaDef_t_
 typedef struct Sn_GiaCache_t_
 {
     sn_blast_cache_t Driver;
+    const sn_design_t * pDesign;
     Sn_GiaDef_t * pDefs;
     Vec_Int_t * vModules;
     Vec_Ptr_t * vFinished;
@@ -628,6 +632,7 @@ static Sn_GiaDef_t * Sn_GiaVariant( Sn_GiaDef_t * base, const sn_module_t * m, V
     for ( i = 1; i < nPins; ++i )
         v->ppPins[i] = v->ppPins[i-1] + sn_obj_width(m, (sn_obj_id_t)(i-1));
     v->Id = m->id;
+    v->nValues = Vec_StrSize(vKey);
     v->pNext = base->pNext;
     return base->pNext = v;
 }
@@ -673,7 +678,8 @@ static void Sn_GiaSelect( sn_blast_hier_t * p, Sn_GiaDef_t * base, const sn_modu
         for ( j = i+1; j < n && a[j].Hash == a[i].Hash; ++j ) {}
         // A single use needs no template. With a spare plan we can still
         // pass its constants to children of an inlined wrapper.
-        if ( j-i == 1 && !m->type_objects[SN_INST].size ) continue;
+        if ( j-i == 1 && !m->type_objects[SN_INST].size &&
+             !(p->options.structural_reuse && base->Refs == 1 && m->obj_types.size <= 512) ) continue;
         for ( k = 4; k && j-i > Best[k-1].Count; --k )
             if ( k < 4 ) Best[k] = Best[k-1];
         if ( k < 4 ) { Best[k].Start = i; Best[k].Count = j-i; }
@@ -688,6 +694,7 @@ static void Sn_GiaSelect( sn_blast_hier_t * p, Sn_GiaDef_t * base, const sn_modu
             sn_obj_id_t Inst = sn_vec_at(sn_obj_id_t, &parent->type_objects[SN_INST], a[i].Index);
             int Size = Sn_GiaKey(c->vKey, d, parent, Inst);
             if ( !Size ) continue;
+            if ( n == 1 && !m->type_objects[SN_INST].size && Size > 4096 ) continue;
             if ( !v && !(v = Sn_GiaVariant(base, m, c->vKey)) ) break;
             if ( memcmp(v->ppPins[0], Vec_StrArray(c->vKey), Size) ) continue;
             d->Plan.children[a[i].Index] = &v->Plan;
@@ -783,6 +790,37 @@ static int Sn_GiaPlan( sn_blast_hier_t * p, sn_module_id_t Top, Vec_Ptr_t * vOrd
 
 /**Function*************************************************************
 
+  Synopsis    [Groups single-use leaf definitions across module IDs.]
+
+  Description [Use one generic or constant-specialized plan per leaf.
+               Match all constant PI assignments before sharing. Build
+               shared leaves first and rebind every occurrence separately.]
+
+***********************************************************************/
+static void Sn_GiaShareLeaves( Sn_GiaCache_t * p, sn_module_id_t Top, Vec_Ptr_t * vOrder )
+{
+    st__table * pClasses = st__init_table(Sn_StructCompare, Sn_StructHash);
+    int Id, i;
+    Vec_IntForEachEntry(p->vModules, Id, i)
+    {
+        Sn_GiaDef_t * d = p->pDefs + Id, * r;
+        const sn_module_t * m;
+        sn_module_id_t Rep;
+        if ( !d->Refs && d->pNext ) d = d->pNext;
+        if ( (sn_module_id_t)Id == Top || d->Refs != 1 || d->pNext || d->Plan.children ) continue;
+        m = sn_design_get_module_const(p->pDesign, Id);
+        Rep = Sn_StructFind(pClasses, m, d->ppPins ? d->ppPins[0] : NULL, d->nValues);
+        if ( Rep == (sn_module_id_t)Id ) continue;
+        r = p->pDefs + Rep;
+        if ( d->ppPins ) r = r->pNext;
+        d->pShared = r;
+        if ( r->Refs++ == 1 ) Vec_PtrPush(vOrder, r);
+    }
+    Sn_StructFree(pClasses);
+}
+
+/**Function*************************************************************
+
   Synopsis    [Records the consecutive terminal groups in a collapsed child.]
 
 ***********************************************************************/
@@ -832,7 +870,8 @@ static sn_blast_hier_frame_t * Sn_GiaAttach( sn_blast_hier_frame_t * pParent, sn
 {
     sn_blast_hier_t * h = pParent->hierarchy;
     Sn_GiaCache_t * p = (Sn_GiaCache_t *)h->cache;
-    Sn_GiaDef_t * d = (Sn_GiaDef_t *)pPlan;
+    Sn_GiaDef_t * site = (Sn_GiaDef_t *)pPlan;
+    Sn_GiaDef_t * d = site->pShared ? site->pShared : site;
     Sn_GiaTemplate_t * t = d->pTemplate;
     Sn_GiaUse_t * u;
     sn_blast_boundary_t * b = h->boundary;
@@ -874,7 +913,11 @@ static sn_blast_hier_frame_t * Sn_GiaAttach( sn_blast_hier_frame_t * pParent, sn
         sn_blast_occurrence_t * e = sn_vec_push(sn_blast_occurrence_t, &b->occurrences);
         *e = sn_vec_at(sn_blast_occurrence_t, &t->Boundary.occurrences, i);
         e->parent_occurrence = i ? e->parent_occurrence + u->Frame.occurrence : pParent->occurrence;
-        if ( !i ) e->parent_inst = Inst;
+        if ( !i )
+        {
+            e->parent_inst = Inst;
+            e->module = site->Id;
+        }
     }
     h->occurrence_count = (uint32_t)b->occurrences.size;
     for ( i = 0; i < t->Boundary.primitives.size; ++i )
@@ -1162,6 +1205,7 @@ Gia_Man_t * Sn_DesignToGiaCached( const sn_design_t * pDesign, sn_module_id_t To
          pOptions->port_constant || pOptions->abstract_mul_operators )
         return NULL;
     memset(&Cache, 0, sizeof(Cache));
+    Cache.pDesign = pDesign;
     Cache.Driver.attach = Sn_GiaAttach;
     Cache.Driver.output = Sn_GiaOutput;
     Cache.Driver.expand = Sn_GiaExpand;
@@ -1183,6 +1227,7 @@ Gia_Man_t * Sn_DesignToGiaCached( const sn_design_t * pDesign, sn_module_id_t To
     vOrder = Vec_PtrAlloc( 32 );
     if ( !Cache.Driver.active || !Cache.Driver.shifts || !Cache.pDefs ) goto cleanup;
     if ( !Sn_GiaPlan(&Plan, Top, vOrder) ) goto cleanup;
+    if ( pOptions->structural_reuse ) Sn_GiaShareLeaves(&Cache, Top, vOrder);
     pResult->Definitions = Vec_IntSize(Cache.vModules);
     Options = *pOptions;
     Options.profile = NULL;

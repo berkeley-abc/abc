@@ -356,6 +356,19 @@ void Cec_ManSimulation( Gia_Man_t * pAig, Cec_ParSim_t * pPars )
 ***********************************************************************/
 Gia_Man_t * Cec_ManSatSweeping( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSilent )
 {
+    return Cec_ManSatSweepingInt( pAig, pPars, fSilent, NULL );
+}
+
+/**Function*************************************************************
+
+  Synopsis    [Sweeps with an optional deadline for reporting open pairs.]
+
+  Description [Keep the report deadline separate from the caller's limits
+  because these also select the conflict escalation and fallback policy.]
+
+***********************************************************************/
+Gia_Man_t * Cec_ManSatSweepingInt( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSilent, Cec_ParLimit_t * pReport )
+{
     int fOutputResult = 0;
     Cec_ParSat_t ParsSat, * pParsSat = &ParsSat;
     Cec_ParSim_t ParsSim, * pParsSim = &ParsSim;
@@ -363,7 +376,7 @@ Gia_Man_t * Cec_ManSatSweeping( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSil
     Cec_ManFra_t * p;
     Cec_ManSim_t * pSim;
     Cec_ManPat_t * pPat;
-    int i, fTimeOut = 0, nMatches = 0;
+    int i, Status, fTimeOut = 0, nMatches = 0;
     abctime clk, clk2, clkTotal = Abc_Clock();
     if ( pPars->fVerbose )
         printf( "Simulating %d words for %d rounds. SAT solving with %d conflicts.\n", pPars->nWords, pPars->nRounds, pPars->nBTLimit );
@@ -398,24 +411,27 @@ Gia_Man_t * Cec_ManSatSweeping( Gia_Man_t * pAig, Cec_ParFra_t * pPars, int fSil
     pParsSim->fDualOut    = pPars->fDualOut;
     pParsSim->fVerbose    = pPars->fVerbose;
     pSim = Cec_ManSimStart( pIni, pParsSim );
-    // Check limits during initial simulation only for callers using a cooperative stop scope.
-    if ( pPars->pLimits && Util_StopGet().test )
+    // Timed reports and cooperative stop scopes can interrupt simulation.
+    if ( pReport )
+        pSim->pLimits = pReport;
+    else if ( pPars->pLimits && Util_StopGet().test )
         pSim->pLimits = pPars->pLimits;
     // SAT solving
     Cec_ManSatSetDefaultParams( pParsSat );
     pParsSat->nBTLimit = pPars->nBTLimit;
-    pParsSat->pLimits = pPars->pLimits;
+    pParsSat->pLimits = pReport ? pReport : pPars->pLimits;
     pParsSat->pEffort = pPars->pEffort;
     pParsSat->fVerbose = pPars->fVeryVerbose;
     // simulation patterns
     pPat = Cec_ManPatStart();
-    //pPat->fVerbose = pPars->fVeryVerbose;
+    if ( pReport )
+        pPat->TimeToStop = pReport->TimeToStop;
 
     // start equivalence classes
 clk = Abc_Clock();
     if ( p->pAig->pReprs == NULL )
     {
-        int Status = Cec_ManSimClassesPrepare(pSim, -1);
+        Status = Cec_ManSimClassesPrepare(pSim, -1);
         if ( Status == 0 && !p->pAig->nSimWords )
             Status = Cec_ManSimClassesRefine(pSim);
         if ( Status < 0 )
@@ -443,7 +459,14 @@ p->timeSim += Abc_Clock() - clk;
 //            p->pAig->pIso = Cec_ManDetectIsomorphism( p->pAig );
 //            Gia_ManEquivTransform( p->pAig, 1 );
         }
-        pSrm = Cec_ManFraSpecReduction( p ); 
+        if ( Cec_ManIsStopped(pSim->pLimits) ) { fTimeOut = 1; break; }
+        pSrm = Cec_ManFraSpecReduction( p );
+        if ( Cec_ManIsStopped(pSim->pLimits) )
+        {
+            Gia_ManStop( pSrm );
+            fTimeOut = 1;
+            break;
+        }
 
 //        Gia_AigerWrite( pSrm, "gia_srm.aig", 0, 0, 0 );
 
@@ -481,14 +504,17 @@ clk = Abc_Clock();
                 pPars->fUseProvedIds ? NULL : p->vXorNodes,
                 pPars->fUseProvedIds ? NULL : pAig->vIdsEquiv, 0 );
 p->timeSat += Abc_Clock() - clk;
-        if ( Cec_ManFraClassesUpdate( p, pSim, pPat, pSrm ) )
+        Status = Cec_ManIsStopped(pSim->pLimits) ? -1 : Cec_ManFraClassesUpdate( p, pSim, pPat, pSrm );
+        Gia_ManStop( pSrm );
+        if ( Status > 0 )
         {
-            Gia_ManStop( pSrm );
             Gia_ManStop( p->pAig );
             p->pAig = NULL;
             goto finalize;
         }
-        Gia_ManStop( pSrm );
+        // On interruption discard candidates and return the last complete
+        // miter. In particular, never reduce with a partial SAT batch.
+        if ( Status < 0 || Cec_ManIsStopped(pSim->pLimits) ) { fTimeOut = 1; break; }
 
         // A speculative SAT proof can depend on another proposed equality.
         // Record only the pairs accepted after failed dependencies have been

@@ -224,47 +224,42 @@ void Cec_AddClausesSuper( Cec_ManSat_t * p, Gia_Obj_t * pNode, Vec_Ptr_t * vSupe
 
 /**Function*************************************************************
 
-  Synopsis    [Collects the supergate.]
+  Synopsis    [Collects distinct signed leaves in first-visit DFS order.]
 
-  Description []
-               
-  SideEffects []
-
-  SeeAlso     []
+  Description [Visit a shared positive subtree just once. The complemented
+  literal of the same node is a separate leaf. Clear only touched marks.]
 
 ***********************************************************************/
-void Cec_CollectSuper_rec( Gia_Obj_t * pObj, Vec_Ptr_t * vSuper, int fFirst, int fUseMuxes )
+void Cec_ManSatCollectSuper( Cec_ManSat_t * p, Gia_Obj_t * pRoot, int fUseMuxes )
 {
-    // if the new node is complemented or a PI, another gate begins
-    if ( Gia_IsComplement(pObj) || Gia_ObjIsCi(pObj) || 
-         (!fFirst && Gia_ObjValue(pObj) > 1) || 
-         (fUseMuxes && Gia_ObjIsMuxType(pObj)) )
+    Gia_Obj_t * pObj;
+    int i, Id, Lit, Mask;
+    assert( !Gia_IsComplement(pRoot) && Gia_ObjIsAnd(pRoot) );
+    if ( !p->pSuperMarks )
+        p->pSuperMarks = ABC_CALLOC( unsigned char, Gia_ManObjNum(p->pAig) );
+    Vec_PtrClear( p->vFanins );
+    Vec_IntClear( p->vVisits );
+    Vec_IntPush( &p->vSuperStack, Gia_ObjToLit(p->pAig, pRoot) );
+    while ( Vec_IntSize(&p->vSuperStack) )
     {
-        Vec_PtrPushUnique( vSuper, pObj );
-        return;
+        Lit = Vec_IntPop( &p->vSuperStack );
+        Id = Abc_Lit2Var( Lit );
+        Mask = 1 << Abc_LitIsCompl(Lit);
+        if ( p->pSuperMarks[Id] & Mask )
+            continue;
+        if ( !p->pSuperMarks[Id] )
+            Vec_IntPush( p->vVisits, Id );
+        p->pSuperMarks[Id] |= Mask;
+        pObj = Gia_ManObj( p->pAig, Id );
+        if ( Abc_LitIsCompl(Lit) || Gia_ObjIsCi(pObj) ||
+             (pObj != pRoot && Gia_ObjValue(pObj) > 1) ||
+             (fUseMuxes && Gia_ObjIsMuxType(pObj)) )
+            Vec_PtrPush( p->vFanins, Gia_NotCond(pObj, Abc_LitIsCompl(Lit)) );
+        else
+            Vec_IntPushTwo( &p->vSuperStack, Gia_ObjFaninLit1(pObj, Id), Gia_ObjFaninLit0(pObj, Id) );
     }
-    // go through the branches
-    Cec_CollectSuper_rec( Gia_ObjChild0(pObj), vSuper, 0, fUseMuxes );
-    Cec_CollectSuper_rec( Gia_ObjChild1(pObj), vSuper, 0, fUseMuxes );
-}
-
-/**Function*************************************************************
-
-  Synopsis    [Collects the supergate.]
-
-  Description []
-               
-  SideEffects []
-
-  SeeAlso     []
-
-***********************************************************************/
-void Cec_CollectSuper( Gia_Obj_t * pObj, int fUseMuxes, Vec_Ptr_t * vSuper )
-{
-    assert( !Gia_IsComplement(pObj) );
-    assert( !Gia_ObjIsCi(pObj) );
-    Vec_PtrClear( vSuper );
-    Cec_CollectSuper_rec( pObj, vSuper, 1, fUseMuxes );
+    Vec_IntForEachEntry( p->vVisits, Id, i )
+        p->pSuperMarks[Id] = 0;
 }
 
 /**Function*************************************************************
@@ -340,7 +335,7 @@ void Cec_CnfNodeAddToSolver( Cec_ManSat_t * p, Gia_Obj_t * pObj )
         }
         else
         {
-            Cec_CollectSuper( pNode, fUseMuxes, p->vFanins );
+            Cec_ManSatCollectSuper( p, pNode, fUseMuxes );
             Vec_PtrForEachEntry( Gia_Obj_t *, p->vFanins, pFanin, k )
                 Cec_ObjAddToFrontier( p, Gia_Regular(pFanin), vFrontier );
             Cec_AddClausesSuper( p, pNode, p->vFanins );
@@ -753,6 +748,8 @@ void Cec_ManSatSolve( Cec_ManPat_t * pPat, Gia_Man_t * pAig, Cec_ParSat_t * pPar
     pProgress = Bar_ProgressStart( stdout, Gia_ManPoNum(pAig) );
     Gia_ManForEachCo( pAig, pObj, i )
     {
+        if ( pPat && pPat->TimeToStop && !(i & 255) && Abc_Clock() >= pPat->TimeToStop )
+            break;
         if ( Gia_ObjIsConst0(Gia_ObjFanin0(pObj)) )
         {
             status = !Gia_ObjFaninC0(pObj);

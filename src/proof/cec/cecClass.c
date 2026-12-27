@@ -261,58 +261,93 @@ void Cec_ManSimClassCreate( Gia_Man_t * p, Vec_Int_t * vClass )
 
 /**Function*************************************************************
 
-  Synopsis    [Refines one equivalence class.]
+  Synopsis    [Groups the remaining members of a splitting simulation class.]
 
-  Description []
-               
-  SideEffects []
-
-  SeeAlso     []
+  Description [Keep the first and last IDs in each slot.  Normalize the
+  phase and mix all words, including high bits of sparse signatures.
+  Full comparisons settle collisions and the first ID remains the head.]
 
 ***********************************************************************/
-static ABC_THREAD_LOCAL int s_Count = 0;
-
-int Cec_ManSimClassRefineOne_rec( Cec_ManSim_t * p, int i )
+static int Cec_ManSimClassPartition( Cec_ManSim_t * p )
 {
-    unsigned * pSim0, * pSim1;
-    int Ent;
-    s_Count++;
-    Vec_IntClear( p->vClassOld );
-    Vec_IntClear( p->vClassNew );
-    Vec_IntPush( p->vClassOld, i );
-    pSim0 = Cec_ObjSim(p, i);
-    Gia_ClassForEachObj1( p->pAig, i, Ent )
+    int Id, i, w, Repr, * pBins, nBins = 16, Count = 0;
+    while ( nBins < 2 * Vec_IntSize(p->vClassNew) )
+        nBins *= 2;
+    Vec_IntFill( p->vClassOld, 2 * nBins, 0 );
+    pBins = Vec_IntArray( p->vClassOld );
+    Vec_IntForEachEntry( p->vClassNew, Id, i )
     {
-        pSim1 = Cec_ObjSim(p, Ent);
-        if ( Cec_ManSimCompareEqual( pSim0, pSim1, p->nWords ) )
-            Vec_IntPush( p->vClassOld, Ent );
+        unsigned * pSig = Cec_ObjSim( p, Id );
+        unsigned Mask = 0u - (pSig[0] & 1), Hash = 0;
+        int Slot;
+        for ( w = 0; w < p->nWords; w++ )
+            Hash = (Hash ^ (pSig[w] ^ Mask)) * 16777619u;
+        Hash ^= Hash >> 16;
+        Hash *= 0x9e3779b9u;
+        Slot = (Hash ^ (Hash >> 16)) & (nBins - 1);
+        while ( (Repr = pBins[2 * Slot]) &&
+                !Cec_ManSimCompareEqual(pSig, Cec_ObjSim(p, Repr), p->nWords) )
+            Slot = (Slot + 1) & (nBins - 1);
+        if ( Repr )
+        {
+            Gia_ObjSetRepr( p->pAig, Id, Repr );
+            Gia_ObjSetNext( p->pAig, pBins[2 * Slot + 1], Id );
+        }
         else
         {
-            Vec_IntPush( p->vClassNew, Ent );
-            if ( p->pBestState )
-                Cec_ManSimCompareEqualScore( pSim0, pSim1, p->nWords, p->pScores );
+            Count++;
+            pBins[2 * Slot] = Id;
+            Gia_ObjSetRepr( p->pAig, Id, GIA_VOID );
         }
+        pBins[2 * Slot + 1] = Id;
+        Gia_ObjSetNext( p->pAig, Id, 0 );
     }
-    if ( Vec_IntSize( p->vClassNew ) == 0 )
-        return 0;
-    Cec_ManSimClassCreate( p->pAig, p->vClassOld );
-    Cec_ManSimClassCreate( p->pAig, p->vClassNew );
-    if ( Vec_IntSize(p->vClassNew) > 1 )
-        return 1 + Cec_ManSimClassRefineOne_rec( p, Vec_IntEntry(p->vClassNew,0) );
-    return 1;
+    return Count;
 }
-int Cec_ManSimClassRefineOne_( Cec_ManSim_t * p, int i )
-{
-    int Res;
-    s_Count = 0;
-    Res = Cec_ManSimClassRefineOne_rec( p, i );
-    if ( s_Count > 10 )
-    printf( "%d ", s_Count );
-    return Res;
-}
+
+/**Function*************************************************************
+
+  Synopsis    [Refines one equivalence class and counts the splits.]
+
+  Description [Leave a stable class untouched. Keep the original pivot
+  order when scoring, since each failed comparison contributes a score.]
+
+***********************************************************************/
 int Cec_ManSimClassRefineOne( Cec_ManSim_t * p, int i )
 {
-    return Cec_ManSimClassRefineOne_rec( p, i );
+    int Ent, Tail, Count = 0;
+    for ( ;; )
+    {
+        unsigned * pSim0 = Cec_ObjSim( p, i );
+        Tail = i;
+        Vec_IntClear( p->vClassNew );
+        Gia_ClassForEachObj1( p->pAig, i, Ent )
+        {
+            unsigned * pSim1 = Cec_ObjSim( p, Ent );
+            if ( Cec_ManSimCompareEqual(pSim0, pSim1, p->nWords) )
+            {
+                if ( Vec_IntSize(p->vClassNew) )
+                    Gia_ObjSetNext( p->pAig, Tail, Ent );
+                Tail = Ent;
+            }
+            else
+            {
+                Vec_IntPush( p->vClassNew, Ent );
+                if ( p->pBestState )
+                    Cec_ManSimCompareEqualScore( pSim0, pSim1, p->nWords, p->pScores );
+            }
+        }
+        if ( !Vec_IntSize(p->vClassNew) )
+            return Count;
+        Gia_ObjSetNext( p->pAig, Tail, 0 );
+        if ( !p->pBestState && Vec_IntSize(p->vClassNew) > 8 )
+            return Count + Cec_ManSimClassPartition( p );
+        Cec_ManSimClassCreate( p->pAig, p->vClassNew );
+        Count++;
+        if ( Vec_IntSize(p->vClassNew) == 1 )
+            return Count;
+        i = Vec_IntEntry( p->vClassNew, 0 );
+    }
 }
 
 static void Cec_ManSimLoadMappedValue( Cec_ManSim_t * p, int ObjId,
@@ -793,7 +828,9 @@ static int Cec_ManSimSimulateRoundInt( Cec_ManSim_t * p, Vec_Ptr_t * vInfoCis, V
     }
     Gia_ManForEachObj1( p->pAig, pObj, i )
     {
-        if ( Gia_ObjIsCi(pObj) ) 
+        if ( !(i & 0xffff) && Cec_ManIsStopped(p->pLimits) )
+            return -1;
+        if ( Gia_ObjIsCi(pObj) )
         {
             if ( Gia_ObjValue(pObj) == 0 )
             {
@@ -989,7 +1026,9 @@ void Cec_ManSimCreateInfo( Cec_ManSim_t * p, Vec_Ptr_t * vInfoCis, Vec_Ptr_t * v
 int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
 {
     Gia_Obj_t * pObj;
-    int i;
+    int i, Status;
+    if ( Cec_ManIsStopped(p->pLimits) )
+        return -1;
     assert( p->pAig->pReprs == NULL );
     // allocate representation
     p->pAig->pReprs = ABC_CALLOC( Gia_Rpr_t, Gia_ManObjNum(p->pAig) );
@@ -1025,8 +1064,9 @@ int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
         //Cec_ManSimCreateInfo( p, p->vCiSimInfo, p->vCoSimInfo );
         for ( i = 0; i < Gia_ManCiNum(p->pAig); i++ )
             memmove( Vec_PtrEntry(p->vCiSimInfo, i), Vec_WrdEntryP(p->pAig->vSimsPi, i*p->pAig->nSimWords), sizeof(word)*p->pAig->nSimWords );
-        if ( Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo ) )
-            return 1;
+        Status = Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo );
+        if ( Status )
+            return Status;
         if ( p->pPars->fVerbose )
             Gia_ManEquivPrintClasses( p->pAig, 0, Cec_MemUsage(p) );
     }
@@ -1041,8 +1081,9 @@ int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
                 if ( Cec_ManIsStopped(p->pLimits) )
                     return -1;
                 Cec_ManSimCreateInfo( p, p->vCiSimInfo, p->vCoSimInfo );
-                if ( Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo ) )
-                    return 1;
+                Status = Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo );
+                if ( Status )
+                    return Status;
             }
             p->nWords = 2 * p->nWords + 1;
         }
@@ -1064,7 +1105,7 @@ int Cec_ManSimClassesPrepare( Cec_ManSim_t * p, int LevelMax )
 ***********************************************************************/
 int Cec_ManSimClassesRefine( Cec_ManSim_t * p )
 {
-    int i;
+    int i, Status;
     Gia_ManCreateValueRefs( p->pAig );
     p->nWords = p->pPars->nWords;
     for ( i = 0; i < p->pPars->nRounds; i++ )
@@ -1074,8 +1115,9 @@ int Cec_ManSimClassesRefine( Cec_ManSim_t * p )
         if ( (i % (p->pPars->nRounds / 5)) == 0 && p->pPars->fVerbose )
             Gia_ManEquivPrintClasses( p->pAig, 0, Cec_MemUsage(p) );
         Cec_ManSimCreateInfo( p, p->vCiSimInfo, p->vCoSimInfo );
-        if ( Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo ) )
-            return 1;
+        Status = Cec_ManSimSimulateRound( p, p->vCiSimInfo, p->vCoSimInfo );
+        if ( Status )
+            return Status;
     }
     if ( p->pPars->fVerbose )
         Gia_ManEquivPrintClasses( p->pAig, 0, Cec_MemUsage(p) );

@@ -642,11 +642,21 @@ static void Abc_SclWriteLibrary( Vec_Str_t * vOut, SC_Lib * p, int nExtra, int f
     Vec_StrPutI( vOut, n_valid_cells + nExtra );
     Abc_SclWriteLibraryCellsOnly( vOut, p, fUsePrefix ? 1 : 0 );
 }
+
+/**Function*************************************************************
+
+  Synopsis    [Serializes the normalized SCL library into an owned buffer.]
+
+***********************************************************************/
+Vec_Str_t * Abc_SclWriteToStr( SC_Lib * p )
+{
+    Vec_Str_t * vOut = Vec_StrAlloc( 10000 );
+    Abc_SclWriteLibrary( vOut, p, 0, 0 );
+    return vOut;
+}
 void Abc_SclWriteScl( char * pFileName, SC_Lib * p )
 {
-    Vec_Str_t * vOut;
-    vOut = Vec_StrAlloc( 10000 );
-    Abc_SclWriteLibrary( vOut, p, 0, 0 );
+    Vec_Str_t * vOut = Abc_SclWriteToStr( p );
     if ( Vec_StrSize(vOut) > 0 )
     {
         FILE * pFile = fopen( pFileName, "wb" );

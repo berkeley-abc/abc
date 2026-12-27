@@ -124,6 +124,7 @@ typedef struct sn_blast_options_t
     int (*port_constant)(void*, const sn_module_t*, sn_obj_id_t, uint32_t);
     void* port_context;
     bool narrow_shifts; // An observer of complete words needs every bit in both @blast2 passes.
+    bool structural_reuse; // @blast -g -s, also group identical single-use leaves
     uint8_t* shift_results; // Optional per-object array for single-master characterization.
 } sn_blast_options_t;
 
@@ -131,7 +132,7 @@ static inline sn_blast_options_t sn_blast_default_options(void)
 {
     sn_blast_options_t options = {SN_BLAST_MUL_BAUGH_WOOLEY, false, true, true, true, true, true, false, true,
                                   SN_BLAST_COMB, false, false, false, false, false, NULL, NULL, NULL, NULL, NULL,
-                                  NULL, NULL, false, false, false, NULL, NULL, NULL, NULL, true, NULL};
+                                  NULL, NULL, false, false, false, NULL, NULL, NULL, NULL, true, false, NULL};
     return options;
 }
 

@@ -195,20 +195,24 @@ clk = Abc_Clock();
     vInfo = Cec_ManPatCollectPatterns( pPat, Gia_ManCiNum(p->pAig), pSim->nWords );
 p->timePat += Abc_Clock() - clk;
 clk = Abc_Clock();
-    if ( vInfo != NULL )
+    if ( vInfo == NULL )
+        return -1;
+    Gia_ManCreateValueRefs( p->pAig );
+    for ( i = 0; i < pPat->nSeries; i++ )
     {
-        Gia_ManCreateValueRefs( p->pAig );
-        for ( i = 0; i < pPat->nSeries; i++ )
+        int Status = -1;
+        if ( !Cec_ManIsStopped(pSim->pLimits) )
         {
             Cec_ManFraCreateInfo( pSim, pSim->vCiSimInfo, vInfo, i );
-            if ( Cec_ManSimSimulateRound( pSim, pSim->vCiSimInfo, pSim->vCoSimInfo ) )
-            {
-                Vec_PtrFree( vInfo );
-                return 1;
-            }
+            Status = Cec_ManSimSimulateRound( pSim, pSim->vCiSimInfo, pSim->vCoSimInfo );
         }
-        Vec_PtrFree( vInfo );
+        if ( Status )
+        {
+            Vec_PtrFree( vInfo );
+            return Status;
+        }
     }
+    Vec_PtrFree( vInfo );
 p->timeSim += Abc_Clock() - clk;
     assert( Vec_IntSize(p->vXorNodes) == 2*Gia_ManCoNum(pNew) );
     // mark the transitive fanout of failed nodes
