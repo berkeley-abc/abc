@@ -58,7 +58,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <map>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -97,6 +96,7 @@
 #include "slang/util/OS.h"
 #include "slang/diagnostics/DeclarationsDiags.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
+#include "slang/diagnostics/LookupDiags.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/text/Glob.h"
 #include "slang/text/SourceManager.h"
@@ -13833,55 +13833,114 @@ static bool check_merged_ansi_ports(const InstanceBodySymbol& body)
     return true;
 }
 
-// -c -x accepts a module or package that several files define identically (for example pickled copies of one
-// source). A copy only counts as identical when its context is too: the other top-level items of its compilation
-// unit (parameters, typedefs, imports) can change what the definition means. Definitions in different libraries
-// and a package that shares a name with a module do not conflict. Any other duplicate stays an error because the
-// winner would depend on file order.
-static bool check_duplicate_definitions(driver::Driver& driver)
+// Only waive Slang's duplicate diagnostic for matching top-level declarations in -c -x.
+// Use the actual pair reported by Slang: scope, library and namespace are already resolved.
+static void report_approximate_compilation(driver::Driver& driver, Compilation& compilation)
 {
     struct Definition
     {
-        const syntax::SyntaxTree* tree;
-        std::string text;
+        const syntax::ModuleDeclarationSyntax* declaration;
+        const parsing::ParserMetadata::Node* directives;
     };
-    std::map<std::tuple<const SourceLibrary*, bool, std::string>, Definition> first;
-    std::unordered_map<const syntax::SyntaxTree*, std::string> contexts;
-    auto context_of = [&](const syntax::SyntaxTree* tree) -> const std::string& {
-        auto [it, added] = contexts.try_emplace(tree);
+    std::unordered_map<SourceLocation, Definition> definitions;
+    using Context = std::vector<const syntax::SyntaxNode*>;
+    std::unordered_map<const syntax::SyntaxNode*, Context> contexts;
+    auto context_of = [&](const syntax::SyntaxNode* unit) -> const Context& {
+        auto [it, added] = contexts.try_emplace(unit);
         if (added)
-            for (const auto* member : tree->root().as<syntax::CompilationUnitSyntax>().members)
+            for (const auto* member : unit->as<syntax::CompilationUnitSyntax>().members)
                 if (member && !syntax::ModuleDeclarationSyntax::isKind(member->kind))
-                    it->second += member->toString();
+                    it->second.push_back(member);
         return it->second;
     };
-    bool ok = true;
-    for (const auto& tree : driver.syntaxTrees)
-    {
-        const auto& root = tree->root();
-        if (root.kind != syntax::SyntaxKind::CompilationUnit)
-            continue;
-        for (const auto* member : root.as<syntax::CompilationUnitSyntax>().members)
-        {
-            if (!member || !syntax::ModuleDeclarationSyntax::isKind(member->kind))
-                continue;
-            const auto& declaration = member->as<syntax::ModuleDeclarationSyntax>();
-            std::string name(declaration.header->name.valueText());
-            auto key = std::make_tuple(tree->getSourceLibrary(), member->kind == syntax::SyntaxKind::PackageDeclaration,
-                                       name);
-            auto [it, inserted] = first.try_emplace(key, Definition{tree.get(), declaration.toString()});
-            if (inserted)
-                continue;
-            if (it->second.text != declaration.toString() ||
-                (it->second.tree != tree.get() && context_of(it->second.tree) != context_of(tree.get())))
+
+    TranslateOffCache translate_off(&driver.sourceManager);
+    auto trivia_of = [&](const syntax::SyntaxNode& root) {
+        // The first token carries everything before the definition (headers, `define, `include); skip it.
+        std::string text;
+        bool first = true;
+        auto walk = [&](auto& self, const syntax::SyntaxNode& node) -> void {
+            for (size_t i = 0; i < node.getChildCount(); i++)
             {
-                std::fprintf(stderr, "sn-slang: error: '%s' is defined differently in more than one file\n",
-                             name.c_str());
-                ok = false;
+                if (const auto* child = node.childNode(i))
+                {
+                    self(self, *child);
+                    continue;
+                }
+                auto token = node.childToken(i);
+                if (!token)
+                    continue;
+                if (first)
+                {
+                    first = false;
+                    continue;
+                }
+                // Keep the token position: the same comment on a different case can change the logic.
+                text += '\0';
+                // A relative memory file is resolved from the call site, including in included files.
+                if (token.rawText() == "$readmemh" || token.rawText() == "$readmemb")
+                    text += driver.sourceManager.getFullPath(token.location().buffer()).parent_path().generic_string();
+                for (const auto& trivia : token.trivia())
+                {
+                    if (trivia.kind == parsing::TriviaKind::Whitespace || trivia.kind == parsing::TriviaKind::EndOfLine)
+                        continue;
+                    text += char('A' + int(trivia.kind));
+                    if (const auto* syntax = trivia.syntax())
+                        text += syntax->toString();
+                    else
+                        text += trivia.getRawText();
+                    text += '\0';
+                }
             }
+        };
+        walk(walk, root);
+        return text;
+    };
+
+    // Slang ignores comments, but SN reads full_case and translate_off even in
+    // functions and tasks declared in the compilation unit outside the module.
+    auto same_syntax = [&](const syntax::SyntaxNode* left, const syntax::SyntaxNode* right) {
+        return left->isEquivalentTo(*right) && trivia_of(*left) == trivia_of(*right) &&
+               translate_off.contains(left->sourceRange().start()) == translate_off.contains(right->sourceRange().start());
+    };
+    auto identical = [&](SourceLocation here, SourceLocation previous) {
+        if (definitions.empty())
+            for (const auto& tree : driver.syntaxTrees)
+                for (const auto& [decl, directives] : tree->getMetadata().nodeMeta)
+                    if (decl->parent && decl->parent->kind == syntax::SyntaxKind::CompilationUnit)
+                        definitions.emplace(decl->header->name.location(), Definition{decl, &directives});
+        auto a = definitions.find(here);
+        auto b = definitions.find(previous);
+        if (a == definitions.end() || b == definitions.end())
+            return false;
+        const auto& x = *a->second.directives;
+        const auto& y = *b->second.directives;
+        if (x.defaultNetType != y.defaultNetType || x.unconnectedDrive != y.unconnectedDrive ||
+            x.cellDefine != y.cellDefine || x.timeScale != y.timeScale ||
+            !same_syntax(a->second.declaration, b->second.declaration))
+            return false;
+
+        // Imports, parameters and typedefs outside the definition can change its meaning.
+        const auto& left = context_of(a->second.declaration->parent);
+        const auto& right = context_of(b->second.declaration->parent);
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(), same_syntax);
+    };
+    for (const auto& diagnostic : compilation.getAllDiagnostics())
+    {
+        if (diagnostic.code == diag::DuplicateDefinition)
+        {
+            if (diagnostic.notes.size() == 1 && identical(diagnostic.location, diagnostic.notes[0].location))
+                continue;
+            // Explain only a duplicate that was actually reported as an error (not ignored or downgraded by a
+            // diagnostic pragma, and not cut off by the error limit).
+            auto errors = driver.diagEngine.getNumErrors();
+            driver.diagEngine.issue(diagnostic);
+            if (driver.diagEngine.getNumErrors() != errors)
+                std::fprintf(stderr, "sn-slang: duplicate cannot be accepted: defined differently or outside compilation-unit scope\n");
+            continue;
         }
+        driver.diagEngine.issue(diagnostic);
     }
-    return ok;
 }
 
 static bool discover_body(const Compilation& compilation, const InstanceBodySymbol& candidate,
@@ -14251,8 +14310,6 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
         // Legacy tools accept a hierarchical name in a constant expression; Slang rejects it.
         driver.options.compilationFlags.at(CompilationFlags::AllowHierarchicalConst) = true;
     }
-    if (approximate)
-        driver.options.warningOptions.emplace_back("no-duplicate-definition");
     // A default time scale avoids a compilation error when concatenated pickles mix modules with and without an
     // explicit `timescale directive. Timing controls are still interpreted by the normal SN timing-pattern code.
     driver.options.timeScale = "1ns/1ns";
@@ -14324,8 +14381,6 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     for (int i = 0; i < library_unit_count; i++)
         if (!add_library_unit(driver, library_units[i], legacy, unknown_policy == SN_SLANG_UNKNOWN_WARN_DROP))
             return nullptr;
-    if (approximate && !check_duplicate_definitions(driver))
-        return nullptr;
 
     sn_library_t* parsed_library = nullptr;
     std::unordered_set<std::string> rtl_cells;
@@ -14347,7 +14402,10 @@ static sn_design_t* read_files_top(int file_count, const char* const* file_paths
     }
     auto compilation = driver.createCompilation();
     compilation->addSystemSubroutine(std::make_shared<DefaultClockFunction>());
-    driver.reportCompilation(*compilation, true);
+    if (approximate)
+        report_approximate_compilation(driver, *compilation);
+    else
+        driver.reportCompilation(*compilation, true);
     if (!driver.reportDiagnostics(true))
     {
         const auto& diagnostics = compilation->getAllDiagnostics();
