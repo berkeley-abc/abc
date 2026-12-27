@@ -3796,12 +3796,13 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     sn_profile_t Timer, * monitor;
     const char * prefix;
     const char * pReason = NULL;
-    int c, fVerbose = 0, fConstants = 0, fReuse = 0, Mapper = 1, fOk;
+    int c, fVerbose = 0, fConstants = 0, fReuse = 0, fOpaque = 0, Mapper = 1, fOk;
     abctime Started, Begin, Binding, Bound, Prepared, Checked;
     Extra_UtilGetoptReset();
-    while ( (c = Extra_UtilGetopt(argc, argv, "Ncrvh")) != EOF )
+    while ( (c = Extra_UtilGetopt(argc, argv, "Ncfrvh")) != EOF )
         if (c == 'v') fVerbose ^= 1;
         else if ( c == 'c' ) fConstants ^= 1;
+        else if ( c == 'f' ) fOpaque ^= 1;
         else if ( c == 'r' ) fReuse ^= 1;
         else if ( c == 'N' )
         {
@@ -3836,7 +3837,7 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
     Prepared = fVerbose ? Abc_ClockHr() : 0;
     fOk = sn_design_map_cell_hierarchy_bound(pWork->pDesign, pWork->Top, (Mio_Library_t *)Abc_FrameReadLibGen(),
             Sn_MapCellPartition, &Context, &Stats, &pReason, fVerbose ? &Profile : NULL, fConstants, fReuse, Context.pProgress,
-            pBindings->pEntries, monitor, true);
+            pBindings->pEntries, monitor, true, fOpaque);
     Sn_MioBindingsFree(pBindings);
     Checked = fVerbose ? Abc_ClockHr() : 0;
     if ( !fOk || !sn_design_check(pWork->pDesign, pAbc->Err, false) )
@@ -3890,12 +3891,13 @@ static int Sn_CommandMapCell( Abc_Frame_t * pAbc, int argc, char ** argv )
                 (unsigned long long)Stats.mapping_ands, (unsigned long long)Stats.constant_loop_bits);
     return 0;
 usage:
-    Abc_Print(-2, "usage: @map_cell [-N <num>] [-crvh]\n"
+    Abc_Print(-2, "usage: @map_cell [-N <num>] [-cfrvh]\n"
                  "  Maps each reachable module definition with nf, preserving hierarchy and state/macro cuts.\n"
                  "  Proves wiring-constant loop inputs before mapping; retains all boundary slots.\n"
                  "  Serial in-process mapping; requires @read_lib; leaves ABC workspaces unchanged.\n"
                  "  -N <num> maps with &nf2, &nf3 or &nf4 and its default settings for <num> = 2, 3 or 4 [default = 1, nf].\n"
                  "  -c propagates proved constants across hierarchy ports [default = no].\n"
+                 "  -f keeps multi-state cells as opaque partition boundaries [default = no].\n"
                  "  -r reuses mapping of structurally identical partitions with ordered ports [default = no].\n"
                  "  -v prints per-definition progress, phase times and cleaned GIA ANDs.\n"
                  "     set snprofile for phase totals and periodic progress without named definitions.\n");
