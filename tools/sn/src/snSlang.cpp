@@ -5147,9 +5147,8 @@ struct ModuleImporter
                 undriven_selected_values.emplace(selected);
                 return result;
             }
-            std::fprintf(stderr, "sn-slang: selected value '%.*s[%lld][%lld]' has no SN driver\n",
-                         int(selected.symbol->name.size()), selected.symbol->name.data(),
-                         static_cast<long long>(selected.index), static_cast<long long>(selected.bit));
+            std::fprintf(stderr, "sn-slang: selected value '%s' has no SN driver\n",
+                         selected_name(selected).c_str());
             return SN_INVALID_ID;
         }
         if (!resolving_selected.emplace(selected).second)
@@ -8388,10 +8387,8 @@ struct ModuleImporter
             if (sequential_selected_registers.contains(target) || selected_values.contains(target) ||
                 selected_assignments.contains(target))
             {
-                std::fprintf(stderr, "sn-slang: sequential selected variable '%.*s[%lld][%lld]' has multiple "
-                                     "drivers\n",
-                             int(target.symbol->name.size()), target.symbol->name.data(),
-                             static_cast<long long>(target.index), static_cast<long long>(target.bit));
+                std::fprintf(stderr, "sn-slang: sequential selected variable '%s' has multiple drivers\n",
+                             selected_name(target).c_str());
                 return false;
             }
             uint32_t bits = selected_width(target);
@@ -8555,11 +8552,8 @@ struct ModuleImporter
             if (has_direct_selected_driver(word) || selected_assignments.contains(outer) ||
                 selected_values.contains(outer) || values.contains(word.symbol) || assignments.contains(word.symbol))
             {
-                std::string selection = "[" + std::to_string(word.index) + "]";
-                if (word.has_bit())
-                    selection += "[" + std::to_string(word.bit) + "]";
-                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%.*s%s'\n",
-                             int(word.symbol->name.size()), word.symbol->name.data(), selection.c_str());
+                std::fprintf(stderr, "sn-slang: whole and partial drivers overlap for '%s'\n",
+                             selected_name(word).c_str());
                 return false;
             }
         }
@@ -8809,11 +8803,8 @@ struct ModuleImporter
                     selected_values.erase(target);
                 if (selected_values.contains(target) || selected_assignments.contains(target))
                 {
-                    std::fprintf(stderr,
-                                 "sn-slang: combinational selected variable '%.*s[%lld][%lld]' has multiple "
-                                 "drivers\n",
-                                 int(target.symbol->name.size()), target.symbol->name.data(),
-                                 static_cast<long long>(target.index), static_cast<long long>(target.bit));
+                    std::fprintf(stderr, "sn-slang: combinational selected variable '%s' has multiple drivers\n",
+                                 selected_name(target).c_str());
                     return false;
                 }
                 uint32_t bits = selected_width(target);
@@ -11794,9 +11785,8 @@ struct ModuleImporter
                 {
                     if (is_automatic_value(*selected.symbol))
                         continue;
-                    std::fprintf(stderr, "sn-slang: undeclared combinational selected target '%.*s[%lld][%lld]'\n",
-                                 int(selected.symbol->name.size()), selected.symbol->name.data(),
-                                 static_cast<long long>(selected.index), static_cast<long long>(selected.bit));
+                    std::fprintf(stderr, "sn-slang: undeclared combinational selected target '%s'\n",
+                                 selected_name(selected).c_str());
                     return false;
                 }
                 uint32_t bits = selected_width(selected);
@@ -11814,9 +11804,8 @@ struct ModuleImporter
                 if (!connect_value(placeholder->second, value, bits, selected_is_signed(selected),
                                    fully_assigned, drivers, selected))
                 {
-                    std::fprintf(stderr, "sn-slang: failed to connect combinational target '%.*s[%lld][%lld]'\n",
-                                 int(selected.symbol->name.size()), selected.symbol->name.data(),
-                                 static_cast<long long>(selected.index), static_cast<long long>(selected.bit));
+                    std::fprintf(stderr, "sn-slang: failed to connect combinational target '%s'\n",
+                                 selected_name(selected).c_str());
                     return false;
                 }
             }
