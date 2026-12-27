@@ -979,17 +979,6 @@ struct ModuleImporter
     std::unordered_map<const ValueSymbol*, std::vector<PartialDriver>> partial_value_drivers;
     std::unordered_map<SelectedValue, std::vector<PartialDriver>, SelectedValueHash> partial_selected_drivers;
     std::unordered_set<const AssignmentExpression*> lowering_structured;
-    // Reads of a field whose drivers are bound after the structured assignment that is being lowered. The buffer is
-    // connected to the field's own drivers by close_field_forwards(), so no loop is needed.
-    struct FieldForward
-    {
-        const ValueSymbol* root;
-        uint32_t offset;
-        uint32_t bits;
-        bool is_signed;
-        sn_obj_id_t placeholder;
-    };
-    std::vector<FieldForward> field_forwards;
     std::unordered_set<const AssignmentExpression*> lowered_structured;
     std::vector<std::pair<const ValueSymbol*, const Expression*>> variable_initializers;
     std::unordered_set<const ValueSymbol*> collected_declaration_initializers;
@@ -2698,8 +2687,10 @@ struct ModuleImporter
                root == &symbol && start == offset;
     }
 
-    // True when an assignment of the symbol is being lowered and none of those assignments drives a bit of the range.
-    bool only_disjoint_structured_in_flight(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
+    // True when an assignment to the enclosing aggregate is being lowered and no assignment of the symbol that is
+    // being lowered drives a bit of the range. An assignment to another aggregate does not block the ordinary read.
+    bool only_disjoint_structured_in_flight(const ValueSymbol& symbol, uint32_t offset, uint32_t bits,
+                                            uint64_t outer_offset, uint32_t outer_bits)
     {
         auto drivers = structured_drivers.find(&symbol);
         if (drivers == structured_drivers.end())
@@ -2718,45 +2709,11 @@ struct ModuleImporter
             if (uint64_t(offset) < uint64_t(driver_offset) + lvalue->width &&
                 uint64_t(driver_offset) < uint64_t(offset) + bits)
                 return false;
-            in_flight = true;
+            if (outer_offset < uint64_t(driver_offset) + lvalue->width &&
+                uint64_t(driver_offset) < outer_offset + outer_bits)
+                in_flight = true;
         }
         return in_flight;
-    }
-
-    sn_obj_id_t forward_field_read(const ValueSymbol& root, uint32_t offset, uint32_t bits, bool is_signed)
-    {
-        for (const FieldForward& forward : field_forwards)
-            if (forward.root == &root && forward.offset == offset && forward.bits == bits)
-                return forward.placeholder;
-        std::string name = local_name(root) + "[" + std::to_string(offset) + "+:" + std::to_string(bits) + "]";
-        sn_obj_id_t placeholder = sn_module_add_named_obj(module, SN_BUF, bits, is_signed, 1, name.c_str());
-        field_forwards.push_back({&root, offset, bits, is_signed, placeholder});
-        return placeholder;
-    }
-
-    bool close_field_forwards()
-    {
-        for (size_t i = 0; i < field_forwards.size(); ++i)
-        {
-            FieldForward forward = field_forwards[i];
-            if (sn_obj_fanin(module, forward.placeholder, 0) != SN_INVALID_ID)
-                continue;
-            std::vector<PartialDriver> drivers;
-            if (auto it = partial_value_drivers.find(forward.root); it != partial_value_drivers.end())
-                drivers = it->second;
-            const Type& type = forward.root->getType();
-            sn_obj_id_t value = SN_INVALID_ID;
-            if (!type.hasFixedRange() || append_selected_drivers(*forward.root, type, width(type), drivers))
-                value = slice_partial_drivers(drivers, forward.offset, forward.bits, forward.is_signed);
-            if (value == SN_INVALID_ID)
-            {
-                std::fprintf(stderr, "sn-slang: cannot resolve the read of a field of '%.*s' that is driven later\n",
-                             int(forward.root->name.size()), forward.root->name.data());
-                return false;
-            }
-            sn_obj_connect(module, forward.placeholder, 0, value);
-        }
-        return true;
     }
 
     bool lower_structured_range(const ValueSymbol& symbol, uint32_t offset, uint32_t bits)
@@ -4667,10 +4624,22 @@ struct ModuleImporter
                 sn_obj_id_t partial = lower_partial_driven_range(root, root_offset, bits, member->type->isSigned());
                 if (partial != SN_INVALID_ID)
                     return partial;
+                // A sibling field of this array element is still being assigned.
+                // Bypass the aggregate only if the field's own drivers cover it.
+                const Type& type = root->getType();
+                if (!active_procedural_values && !lowering_structured.empty() && type.isArray() &&
+                    type.hasFixedRange() && offset <= root_offset &&
+                    only_disjoint_structured_in_flight(*root, root_offset, bits, root_offset - offset,
+                                                       width(*member->value().type)))
+                {
+                    std::vector<PartialDriver> drivers;
+                    if (!append_selected_drivers(*root, type, width(type), drivers))
+                        return SN_INVALID_ID;
+                    partial = slice_partial_drivers(drivers, root_offset, bits, member->type->isSigned());
+                    if (partial != SN_INVALID_ID)
+                        return partial;
+                }
             }
-            if (lvalue && root && bits && !active_procedural_values &&
-                only_disjoint_structured_in_flight(*root, root_offset, bits))
-                return forward_field_read(*root, root_offset, bits, member->type->isSigned());
             sn_obj_id_t value = lower_expression(member->value());
             if (offset == UINT64_MAX || !bits || value == SN_INVALID_ID ||
                 offset + bits > sn_obj_width(module, value) || offset + bits > uint64_t(INT32_MAX) + 1)
@@ -12717,7 +12686,7 @@ struct ModuleImporter
                 return false;
             sn_obj_connect(module, input, 0, word);
         }
-        return close_field_forwards();
+        return true;
     }
 
     // Scalar cells store pins in Liberty order. RTL stubs can declare them
