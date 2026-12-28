@@ -80,6 +80,7 @@ typedef enum {
 
 /*=== abcReadAiger.c ==========================================================*/
 extern Abc_Ntk_t *        Io_ReadAiger( char * pFileName, int fCheck );
+extern Abc_Ntk_t *        Io_ReadAigerWithOptions( char * pFileName, int fCheck, int fBadOnly );
 /*=== abcReadBaf.c ============================================================*/
 extern Abc_Ntk_t *        Io_ReadBaf( char * pFileName, int fCheck );
 /*=== abcReadBblif.c ============================================================*/

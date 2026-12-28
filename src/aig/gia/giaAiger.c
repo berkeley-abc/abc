@@ -223,7 +223,7 @@ static int Gia_AigerUpdateCellMapping( Gia_Man_t * p, Vec_Int_t * vFileIds, int 
   SeeAlso     []
 
 ***********************************************************************/
-static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, int fGiaSimple, int fSkipStrash, int fCheck, Vec_Int_t ** pvFileIds )
+static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, int fGiaSimple, int fSkipStrash, int fCheck, int fBadOnly, Vec_Int_t ** pvFileIds )
 {
     Gia_Man_t * pNew, * pTemp;
     Vec_Ptr_t * vNamesIn = NULL, * vNamesOut = NULL, * vNamesRegIn = NULL, * vNamesRegOut = NULL, * vNamesNode = NULL;
@@ -231,7 +231,7 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
     Vec_Int_t * vNodes, * vDrivers, * vInits = NULL;
     Vec_Int_t * vFileIds = NULL, * vCellMapping = NULL;
     int iObj, iNode0, iNode1, fHieOnly = 0, fUpdateCellMapping = 0;
-    int nTotal, nInputs, nOutputs, nLatches, nAnds, i;
+    int nTotal, nInputs, nOutputs, nLatches, nAnds, nSkip, i;
     int nBad = 0, nConstr = 0, nJust = 0, nFair = 0;
     unsigned char * pDrivers, * pSymbols, * pCur, * pCellData = NULL, * pCellEnd = NULL;
     unsigned uLit0, uLit1, uLit;
@@ -415,9 +415,11 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
         Vec_IntFree( vLits );
     }
 
-    // create the POs
-    for ( i = 0; i < nOutputs; i++ )
+    // The file lists ordinary outputs before bad properties and constraints.
+    nSkip = fBadOnly && nBad ? nOutputs - nBad - nConstr : 0;
+    for ( i = nSkip; i < nOutputs; i++ )
         Gia_ManAppendCo( pNew, Vec_IntEntry(vDrivers, nLatches + i) );
+    nOutputs -= nSkip;
     for ( i = 0; i < nLatches; i++ )
         Gia_ManAppendCo( pNew, Vec_IntEntry(vDrivers, i) );
     Vec_IntFree( vDrivers );
@@ -436,19 +438,21 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
 
     // read signal names if they are of the special type
     pCur = pSymbols;
-    if ( pCur < (unsigned char *)pContents + nFileSize && *pCur != 'c' )
+    if ( pCur < (unsigned char *)pContents + nFileSize )
     {
         int fReadNames = 1;
         if ( fReadNames )
         {
             int fError = 0;
-            while ( !fError && pCur < (unsigned char *)pContents + nFileSize && *pCur != 'c' )
+            while ( !fError && pCur < (unsigned char *)pContents + nFileSize )
             {
                 int iTerm;
                 char * pType = (char *)pCur;
                 char * pName = NULL;
-                // check terminal type
-                if ( *pCur != 'i' && *pCur != 'o' && *pCur != 'l' && *pCur != 'n' )
+                // A constraint symbol starts with c and a digit. A bare c starts the comments.
+                if ( *pCur == 'c' && (pCur + 1 == (unsigned char *)pContents + nFileSize || pCur[1] < '0' || pCur[1] > '9') )
+                    break;
+                if ( *pCur != 'i' && *pCur != 'o' && *pCur != 'b' && *pCur != 'c' && *pCur != 'l' && *pCur != 'n' )
                 {
                     fError = 1;
                     break;
@@ -474,8 +478,17 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
                     }
                     Vec_PtrWriteEntry( vNamesIn, iTerm, Abc_UtilStrsav(pName) );
                 }
-                else if ( *pType == 'o' )
+                else if ( *pType == 'o' || *pType == 'b' || *pType == 'c' )
                 {
+                    if ( *pType == 'o' && nSkip )
+                    {
+                        pCur++;
+                        continue;
+                    }
+                    if ( *pType == 'b' )
+                        iTerm += nOutputs - nBad - nConstr;
+                    if ( *pType == 'c' )
+                        iTerm += nOutputs - nConstr;
                     if ( vNamesOut == NULL )
                         vNamesOut = Vec_PtrStart( nOutputs );
                     if ( Vec_PtrSize(vNamesOut) <= iTerm )
@@ -1285,6 +1298,9 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
             Abc_Print(0, "Cell mapping cannot cover the rewritten initialization logic. Use &read -s to preserve it.\n");
         }
     }
+    // Property symbols can be present even if no inputs were named.
+    if ( vNamesOut && !vNamesIn && (nBad || nConstr) )
+        vNamesIn = Vec_PtrStart( Gia_ManPiNum(pNew) );
     if ( vNamesIn && Gia_ManPiNum(pNew) != Vec_PtrSize(vNamesIn) )
         Abc_Print( 0, "The number of inputs does not match the number of input names.\n" );
     else if ( vNamesOut && Gia_ManPoNum(pNew) != Vec_PtrSize(vNamesOut) )
@@ -1309,6 +1325,18 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
             Vec_PtrFree( vNamesRegIn );
             vNamesRegIn = NULL;
         }
+        // Writers need a name for every terminal, including unnamed latches.
+        if ( nBad || nConstr )
+        {
+            Vec_PtrFillExtra( pNew->vNamesIn, Gia_ManCiNum(pNew), NULL );
+            Vec_PtrFillExtra( pNew->vNamesOut, Gia_ManCoNum(pNew), NULL );
+            for ( i = 0; i < Gia_ManCiNum(pNew); i++ )
+                if ( !Gia_ObjCiName(pNew, i) )
+                    Vec_PtrWriteEntry( pNew->vNamesIn, i, Abc_UtilStrsavNum("ci", i) );
+            for ( i = 0; i < Gia_ManCoNum(pNew); i++ )
+                if ( !Gia_ObjCoName(pNew, i) )
+                    Vec_PtrWriteEntry( pNew->vNamesOut, i, Abc_UtilStrsavNum("co", i) );
+        }
         Gia_ManRenameFlopOutputs( pNew );
     }
     if ( vNamesNode && Gia_ManObjNum(pNew) != Vec_PtrSize(vNamesNode) )
@@ -1327,7 +1355,7 @@ static Gia_Man_t * Gia_AigerReadFromMemoryInt( char * pContents, int nFileSize, 
 }
 Gia_Man_t * Gia_AigerReadFromMemory( char * pContents, int nFileSize, int fGiaSimple, int fSkipStrash, int fCheck )
 {
-    return Gia_AigerReadFromMemoryInt( pContents, nFileSize, fGiaSimple, fSkipStrash, fCheck, NULL );
+    return Gia_AigerReadFromMemoryInt( pContents, nFileSize, fGiaSimple, fSkipStrash, fCheck, 0, NULL );
 }
 
 /**Function*************************************************************
@@ -1341,7 +1369,7 @@ Gia_Man_t * Gia_AigerReadFromMemory( char * pContents, int nFileSize, int fGiaSi
   SeeAlso     []
 
 ***********************************************************************/
-Gia_Man_t * Gia_AigerReadWithMapping( char * pFileName, int fGiaSimple, int fSkipStrash, int fCheck, Vec_Int_t ** pvFileIds )
+static Gia_Man_t * Gia_AigerReadFile( char * pFileName, int fGiaSimple, int fSkipStrash, int fCheck, int fBadOnly, Vec_Int_t ** pvFileIds )
 {
     FILE * pFile;
     Gia_Man_t * pNew;
@@ -1360,7 +1388,7 @@ Gia_Man_t * Gia_AigerReadWithMapping( char * pFileName, int fGiaSimple, int fSki
     RetValue = fread( pContents, nFileSize, 1, pFile );
     fclose( pFile );
 
-    pNew = RetValue == 1 ? Gia_AigerReadFromMemoryInt( pContents, nFileSize, fGiaSimple, fSkipStrash, fCheck, pvFileIds ) : NULL;
+    pNew = RetValue == 1 ? Gia_AigerReadFromMemoryInt( pContents, nFileSize, fGiaSimple, fSkipStrash, fCheck, fBadOnly, pvFileIds ) : NULL;
     ABC_FREE( pContents );
     if ( pNew )
     {
@@ -1374,9 +1402,17 @@ Gia_Man_t * Gia_AigerReadWithMapping( char * pFileName, int fGiaSimple, int fSki
     }
     return pNew;
 }
+Gia_Man_t * Gia_AigerReadWithMapping( char * pFileName, int fGiaSimple, int fSkipStrash, int fCheck, Vec_Int_t ** pvFileIds )
+{
+    return Gia_AigerReadFile( pFileName, fGiaSimple, fSkipStrash, fCheck, 0, pvFileIds );
+}
+Gia_Man_t * Gia_AigerReadWithOptions( char * pFileName, int fGiaSimple, int fSkipStrash, int fCheck, int fBadOnly )
+{
+    return Gia_AigerReadFile( pFileName, fGiaSimple, fSkipStrash, fCheck, fBadOnly, NULL );
+}
 Gia_Man_t * Gia_AigerRead( char * pFileName, int fGiaSimple, int fSkipStrash, int fCheck )
 {
-    return Gia_AigerReadWithMapping( pFileName, fGiaSimple, fSkipStrash, fCheck, NULL );
+    return Gia_AigerReadFile( pFileName, fGiaSimple, fSkipStrash, fCheck, 0, NULL );
 }
 
 
